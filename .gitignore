@@ -1,0 +1,22 @@
+# Secrets & runtime config
+config.json
+*.key
+*.pem
+*.dpapi
+.env
+.env.*
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Runtime state & logs
+keeper.log
+keeper-status.json
+jobs/
+calls/
+locks/
+
+# OS metadata
+.DS_Store
+Thumbs.db

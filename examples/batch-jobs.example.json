@@ -1,0 +1,32 @@
+{
+  "jobs": [
+    {
+      "job_id": "demo_coding_01",
+      "mode": "coding",
+      "model": "neon",
+      "worktree": "/path/to/worktrees/feature-a",
+      "readonly": false,
+      "output_dir": "/path/to/outputs/demo_coding_01",
+      "account": "auto",
+      "task": "在隔离工作树内为 src/utils.py 补充单元测试并执行 python -B -m unittest 验证全部通过，不要改动无关文件。"
+    },
+    {
+      "job_id": "demo_review_01",
+      "mode": "review",
+      "model": "carbon",
+      "worktree": "/path/to/worktrees/pr-to-review",
+      "readonly": true,
+      "output_dir": "/path/to/outputs/demo_review_01",
+      "account": "auto",
+      "task": "以只读模式审查当前工作树的 git diff，聚焦空值边界、并发安全与测试覆盖率，在 SUMMARY.md 给出分级问题清单与修改建议。"
+    },
+    {
+      "job_id": "demo_content_01",
+      "mode": "content",
+      "model": "neon",
+      "output_dir": "/path/to/outputs/demo_content_01",
+      "account": "auto",
+      "task": "根据要求起草一份面向普通用户的产品更新说明（Markdown 格式），保存到工作目录 release-notes.md 并在 SUMMARY.md 汇总要点。"
+    }
+  ]
+}

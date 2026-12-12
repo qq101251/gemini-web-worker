@@ -1,0 +1,14 @@
+{
+  "local_host": "127.0.0.1",
+  "local_port": 18791,
+  "remote_ssh_host": "",
+  "remote_port": 18791,
+  "secret_path": "",
+  "public_url": "",
+  "bridge_app_name": "Orca Local Worktree Bridge",
+  "dc_app_name": "Desktop Commander Remote Mcp",
+  "state_dir": "/path/to/gemini-web-worker-state",
+  "default_backend": "dc",
+  "default_model": "neon",
+  "accounts": [0, 1]
+}

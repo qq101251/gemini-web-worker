@@ -1,0 +1,18 @@
+# Cloudflare Tunnel 配置示例（路线 B1：零服务器公网 HTTPS 入口）
+# 将 <YOUR_TUNNEL_ID>、credentials-file 路径与 mcp.example.com 替换为你的实际值。
+#
+# 关键说明：
+# 1. 必须先拦截 /.well-known/* 返回 404，否则 Gemini 网页版连接自定义 MCP 时会卡在 OAuth 探测；
+# 2. 仅放行 /mcp/* 到本机隔离桥 127.0.0.1:18791，其余路径（含 /healthz）全部返回 404，不暴露公网。
+
+tunnel: <YOUR_TUNNEL_ID>
+credentials-file: /path/to/.cloudflared/<YOUR_TUNNEL_ID>.json
+
+ingress:
+  - hostname: mcp.example.com
+    path: ^/\.well-known/.*
+    service: http_status:404
+  - hostname: mcp.example.com
+    path: ^/mcp/.*
+    service: http://127.0.0.1:18791
+  - service: http_status:404

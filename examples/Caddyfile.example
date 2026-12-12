@@ -1,0 +1,35 @@
+# 公网 Linux 服务器 Caddyfile 示例（路线 B2：自有服务器 + ssh -R 反向隧道）
+# 将 mcp.example.com 替换为你的实际域名。
+#
+# 关键说明：
+# 1. /.well-known/* 必须直接返回 404，避免 Gemini 网页版触发无效 OAuth 探测；
+# 2. 仅转发 /mcp/* 到反向隧道回环端口 127.0.0.1:18791（flush_interval -1 保证即时响应）；
+# 3. /healthz 不对外暴露，仅留本机排查使用。
+
+mcp.example.com {
+    # 阻止 Gemini 网页版 OAuth 探测卡住
+    handle /.well-known/* {
+        respond 404
+    }
+
+    # 仅将 /mcp/* 转发到 ssh -R 建立的本机隔离桥端口
+    handle /mcp/* {
+        reverse_proxy 127.0.0.1:18791 {
+            flush_interval -1
+        }
+    }
+
+    # 其余任意路径（含 /healthz）全部拒绝
+    handle {
+        respond 404
+    }
+}
+
+# ------------------------------------------------------------------
+# 可选备注：如果你的 Caddy 运行在 Docker bridge 网络容器内，容器里的
+# 127.0.0.1 看不到宿主机的 ssh -R 回环端口，可在宿主机用 socat 桥接：
+#
+#   socat TCP-LISTEN:18792,bind=172.17.0.1,reuseaddr,fork TCP:127.0.0.1:18791
+#
+# 并把上方 reverse_proxy 目标改为 172.17.0.1:18792（按实际 docker0 网关 IP 调整）。
+# 更省事的做法是直接把 Caddy 装在宿主机 systemd 或容器使用 network_mode: host。
