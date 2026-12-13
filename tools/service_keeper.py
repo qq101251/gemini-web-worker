@@ -29,6 +29,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import bridge_server  # noqa: E402
+import cdp_driver  # noqa: E402
 import web_worker  # noqa: E402
 
 BRIDGE_SCRIPT = _HERE / "bridge_server.py"
@@ -146,6 +147,7 @@ class ManagedProcess:
         self.healthy_reset_sec = healthy_reset_sec
 
         self.proc: Any = None
+        self._proc_creation_time: int | None = None
         self._job_obj: bridge_server.WindowsJobObject | None = None
         self.started_at: float | None = None
         self.next_restart_at: float = 0.0
@@ -288,6 +290,329 @@ class ManagedProcess:
         }
 
 
+class ManagedAccountBrowser:
+    """Supervises one per-account isolated Mode B Chrome instance in `cdp` mode.
+
+    Safety invariants:
+      - External `cdp_endpoints` are probe-only (never launched, pushed, or killed).
+      - Active `login_acct_<N>.marker` prevents force-launch, Z-order push, and stop.
+      - Already-live CDP ports are adopted without spawning duplicates and not killed on stop.
+      - Only self-spawned local isolated Chrome instances are stopped on keeper shutdown.
+    """
+
+    def __init__(
+        self,
+        account: int,
+        manager: cdp_driver.ChromeAccountManager,
+        *,
+        popen_fn: Callable[..., Any] = subprocess.Popen,
+        probe_fn: Callable[[int], dict[str, Any]] | None = None,
+        verify_ownership_fn: Callable[[int, dict[str, Any]], tuple[bool, int | None, str]] | None = None,
+        now_fn: Callable[[], float] = time.time,
+        backoff_base_sec: float = DEFAULT_BACKOFF_BASE_SEC,
+        backoff_cap_sec: float = DEFAULT_BACKOFF_CAP_SEC,
+        healthy_reset_sec: float = HEALTHY_UPTIME_RESET_SEC,
+    ) -> None:
+        self.account = int(account)
+        self.name = f"chrome-acct-{self.account}"
+        self.manager = manager
+        self._popen = popen_fn
+        self._probe_fn = probe_fn
+        self._verify_ownership_fn = verify_ownership_fn
+        self._now = now_fn
+        self.backoff_base_sec = backoff_base_sec
+        self.backoff_cap_sec = backoff_cap_sec
+        self.healthy_reset_sec = healthy_reset_sec
+
+        self.proc: Any = None
+        self._proc_creation_time: int | None = None
+        self._job_obj: bridge_server.WindowsJobObject | None = None
+        self.started_at: float | None = None
+        self.next_restart_at: float = 0.0
+        self.consecutive_failures: int = 0
+        self.restarts: int = 0
+        self.last_exit_code: int | None = None
+        self.last_error: str | None = None
+        self.adopted: bool = False
+        self.last_probe: dict[str, Any] = {}
+        self._zorder_pending: bool = False
+
+    def _verify_adopted_ownership(self, probe: dict[str, Any]) -> tuple[bool, str]:
+        acc = self.account
+        if self._verify_ownership_fn is not None:
+            ok, _pid, reason = self._verify_ownership_fn(acc, probe)
+            return bool(ok), str(reason or "ownership_mismatch")
+        if self._probe_fn is None:
+            ok, _pid, reason = self.manager.verify_local_endpoint_ownership(
+                acc, probe, verify_ws=True
+            )
+            return bool(ok), str(reason or "ownership_mismatch")
+        if probe.get("ownership_ok") is False:
+            return False, str(probe.get("ownership_error") or "ownership_rejected")
+        return True, "verified"
+
+    def _probe(self) -> dict[str, Any]:
+        if self._probe_fn is not None:
+            res = self._probe_fn(self.account)
+        else:
+            res = self.manager.probe_account(self.account, timeout=2.0)
+        self.last_probe = dict(res) if isinstance(res, dict) else {"ok": False}
+        return self.last_probe
+
+    def is_managed_running(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def tick(self) -> None:
+        now = self._now()
+        acc = self.account
+
+        # 1. External endpoint: probe-only, never manage lifecycle.
+        if self.manager.is_external(acc):
+            self._probe()
+            return
+
+        # 2. Check existing managed child process state.
+        if self.proc is not None:
+            rc = self.proc.poll()
+            if rc is None:
+                if self._zorder_pending and not cdp_driver.is_login_active(self.manager.state_dir, acc):
+                    pid = getattr(self.proc, "pid", None)
+                    if self.manager.push_account_to_bottom(acc, pid=pid) > 0:
+                        self._zorder_pending = False
+                return
+            uptime = (now - self.started_at) if self.started_at else 0.0
+            self.last_exit_code = int(rc)
+            self.proc = None
+            self._proc_creation_time = None
+            self._zorder_pending = False
+            if self._job_obj is not None:
+                self._job_obj.close()
+                self._job_obj = None
+            self.started_at = None
+            if uptime >= self.healthy_reset_sec:
+                self.consecutive_failures = 1
+            else:
+                self.consecutive_failures += 1
+            delay = compute_backoff(
+                self.consecutive_failures,
+                base_sec=self.backoff_base_sec,
+                cap_sec=self.backoff_cap_sec,
+            )
+            self.next_restart_at = now + delay
+            sys.stderr.write(
+                f"[keeper] {self.name} exited rc={rc} after {uptime:.1f}s; "
+                f"restarting in {delay:.1f}s\n"
+            )
+            sys.stderr.flush()
+            return
+
+        # 3. Respect active interactive login marker: never force-launch or push to bottom.
+        if cdp_driver.is_login_active(self.manager.state_dir, acc):
+            self._probe()
+            return
+
+        # 4. Coordinate adopt/launch handoff with AccountLock(acc) to prevent TOCTOU races with `login`.
+        acct_lock = web_worker.AccountLock(
+            self.manager.state_dir, acc, timeout_sec=0.15, poll_sec=0.02
+        )
+        try:
+            acct_lock.acquire()
+        except TimeoutError:
+            return
+
+        try:
+            if cdp_driver.is_login_active(self.manager.state_dir, acc):
+                self._probe()
+                return
+
+            # Probe CDP port first: adopt ONLY after strict local ownership verification!
+            probe = self._probe()
+            if probe.get("ok"):
+                owned_ok, owned_reason = self._verify_adopted_ownership(probe)
+                if owned_ok:
+                    self.adopted = True
+                    self.last_error = None
+                    return
+                self.adopted = False
+                self.last_error = cdp_driver.redact_urls_in_text(
+                    f"Refused to adopt port {self.manager.account_port(acc)}: {owned_reason}",
+                    extra_urls=[self.manager.endpoint_url(acc)],
+                )
+                sys.stderr.write(f"[keeper] ERROR {self.name}: {self.last_error}\n")
+                sys.stderr.flush()
+                return
+            self.adopted = False
+
+            if now < self.next_restart_at:
+                return
+
+            # 5. Launch isolated Mode B Chrome without KILL_ON_JOB_CLOSE so keeper exit never kills
+            # an active interactive login window; normal shutdown terminates via stop_account().
+            try:
+                launched = self.manager.launch_account(
+                    acc,
+                    visible_interactive=False,
+                    start_url="about:blank",
+                    wait_ready=False,
+                    popen_fn=self._popen,
+                    bind_job_object=False,
+                )
+                self.proc = launched.get("proc")
+                self._proc_creation_time = launched.get("creation_time")
+                self._job_obj = launched.get("job_obj")
+                self.started_at = now
+                self.last_error = None
+                self._zorder_pending = True
+                if self.last_exit_code is not None or self.restarts > 0:
+                    self.restarts += 1
+                sys.stderr.write(
+                    f"[keeper] started {self.name} pid={getattr(self.proc, 'pid', None)} "
+                    f"port={self.manager.account_port(acc)}\n"
+                )
+                sys.stderr.flush()
+            except Exception as exc:
+                self.proc = None
+                self._proc_creation_time = None
+                if self._job_obj is not None:
+                    self._job_obj.close()
+                    self._job_obj = None
+                self.started_at = None
+                self.last_error = cdp_driver.redact_urls_in_text(
+                    str(exc), extra_urls=[self.manager.endpoint_url(acc)]
+                )
+                self.consecutive_failures += 1
+                delay = compute_backoff(
+                    self.consecutive_failures,
+                    base_sec=self.backoff_base_sec,
+                    cap_sec=self.backoff_cap_sec,
+                )
+                self.next_restart_at = now + delay
+                sys.stderr.write(
+                    f"[keeper] failed to spawn {self.name}: {self.last_error}; retrying in {delay:.1f}s\n"
+                )
+                sys.stderr.flush()
+        finally:
+            acct_lock.release()
+
+    def stop(self, timeout_sec: float = 5.0) -> bool:
+        """Stop ONLY self-spawned local Chrome (never touch external, adopted, exited, or login-active instances)."""
+        acc = self.account
+        if self.manager.is_external(acc):
+            return True
+        proc = self.proc
+        if proc is None:
+            if self._job_obj is not None:
+                self._job_obj.close()
+                self._job_obj = None
+            return True
+        # If the original self-spawned process already exited, NEVER call stop_account/Browser.close
+        # on the port (another process may now own that port!).
+        existing_rc = proc.poll()
+        if existing_rc is not None:
+            self.last_exit_code = int(existing_rc)
+            self.proc = None
+            self._proc_creation_time = None
+            self._zorder_pending = False
+            if self._job_obj is not None:
+                self._job_obj.close()
+                self._job_obj = None
+            return True
+        if cdp_driver.is_login_active(self.manager.state_dir, acc):
+            # Detach cleanly without terminating an active interactive login Chrome window!
+            self.proc = None
+            self._proc_creation_time = None
+            self._zorder_pending = False
+            return True
+
+        job_obj = self._job_obj
+        proc_ct = self._proc_creation_time
+        self._job_obj = None
+        exited, err = self.manager.stop_account(
+            acc,
+            proc=proc,
+            job_obj=job_obj,
+            graceful_timeout=timeout_sec,
+            force_login=False,
+            expected_creation_time=proc_ct,
+        )
+        if exited:
+            rc = proc.poll()
+            if rc is not None:
+                self.last_exit_code = int(rc)
+            self.proc = None
+            self._proc_creation_time = None
+            self._zorder_pending = False
+            return True
+        if job_obj is not None and getattr(job_obj, "handle", None):
+            self._job_obj = job_obj
+        raw_err = err or f"failed to terminate {self.name} pid={getattr(proc, 'pid', None)}"
+        self.last_error = cdp_driver.redact_urls_in_text(
+            raw_err, extra_urls=[self.manager.endpoint_url(acc)]
+        )
+        sys.stderr.write(f"[keeper] ERROR stopping {self.name}: {self.last_error}\n")
+        sys.stderr.flush()
+        return False
+
+    def status_dict(self, *, refresh_probe: bool = False) -> dict[str, Any]:
+        acc = self.account
+        now = self._now()
+        external = self.manager.is_external(acc)
+        login_active = cdp_driver.is_login_active(self.manager.state_dir, acc)
+        if refresh_probe:
+            self._probe()
+        managed_running = self.is_managed_running()
+        probe_ok = bool(self.last_probe.get("ok"))
+        if external:
+            mode = "external"
+            running = probe_ok
+        elif login_active:
+            mode = "login_active"
+            running = managed_running or probe_ok
+        elif managed_running:
+            mode = "managed"
+            running = True
+        elif self.adopted and probe_ok:
+            mode = "adopted"
+            running = True
+        else:
+            mode = "stopped"
+            running = False
+
+        raw_ep = self.manager.endpoint_url(acc)
+        safe_ep = cdp_driver.sanitize_cdp_url(raw_ep)
+        safe_err = (
+            cdp_driver.redact_urls_in_text(self.last_error, extra_urls=[raw_ep])
+            if self.last_error
+            else None
+        )
+        return {
+            "name": self.name,
+            "account": acc,
+            "mode": mode,
+            "external": external,
+            "managed": managed_running,
+            "adopted": self.adopted and not managed_running and not external,
+            "login_active": login_active,
+            "endpoint": safe_ep,
+            "port": None if external else self.manager.account_port(acc),
+            "running": running,
+            "cdp_ok": probe_ok,
+            "browser_version": str(self.last_probe.get("browser_version") or ""),
+            "open_tabs": int(self.last_probe.get("open_tabs") or 0),
+            "pid": getattr(self.proc, "pid", None) if managed_running else None,
+            "uptime_sec": round(max(0.0, now - self.started_at), 1)
+            if (managed_running and self.started_at)
+            else 0.0,
+            "restarts": self.restarts,
+            "consecutive_failures": self.consecutive_failures,
+            "backoff_sec": round(max(0.0, self.next_restart_at - now), 1)
+            if (not running and not external and not login_active)
+            else 0.0,
+            "last_exit_code": self.last_exit_code,
+            "last_error": safe_err,
+        }
+
+
 def build_keeper_status(
     cfg: dict[str, Any],
     *,
@@ -298,6 +623,8 @@ def build_keeper_status(
     healthz_ok: bool,
     state: str = "running",
     rescue_status: dict[str, Any] | None = None,
+    browser_driver: str | None = None,
+    browsers_status: dict[str, Any] | None = None,
     now_fn: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
     now = now_fn()
@@ -318,6 +645,9 @@ def build_keeper_status(
         if tunnel_proc is not None
         else {"name": "tunnel", "enabled": False, "running": False},
     }
+    if browser_driver == "cdp" or browsers_status is not None:
+        payload["browser_driver"] = browser_driver or "cdp"
+        payload["browsers"] = dict(browsers_status or {})
     if rescue_status is not None:
         payload["rescue"] = dict(rescue_status)
     return payload
@@ -347,12 +677,14 @@ def run_keeper(
     rescue_fn: Callable[..., dict[str, Any]] | None = None,
     popen_fn: Callable[..., Any] = subprocess.Popen,
     healthz_fn: Callable[[str, int], bool] = probe_local_healthz,
+    probe_cdp_fn: Callable[[int], dict[str, Any]] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> int:
     # Validate secret_path up front so misconfigured instances fail closed immediately.
     secret_path = bridge_server.validate_secret_path(cfg.get("secret_path", ""))
     state_dir = Path(cfg["state_dir"])
     state_dir.mkdir(parents=True, exist_ok=True)
+    browser_driver = cdp_driver.resolve_browser_driver(cfg)
 
     bridge_cmd = build_bridge_command(cfg)
     bridge_env = None
@@ -366,9 +698,23 @@ def run_keeper(
         tunnel_cmd = build_tunnel_command(cfg)
         tunnel_proc = ManagedProcess("tunnel", tunnel_cmd, popen_fn=popen_fn)
 
+    browser_procs: list[ManagedAccountBrowser] = []
+    if browser_driver == "cdp":
+        cdp_mgr = cdp_driver.ChromeAccountManager(cfg)
+        for acc in bridge_server.account_indices(cfg):
+            browser_procs.append(
+                ManagedAccountBrowser(
+                    acc,
+                    cdp_mgr,
+                    popen_fn=popen_fn,
+                    probe_fn=probe_cdp_fn,
+                )
+            )
+
     rescue_lock = threading.Lock()
     rescue_state: dict[str, Any] = {
         "enabled": bool(enable_rescue),
+        "browser_driver": browser_driver,
         "interval_sec": float(rescue_interval_sec),
         "idle_sec": float(rescue_idle_sec),
         "max_jobs": rescue_max_jobs,
@@ -386,6 +732,8 @@ def run_keeper(
 
     def _rescue_patrol_loop() -> None:
         eff_rescue = rescue_fn or web_worker.rescue_jobs
+        rescue_cfg = dict(cfg)
+        rescue_cfg["browser_driver"] = browser_driver
         wait_interval = max(0.05, float(rescue_interval_sec))
         while not rescue_stop.wait(timeout=wait_interval):
             try:
@@ -400,8 +748,9 @@ def run_keeper(
                     continue
                 res = web_worker._call_with_supported_kwargs(
                     eff_rescue,
-                    cfg,
+                    rescue_cfg,
                     job_ids=[c["job_id"] for c in candidates],
+                    driver=browser_driver,
                     idle_sec=rescue_idle_sec,
                     max_nudges=rescue_max_nudges,
                     stale_reap_sec=stale_reap_sec,
@@ -433,10 +782,12 @@ def run_keeper(
                         rescue_state["skipped_ui_busy"] += skipped_busy
                         rescue_state["last_scan_at"] = round(time.time(), 3)
                         if action_errors:
-                            rescue_state["last_error"] = "; ".join(action_errors)[:300]
+                            rescue_state["last_error"] = cdp_driver.redact_urls_in_text(
+                                "; ".join(action_errors)
+                            )[:300]
             except Exception as exc:
                 with rescue_lock:
-                    rescue_state["last_error"] = str(exc)
+                    rescue_state["last_error"] = cdp_driver.redact_urls_in_text(str(exc))
 
     if enable_rescue:
         rescue_thread = threading.Thread(
@@ -468,12 +819,22 @@ def run_keeper(
             bridge_proc.tick()
             if tunnel_proc is not None:
                 tunnel_proc.tick()
+            for bproc in browser_procs:
+                bproc.tick()
 
             now = time.time()
             if (now - last_status_write) >= max(0.5, float(status_interval_sec)):
                 healthy = healthz_fn(cfg["local_host"], int(cfg["local_port"]))
                 with rescue_lock:
                     rescue_snap = dict(rescue_state)
+                browsers_snap = (
+                    {
+                        str(bp.account): bp.status_dict(refresh_probe=True)
+                        for bp in browser_procs
+                    }
+                    if browser_driver == "cdp"
+                    else None
+                )
                 status = build_keeper_status(
                     cfg,
                     started_at=started_at,
@@ -483,6 +844,8 @@ def run_keeper(
                     healthz_ok=healthy,
                     state="running",
                     rescue_status=rescue_snap,
+                    browser_driver=browser_driver if browser_driver == "cdp" else None,
+                    browsers_status=browsers_snap,
                 )
                 write_keeper_status(state_dir, status)
                 last_status_write = now
@@ -495,18 +858,31 @@ def run_keeper(
         rescue_stop.set()
         if rescue_thread is not None:
             rescue_thread.join(timeout=2.0)
+        stop_errors: list[str] = []
+        browsers_stopped = True
+        for bproc in browser_procs:
+            if not bproc.stop():
+                browsers_stopped = False
+                stop_errors.append(bproc.last_error or f"{bproc.name} failed to stop")
         tunnel_stopped = tunnel_proc.stop() if tunnel_proc is not None else True
         bridge_stopped = bridge_proc.stop()
-        stop_errors: list[str] = []
         if tunnel_proc is not None and not tunnel_stopped:
             stop_errors.append(tunnel_proc.last_error or "tunnel failed to stop")
         if not bridge_stopped:
             stop_errors.append(bridge_proc.last_error or "bridge failed to stop")
-        all_stopped = tunnel_stopped and bridge_stopped
+        all_stopped = browsers_stopped and tunnel_stopped and bridge_stopped
         if not all_stopped:
             exit_code = 1
         with rescue_lock:
             rescue_snap = dict(rescue_state)
+        final_browsers_snap = (
+            {
+                str(bp.account): bp.status_dict(refresh_probe=False)
+                for bp in browser_procs
+            }
+            if browser_driver == "cdp"
+            else None
+        )
         final_status = build_keeper_status(
             cfg,
             started_at=started_at,
@@ -516,6 +892,8 @@ def run_keeper(
             healthz_ok=False,
             state="stopped" if all_stopped else "stop_failed",
             rescue_status=rescue_snap,
+            browser_driver=browser_driver if browser_driver == "cdp" else None,
+            browsers_status=final_browsers_snap,
         )
         if stop_errors:
             final_status["stop_errors"] = stop_errors
@@ -531,9 +909,15 @@ def run_keeper(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Keep local Gemini web-worker bridge and reverse SSH tunnel alive."
+        description="Keep local Gemini web-worker bridge, reverse SSH tunnel, and (in cdp mode) per-account Chrome alive."
     )
     parser.add_argument("--config", help="Path to external config.json (overrides GWW_CONFIG).")
+    parser.add_argument(
+        "--driver",
+        choices=cdp_driver.VALID_BROWSER_DRIVERS,
+        default=None,
+        help="Browser driver override: 'orca' (default) or 'cdp' (per-account background Chrome).",
+    )
     parser.add_argument(
         "--no-tunnel",
         action="store_true",
@@ -566,7 +950,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--rescue-lock-timeout",
         type=float,
         default=DEFAULT_RESCUE_LOCK_TIMEOUT_SEC,
-        help="Max seconds background rescue waits for BrowserUILock before yielding (default: 2).",
+        help="Max seconds background rescue waits for UI/AccountLock before yielding (default: 2).",
     )
     parser.add_argument(
         "--status-interval",
@@ -586,6 +970,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     cfg = bridge_server.load_config(args.config)
+    cdp_driver.enrich_config(cfg, driver_override=args.driver)
     return run_keeper(
         cfg,
         no_tunnel=args.no_tunnel,

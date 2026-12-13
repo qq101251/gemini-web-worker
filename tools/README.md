@@ -5,10 +5,11 @@
 ## 组件与职责
 
 - `bridge_server.py`：本地多线程 StreamableHTTP MCP 桥（协议版本 `2025-11-25`）。严格维持 8 个精简工具（`claim_job`、`list_files`、`read_files`、`grep_files`、`write_file`、`edit_file`、`run_command`、`submit_done`），在保留全套安全围栏（仓外高熵 `secret_path` 禁命令行传参、`hmac.compare_digest` 比对、`Origin` 校验、RFC 9112 请求帧与体积限制、终态与 `attempt` 代次围栏、只读模式下 `run_command` 仅开放无 shell 的只读 `git` 查询白名单、宿主机敏感环境剥离）的基础上提供：
-  - **流式全量输出脱敏与边界加固**：`redact_output_secrets` 对所有工具返回（含 `claim_job` / `read_files` / `grep_files` / `run_command`）与报错进行流式先脱敏后截断（PEM 私钥先整块脱敏再按行匹配），清洗 Bearer / Cookie / API Key / 私钥 / URL 嵌密且不误伤 SHA-256 哈希；拦截 `*.pem` / `*.key` / `*.p12` / `*.pfx` / `*.kdbx` / `id_rsa*` / `.netrc` / `.npmrc` / `.git/config` / `.git-credentials`、NTFS ADS 冒号、尾点/尾空格与硬链接（`st_nlink > 1`，遍历与访问双拦），仅显式放行 `.env.example` / `.env.sample` / `.env.template`；屏蔽本机控制端口探测、Keep-Alive 空闲连接静默超时，`/healthz` 仅暴露聚合在途命令计数 `active_cmds_total`。
-  - **高吞吐读/搜/改与异步长命令**：`claim_job` 跳过构建缓存目录并默认预览前 200 文件；`grep_files` 优先调用本机 `rg`（`ripgrep`）并支持 `glob` / `output_mode`；`read_files` 支持逐项 `items` 切片、`line_numbers`、轻量符号大纲（`symbol="__outline__"`）及续读提示；`edit_file` 支持原子批量 `edits=[...]`、保留 CRLF/LF 行尾、模糊行号纠偏、同文件互斥锁与跨进程 `job_lock` 终态/代次原子复核；`run_command` 支持 `background=true` 异步启动 + `cmd_id` / `wait_sec`（<=25s）增量长轮询突破 120s 断连、有界流缓冲与终态自动释放、`<state_dir>/active-cmds.json`（含 `bridge_pid` 与心跳时间戳）串行落盘、后台 watchdog 自动回收外部终态或换代任务的残留进程树、CLIXML/ANSI 清洗与超长压缩、纯 `sleep` / `timeout` 空等拦截与 `WinError 206` 命令行长度预检；`submit_done` 支持 `summary_path` 并自动落盘 `done_sec` 与非敏调用遥测。
-- `web_worker.py`：统一并发派单 CLI（子命令 `run` / `batch` / `wait` / `rescue` / `status` / `doctor`）。支持多账号单一落盘态均衡分配（不设人工并发上限，自动忽略超时僵尸单与死 PID 陈旧命令快照）、全局跨进程 OS 内核文件锁 `<state_dir>/locks/browser_ui.lock`（仅在建标签 → 切任务态 → 选模型 → 传附件 → 发送 → 确认跳链并关页的短窗口内独占 Orca 浏览器焦点、发完即关页释放锁，单发异常严格隔离，多账号穿插零焦点互抢，云端执行仍 100% 无上限真并发）、`batch` 清单逐单隔离、点击 `任务` 后有界轮询等待模型选择器与中英文 UI 兜底、支持 `ORCA_CLI_COMMAND` 覆盖、`status` 精准区分外部清理（保留 `status: "done"` 与 `output_cleaned: true`）与现存损坏/失配 `DONE.json`（标 `failed` + `done_valid: false`）、`wait --any` 流式先完先返、原生多模态附件上传（`--attach` / manifest `attachments`，校验可读与敏感路径黑名单，按图片与 PDF/文档分组执行 `orca upload` 并逐组与总计校验挂载后复检任务态与模型），以及 4 分支防卡死自愈引擎（`rescue --job-id <id>` 打开 `chat_url` 短窗口持 `browser_ui.lock`，严格核验单活跃确认卡片内的敏感文案 + 精确 `job_id` + 当前 `attempt` + 8 工具白名单后才点击唯一允许按钮，否则返回 `approval_blocked`；撞单轮步数停在明确完成末轮时自动续推；云端思考中免打扰；仅真实平台错误控件触发硬报错回收，行动前复核在途命令与任务状态）。派单提示词引导大型只读审计/多文件分析可原生开启单会话并行子代理分头读取（写码禁多子代理同时改同一文件，且仅主代理调用 `submit_done`）。
-- `service_keeper.py`：轻量常驻守护脚本，拉起并保活本地 `bridge_server.py` 与 `ssh -R` 反向隧道（支持 `--no-tunnel` 仅启本机桥，适配 Cloudflare Tunnel 或本机直连），内置可选后台轻量 `rescue` 巡检线程（默认每 45 秒静默扫描空闲 `running` 且无在途命令的任务，支持 `--no-rescue` 关闭与 `--rescue-interval` / `--rescue-idle-sec` 调参），防溢出指数退避重连，周期写入脱敏 `<state_dir>/keeper-status.json`，退出时按整棵进程树清理子进程（Windows Win32 Job Object + `taskkill /T` 兜底，POSIX 进程组清理）。
+  - **流式全量输出脱敏与边界加固**：`redact_output_secrets` 对所有工具返回（含 `claim_job` / `read_files` / `grep_files` / `run_command`）与报错进行流式先脱敏后截断（PEM 私钥先整块脱敏再按行匹配），清洗 Bearer / Cookie / API Key / 私钥 / URL 嵌密且不误伤 SHA-256 哈希；拦截 `*.pem` / `*.key` / `*.p12` / `*.pfx` / `*.kdbx` / `id_rsa*` / `.netrc` / `.npmrc` / `.git/config` / `.git-credentials`、NTFS ADS 冒号、尾点/尾空格与硬链接（`st_nlink > 1`，遍历与访问双拦），仅显式放行 `.env.example` / `.env.sample` / `.env.template`；屏蔽本机控制端口探测、Keep-Alive 空闲连接超时，`/healthz` 仅暴露聚合在途计数 `active_cmds_total`。
+  - **高吞吐读/搜/改与异步长命令**：`claim_job` 跳过构建缓存目录并默认预览前 200 文件；`grep_files` 优先本机 `rg`（`ripgrep`）并支持 `glob` / `output_mode`；`read_files` 支持逐项 `items` 切片、`line_numbers`、轻量符号大纲（`symbol="__outline__"`）及续读提示；`edit_file` 支持原子批量 `edits=[...]`、CRLF 保留、模糊行号纠偏、同文件互斥锁与跨进程 `job_lock` 终态/代次原子复核；`run_command` 支持 `background=true` 异步启动 + `cmd_id` / `wait_sec`（<=25s）增量长轮询突破 120s 断连、有界流缓冲与终态自动释放、`<state_dir>/active-cmds.json`（含 `bridge_pid` 与心跳时间戳）串行落盘、后台 watchdog 自动回收外部终态或换代任务的残留进程树、CLIXML/ANSI 清洗与超长压缩、纯 `sleep` / `timeout` 空等拦截与 `WinError 206` 预检；`submit_done` 支持 `summary_path` 并自动落盘 `done_sec` 与非敏调用遥测。
+- `cdp_driver.py`：100% Python 标准库零依赖 CDP 浏览器驱动层（协议层 `RFC6455WebSocket` / `CDPClient` + 生命周期层 `ChromeAccountManager` + 8 动词兼容适配层 `CDPRunner`）。强制通过 `ProxyHandler({})` 绕过系统代理直连 `127.0.0.1` CDP 端口，完整校验 RFC 6455 握手头（`Upgrade` / `Connection` / `Sec-WebSocket-Accept`）、拒绝服务端带掩码或非零 RSV 帧、处理 HTTP 101 粘包残留、126/127 扩展长度、FIN=0 分片重组与服务端 Ping→Pong 自动回包；按账号隔离 `--user-data-dir=<state_dir>/chrome-profiles/acct-<N>` 与独立端口 `127.0.0.1:(19220 + N)`，接管/置底/停机前严格核验进程存活、CreationTime、监听端口、浏览器可执行文件与精确命令行及 CDP WS 目标（严禁触碰日常浏览器 `User Data` 目录，严禁 `taskkill /IM chrome.exe`）；Windows 下以 Mode B（`SW_SHOWNOACTIVATE` + 微作用域前台保护 + `SetWindowPos(HWND_BOTTOM, SWP_NOACTIVATE)`，无 `--enable-automation`、默认非 headless）实现零抢焦点后台运行；`upload` 支持重复 `--file` 避免含逗号文件名错传，并支持 `cdp_endpoints` 接管外部 Chrome/Edge/AdsPower CDP 地址（只接管不擅杀，状态与报错统一脱敏凭据与 Token）。
+- `web_worker.py`：统一并发派单 CLI（子命令 `run` / `batch` / `wait` / `rescue` / `status` / `doctor` / `login`，均支持 `--driver orca|cdp` 随时切换；`batch` 清单支持单项 `driver` / `browser_driver` 并在与 CLI `--driver` 冲突或非法时明确报错）。默认保持 `browser_driver = "orca"` 平滑回退兜底（使用全局跨进程 OS 内核文件锁 `<state_dir>/locks/browser_ui.lock`）；切到 `browser_driver = "cdp"` 后按账号持独立 OS 内核锁 `<state_dir>/locks/account_<N>.lock`（彻底解除跨账号全局锁串行瓶颈、单账号内严格串行且保持 `UI/AccountLock -> job_<id>.lock` 锁序不变），独立实例直达 `https://gemini.google.com/app?pli=1`（告别 `/u/N` 漂移）。同时支持多账号单一落盘态均衡分配（不设人工并发上限，自动忽略超时僵尸单与死 PID 陈旧命令快照）、`batch` 清单逐单隔离、点击 `任务` 后有界轮询等待模型选择器与中英文 UI 兜底、`ORCA_CLI_COMMAND` 覆盖、`status` 精准区分外部清理（保留 `status: "done"` 与 `output_cleaned: true`）与现存损坏/失配 `DONE.json`（标 `failed` + `done_valid: false`）、`wait --any` 流式先完先返、原生多模态附件上传（`--attach` / manifest `attachments`，校验可读与敏感路径黑名单，按图片与 PDF/文档分组上传并逐组与总计校验挂载后复检任务态与模型），以及 4 分支防卡死自愈引擎（`rescue` 严格校验跨号 URL 归属、单活跃确认卡片敏感文案 + 精确 `job_id` + 当前 `attempt` + 8 工具白名单与弹窗真实消失后才记 `approved`，`cdp` 模式下先非阻塞优先救援空闲账号并每账号复用热连接在 `finally` 关闭）；新增 `login --account <N>` 可见登录向导（带所有者 Token 的 `login_acct_<N>.marker` + `AccountLock` 串行移交、需无登录冲突且具备正面 Google 账号标识才判已登录、支持 `--timeout` 与并发安全且保留默认账号的 `--register`）并升级 `doctor --json` 逐号检查 CDP 连通、进程归属、版本、标签数与登录状态。
+- `service_keeper.py`：轻量常驻守护脚本，拉起并保活本地 `bridge_server.py` 与 `ssh -R` 反向隧道（支持 `--no-tunnel` 仅启本机桥，适配 Cloudflare Tunnel 或本机直连），内置可选后台轻量 `rescue` 巡检线程（默认每 60 秒静默扫描空闲 `running` 且无在途命令的任务，支持 `--no-rescue` 关闭与 `--rescue-interval` / `--rescue-idle-sec` 调参，透传当前生效 `browser_driver`）；当配置 `browser_driver == "cdp"`（或传入 `--driver cdp`）时自动守护各账号隔离后台 Chrome（与 `AccountLock` 协同交接、端口已活须通过进程归属核验才接管、遇 `login_acct_<N>.marker` 不强拉不置底且不因 keeper 停止而误杀登录窗口、不碰外部 `cdp_endpoints` 生命周期，仅精准管理本机自启实例），并在 `<state_dir>/keeper-status.json` 中汇报脱敏后的 `browser_driver` 与 `browsers` 状态；默认 `orca` 模式零行为变更。
 
 ## 运行时配置（仓外文件）
 
@@ -16,6 +17,8 @@
 
 模板见 `../examples/config.example.bridge.json`（完整自建隔离桥）与 `../examples/config.example.dc.json`（Desktop Commander Remote 极简模式）。
 
+- `browser_driver`：默认 `"orca"`（随时可通过 `--driver cdp` / `--driver orca` 临时切换，或在配置中置为 `"cdp"` 启用按账号独立后台 Chrome 多号真并行）；
+- 可选 CDP 配置项：`browser_exe`（显式指定 Chrome 或 Edge 可执行文件）、`cdp_port_base`（默认 `19220`，账号 `N` 使用 `127.0.0.1:(19220 + N)`）、`chrome_profiles_dir`（默认 `<state_dir>/chrome-profiles`，按账号隔离 `acct-<N>`）、`cdp_endpoints`（按账号映射外部 CDP HTTP/WS 地址，例如 `{"1": "http://127.0.0.1:19221"}`，兼容 Edge / AdsPower，只接管不擅杀）；
 - `accounts` 同时兼容整数列表（如 `[0, 1]` 或 `[1, 2]`）或对象列表（每项含 `index`，可选 `label` 与 `enabled`）；
 - 可选 `allowed_origins` 用于追加允许的浏览器 `Origin`（默认已放行 `https://gemini.google.com` 与本机回环地址）。
 
@@ -30,8 +33,17 @@ python -B tools/web_worker.py batch --help
 python -B tools/web_worker.py wait --help
 python -B tools/web_worker.py rescue --help
 python -B tools/web_worker.py status --help
+python -B tools/web_worker.py login --help
+python -B tools/web_worker.py doctor --driver cdp --json
 python -B tools/bridge_server.py --help
 python -B tools/service_keeper.py --help
+```
+
+首次切换到 `cdp` 模式时，可按账号执行一次交互式登录：
+
+```bash
+python -B tools/web_worker.py login --account 1 --register
+python -B tools/web_worker.py doctor --driver cdp --json
 ```
 
 ## 离线单元测试

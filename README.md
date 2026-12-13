@@ -8,19 +8,21 @@
 
 1. **为什么能白嫖额外并发**：Google AI Ultra 20x 的**网页版（`gemini.google.com`）额度池与 Antigravity / API 共享池分开计费**，每个 20x 网页账号都有独立的高额配额。
 2. **怎么让网页版安全操作本机文件**：利用 Gemini 网页版官方的「自定义应用（Custom MCP）」把网页版安全连回你本机运行的隔离 MCP 桥，让它直接读文件、改代码、跑测试并交卷。
-3. **怎么实现多账号无上限并发**：通过 Orca 内置浏览器，按账号开启**单标签顺序发射、发完立刻关标签**，并由全局 `browser_ui.lock` 仅在短发射/救援窗口保护浏览器焦点不互抢；多个 20x 账号并行发射，不设任何人工并发上限，工具按各账号在途任务数自动均衡分流，并靠输出目录的 `SUMMARY.md` + `DONE.json` 回收结果。
+3. **怎么实现多账号无上限并发**：默认支持 **Orca 内置浏览器**（按账号短发射、由全局 `browser_ui.lock` 保护短发射/救援窗口）；更推荐切到 **独立后台 Chrome CDP 模式**（`--driver cdp` 或配置 `"browser_driver": "cdp"`），纯 Python 标准库 CDP 驱动按账号独立运行后台 Chrome 实例，每号持独立 `account_<N>.lock` **彻底零全局锁排队、告别 `/u/N` 账号漂移**，多个 20x 账号真正物理并行发射与自愈，不设任何人工并发上限，工具按各账号在途任务数自动均衡分流，并靠输出目录的 `SUMMARY.md` + `DONE.json` 回收结果。
 
 ---
 
 ## v2 重大升级特性
 
-- **全局跨进程浏览器 UI 互斥锁（`browser_ui.lock`）**：多账号/多会话同时派单或后台自愈时，仅在单单建页 → 切任务态 → 选模型 → 传附件 → 发送 → 确认跳链关页的几秒窗口内持锁独占 Orca 浏览器焦点，彻底消除多并发抢下拉菜单焦点的问题，云端仍保持 100% 无上限真并发。
-- **4 分支防卡死自愈守护与精确救援（`web-worker rescue`）**：`service_keeper.py` 内置后台轻量巡检（默认每 45 秒扫描空闲 `running` 且无在途命令的任务，可传 `--no-rescue` 关闭），配合 `wait` 与 `web-worker rescue --job-id <id>` 自动处理 4 类现场：
-  1. **精确单卡片安全核验弹窗**：严格要求单活跃确认卡片同时匹配敏感审核文案、精确 `job_id`、当前 `attempt` 与 8 工具白名单且仅有唯一允许按钮后才点击允许（校验不通过则返回 `approval_blocked` 停手留日志）；
+- **按账号独立后台 Chrome 纯标准库 CDP 驱动（零全局锁多号真并行）**：新增零第三方依赖的 `cdp_driver.py`（纯标准库 RFC 6455 WebSocket + CDP 客户端，自动绕过系统代理直连本机 `127.0.0.1:(19220 + N)`）。默认保留 `browser_driver = "orca"` 平滑回退；切换 `cdp` 后按账号隔离 `--user-data-dir=<state_dir>/chrome-profiles/acct-<N>` 并直达 `https://gemini.google.com/app?pli=1`，按账号持独立 `account_<N>.lock` 彻底消除跨号锁排队（保持 `UI/AccountLock -> job_<id>.lock` 锁序不变）；Windows 下以 Mode B 无抢焦点后台运行（`SW_SHOWNOACTIVATE` + 微作用域前台保护 + `SetWindowPos(HWND_BOTTOM, SWP_NOACTIVATE)`，无 `--enable-automation`、绝不触碰日常 Chrome `User Data`），支持 `--driver orca|cdp` 全局或 `batch` 逐项覆盖，以及 `cdp_endpoints` 接管外部 Chrome / Edge / AdsPower（只接管不擅杀）。
+- **交互式登录向导与 CDP 体检（`web-worker login` / `doctor`）**：新增 `web-worker login --account <N> [--register]` 打开独立账号可见窗口完成 Google 登录与 Custom MCP 绑定（带所有者 Token 的 `login_acct_<N>.marker` 通知 `service_keeper` 与派单礼让，需正面 Google 账号标识且无登录冲突才判就绪），并支持并发安全的 `--register` 原子写入配置；`web-worker doctor --driver cdp --json` 逐号检查 CDP 连通性、进程归属、版本、标签数与登录状态。
+- **全局锁 / 分账号锁跨进程互斥（`browser_ui.lock` / `account_<N>.lock`）**：`orca` 模式下由全局 `browser_ui.lock` 仅在短发射/救援窗口串行保护 Orca 浏览器焦点；`cdp` 模式下拆分为每号独立 `account_<N>.lock`，跨号 100% 并行零互抢。
+- **4 分支防卡死自愈守护与精确救援（`web-worker rescue`）**：`service_keeper.py` 内置后台轻量巡检（默认每 60 秒扫描空闲 `running` 且无在途命令的任务，可传 `--no-rescue` 关闭，透传生效 `browser_driver`，且在 `cdp` 模式下守护各账号隔离 Chrome 实例并写入 `keeper-status.json` 的 `browsers` 状态），配合 `wait` 与 `web-worker rescue --job-id <id>` 自动处理 4 类现场（`cdp` 模式下先非阻塞优先救援空闲账号，不因某号忙而阻挡全池）：
+  1. **精确单卡片安全核验弹窗**：严格要求单活跃确认卡片同时匹配敏感审核文案、精确 `job_id`、当前 `attempt` 与 8 工具白名单、校验跨号 URL 归属与唯一允许按钮，并在点击后确认弹窗真实消失才记 `approved`（否则返回 `approval_blocked` / `approval_unconfirmed` 停手留日志）；
   2. **撞步数自动续推**：确认当前页面匹配目标 `chat_url` 且停在明确完成末轮时，原会话轻续推收卷；
   3. **云端思考/运行中免打扰**：检测到思考中或仍有在途本地命令时自动跳过；
   4. **平台错误硬报错回收**：仅识别真实平台错误控件才硬报错回收（正文中普通文本提到限流等词不误杀），且行动前复核在途命令与任务状态。
-- **原生多模态附件上传（`--attach` / `attachments`）**：支持随单上传本地图片、PDF、视频与文档（自动校验可读性与敏感路径黑名单，按图片与 PDF/文档分组执行 `orca upload` 并逐组+总计校验挂载就绪后复检任务态与模型），让 `web-neon` / `web-carbon` 原生直接看原图、读 PDF。
+- **原生多模态附件上传（`--attach` / `attachments`）**：支持随单上传本地图片、PDF、视频与文档（自动校验可读性与敏感路径黑名单，按图片与 PDF/文档分组执行原生上传，CDP 下通过重复 `--file` / `DOM.setFileInputFiles` 精确传参避免含逗号文件名错传，逐组+总计校验挂载就绪后复检任务态与模型），让 `web-neon` / `web-carbon` 原生直接看原图、读 PDF。
 - **流式回收 `wait --any` 与清理后终态保留**：`wait --any` 支持任意一单先完即返实现流水线即时补位；已完结任务即使外部临时输出目录事后被清理，`status` 仍保留终态 `done` 并标记 `output_cleaned: true`（而现存损坏或代次失配的 `DONE.json` 严格标 `failed` + `done_valid: false`）。
 - **隔离桥性能与安全全面加固（0 第三方依赖、保留 8 工具）**：`grep_files` 优先本机 `rg`（`ripgrep`）、`read_files` 逐文件切片（`items` + 行号 + 符号大纲）、`edit_file` 原子多处编辑与 CRLF/模糊行号纠偏、`run_command` 支持 `background=true` + `cmd_id` / `wait_sec` 异步长轮询突破 120s 断连、**流式先脱敏后截断**防边界泄密、CLIXML/长日志压缩、纯 `sleep` 拦截与 `WinError 206` 预检。
 - **单会话原生并行子代理**：大型只读审计/多文件分析可在任务书中开启单会话并行子代理分头调桥读切片（硬护栏：写码严禁多子代理同时改同一文件，且仅主代理调用 `submit_done`）。
@@ -45,8 +47,10 @@
 
 ## 开始前的 3 个小确认
 
-- **环境**：已安装 **Orca**（终端运行 `orca --version` 正常）与 **Python 3.11+**（运行 `python --version` 或 `python3 --version` 确认，无需 `pip install` 任何第三方包）。
-- **登录与账号索引**：在 Orca 内置浏览器里登录你的 1 个或多个 Google AI Ultra 20x 账号，依次打开 `https://gemini.google.com/u/0/app`、`.../u/1/app`、`.../u/2/app`，记下哪些 `/u/<数字>/` 是你的 20x 账号，等会儿填进配置文件的 `"accounts"` 数组里。
+- **环境**：已安装 **Orca**（终端运行 `orca --version` 正常；若启用独立后台 Chrome CDP 模式还需本机安装 Chrome 或 Edge，或配置外部 `cdp_endpoints`）与 **Python 3.11+**（运行 `python --version` 或 `python3 --version` 确认，无需 `pip install` 任何第三方包）。
+- **登录与账号索引**：
+  - **默认 `orca` 模式**：在 Orca 内置浏览器里登录你的 1 个或多个 Google AI Ultra 20x 账号，依次打开 `https://gemini.google.com/u/0/app`、`.../u/1/app`、`.../u/2/app`，记下哪些 `/u/<数字>/` 是你的 20x 账号，等会儿填进配置文件的 `"accounts"` 数组里。
+  - **推荐 `cdp` 模式（按账号独立后台 Chrome，零全局锁真并行）**：配置 `"browser_driver": "cdp"`（或命令行加 `--driver cdp`），按账号运行 `web-worker login --account 1 --register` 在弹出的独立窗口里登录对应 Google 账号（仅第 1 次完成登录与绑定 Custom MCP），工具按账号隔离配置目录并直达 `/app?pli=1`，彻底告别 `/u/N` 账号漂移。
 - **网页语言建议设为「简体中文」**：自动化派单脚本会优先识别 Gemini 网页上的「任务」「打开模式选择器」「为 Gemini 输入提示」「发送」「发起新对话」等中文控件（内置核心按钮中英文兜底与延迟渲染轮询），建议将所用 Google 账号的 Gemini 网页版界面语言设为**简体中文**。
 
 ---
@@ -173,7 +177,9 @@
 
 #### 第 3 步：在每个 Gemini 20x 网页版账号绑定自定义应用（仅做 1 次）
 
-1. 在 Orca 内置浏览器里依次切换到你配置的每个 Gemini 20x 账号（`/u/0/`、`/u/1/`…）；
+1. 按你选择的浏览器驱动进入对应账号：
+   - **默认 `orca` 模式**：在 Orca 内置浏览器里依次切换到你配置的每个 Gemini 20x 账号（`/u/0/`、`/u/1/`…）；
+   - **独立 Chrome `cdp` 模式**：按账号依次执行 `web-worker login --account 1 --register`（可按需重复 `--account 2`…），在弹出的独立窗口完成 Google 登录；
 2. 打开「设置 / 应用 / 自定义应用」→ 添加自定义 MCP 应用：
    - **名称**：`Orca Local Worktree Bridge`（如改名请同步改配置里的 `bridge_app_name`）；
    - **URL**：填入你的 `public_url`（`https://<你的域名>/mcp/<你的随机密钥>`）；
@@ -182,8 +188,10 @@
 4. 回到本机终端运行验收命令：
    ```bash
    web-worker doctor --json
+   # 若使用独立后台 Chrome CDP 模式，请确认配置 "browser_driver": "cdp" 或加 --driver cdp：
+   web-worker doctor --driver cdp --json
    ```
-   看到顶层 `"ok": true`（`config`、`local_healthz`、`public_url` 的 `POST ping`、`orca` 全部 `true`），即部署完成！
+   看到顶层 `"ok": true`（`config`、`local_healthz`、`public_url` 的 `POST ping` 以及 `orca` 或 `cdp` 全部 `true`），即部署完成！
 
 ---
 
@@ -206,12 +214,12 @@
     ```bash
     ./install.sh --install-skill
     ```
-  - **开机常驻建议**（`service_keeper.py` 默认自带每 45 秒后台防卡死自愈巡检，如需关闭可加 `--no-rescue`）：
+  - **开机常驻建议**（`service_keeper.py` 默认自带每 60 秒后台防卡死自愈巡检，如需关闭可加 `--no-rescue`；配置 `"browser_driver": "cdp"` 或传 `--driver cdp` 时会自动守护各账号隔离 Chrome 并在 `keeper-status.json` 汇报 `browsers` 状态）：
     - **macOS**：可在 `~/Library/LaunchAgents/` 建一个 plist，把 `ProgramArguments` 设为 `["/usr/bin/env", "python3", "-B", "<仓库克隆目录>/tools/service_keeper.py", "--no-tunnel"]`（路线 B2 去掉 `--no-tunnel`），`KeepAlive` 设为 `true`，用 `launchctl load` 启动；
     - **Linux**：可在 `~/.config/systemd/user/gemini-web-worker.service` 建用户级 unit，执行 `python3 -B <仓库克隆目录>/tools/service_keeper.py`（路线 B1 加 `--no-tunnel`），配合 `systemctl --user enable --now gemini-web-worker`。
 - **如果你用 Magpie 管技能**：可直接从本仓库 `skill/gemini-web-worker` 导入 Magpie 技能库并同步到全部客户端；如果你已有自己的模型路由表，可把 `skill/routing-snippet.md`（含“网页版主力档（D 档）”通用路由示例）直接粘进去。
 
-### 多账号无上限扩容
+### 多账号无上限扩容与独立 Chrome CDP 切换
 
 只需在 `~/.orca/gemini-web-worker/config.json` 中追加账号索引即可，例如 4 个 20x 账号：
 
@@ -229,25 +237,43 @@
 ]
 ```
 
-工具**不设任何人工并发上限**，每次派单根据磁盘上各账号当前的活跃任务数自动均衡分流（如同时派 12 单给 3 个账号，自动 4+4+4 并行发射）。
+工具**不设任何人工并发上限**，每次派单根据磁盘上各账号当前的活跃任务数自动均衡分流（如同时派 12 单给 3 个账号，自动 4+4+4 并行发射）。若想启用按账号独立后台 Chrome、彻底消除跨号全局 `browser_ui.lock` 排队，在 `config.json` 增加以下可选配置（默认 `"browser_driver": "orca"` 平滑回退，也可随时用 `--driver cdp` / `--driver orca` 临时切换）：
+
+```json
+"browser_driver": "cdp",
+"cdp_port_base": 19220
+```
+
+- 其他可选 CDP 字段：`browser_exe`（显式指定 Chrome/Edge 路径）、`chrome_profiles_dir`（默认 `<state_dir>/chrome-profiles`）、`cdp_endpoints`（按账号映射外部 Chrome/Edge/AdsPower CDP 地址，如 `{"1": "http://127.0.0.1:19221"}`，只接管不擅杀）。
 
 ---
 
 ## 日常常用命令速查
 
-### 1. 派前体检
+### 1. 登录引导（CDP 模式）与派前体检
 
 ```bash
+# 按账号打开可见独立 Chrome 完成 Gemini 登录并自动注册进 config.json（仅首次需要）
+web-worker login --account 1 --register
+
+# 体检（配置了 "browser_driver": "cdp" 时自动检查各账号 CDP 连通、版本与登录态；也可显式传 --driver cdp）
 web-worker doctor --json
+web-worker doctor --driver cdp --json
 ```
 
 ### 2. 单任务派单（`web-worker run`）
 
 ```bash
-# 代码任务（指定独立隔离工作树 + 独立输出目录，推荐 UTF-8 任务文件）
+# 代码任务（指定独立隔离工作树 + 独立输出目录，推荐 UTF-8 任务文件；支持 --driver cdp|orca 覆盖）
 web-worker run --mode coding --model neon \
   --worktree /path/to/worktrees/feature-a \
   --output-dir /path/to/outputs/job-01 \
+  --task-file /path/to/task.md --async
+
+# 使用按账号独立后台 Chrome 真并行派单
+web-worker run --driver cdp --mode coding --model neon \
+  --worktree /path/to/worktrees/feature-b \
+  --output-dir /path/to/outputs/job-02 \
   --task-file /path/to/task.md --async
 
 # 硬只读跨家族审查（output-dir 必须严格落在 worktree 之外！）
@@ -293,7 +319,7 @@ web-worker rescue --job-id <job_id> --json
 web-worker status --active-only --json
 ```
 
-更多子命令细节直接跑 `web-worker --help`、`web-worker run --help`、`web-worker batch --help`、`web-worker wait --help`、`web-worker rescue --help` 查看。
+更多子命令细节直接跑 `web-worker --help`、`web-worker run --help`、`web-worker batch --help`、`web-worker wait --help`、`web-worker rescue --help`、`web-worker login --help` 查看。
 
 ---
 
@@ -311,8 +337,9 @@ web-worker status --active-only --json
 - **发单卡在找按钮 / 报错 `missing 任务 button`**：检查 Orca 内置浏览器里该账号是否已登录、且 Gemini 网页版界面语言是否为**简体中文**。
 - **添加自定义 MCP 时一直转圈或报 OAuth 错误**：检查 Cloudflare Tunnel 或 Caddy 是否已配置 `/.well-known/*` 返回 `404`。
 - **任务状态显示 `uncertain`**：说明点击发送后页面未确认跳转到 `/app/<对话ID>`，先去浏览器历史记录和 `web-worker status` 核对是否已经发出，**不要盲目重发**以免重复执行。
-- **任务卡在敏感操作确认弹窗或撞步数停在「完成」**：使用 `web-worker rescue --job-id <job_id> --json` 精确救援；若返回 `approval_blocked`，说明当前卡片校验未同时满足敏感审核文案、精确 `job_id`、当前 `attempt` 与 8 工具白名单，工具会安全停手以便人工核查。
-- **桥服务异常排查**：先跑 `web-worker doctor --json`，再看配置里 `state_dir` 下的 `keeper-status.json` 与 `active-cmds.json`，能一眼定位是本机桥、反向隧道还是公网入口问题。
+- **任务卡在敏感操作确认弹窗或撞步数停在「完成」**：使用 `web-worker rescue --job-id <job_id> --json` 精确救援；若返回 `approval_blocked` 或 `approval_unconfirmed`，说明当前卡片校验未同时满足敏感审核文案、精确 `job_id`、当前 `attempt`、8 工具白名单及弹窗真实消失验证，工具会安全停手以便人工核查。
+- **CDP 模式下提示 `login_required` 或 `ownership_mismatch`**：运行 `web-worker login --account <N> --register` 在独立可见窗口登录对应账号；若某端口被非本工具启动的外部进程占用且未配置 `cdp_endpoints`，工具会拒绝接管或强杀，请调整 `cdp_port_base` 或排查端口占用。
+- **桥服务异常排查**：先跑 `web-worker doctor --json`（CDP 模式加 `--driver cdp`），再看配置里 `state_dir` 下的 `keeper-status.json`（含 `cdp` 模式下的 `browsers` 状态）与 `active-cmds.json`，能一眼定位是本机桥、反向隧道、公网入口还是账号 Chrome 实例问题。
 
 ---
 
@@ -327,8 +354,9 @@ gemini-web-worker/
 ├── install.sh                             # macOS / Linux 幂等一键安装脚本
 ├── tools/
 │   ├── bridge_server.py                   # 本地多线程 StreamableHTTP MCP 隔离桥
-│   ├── web_worker.py                      # 多账号并发派单 CLI（run/batch/wait/rescue/status/doctor）
-│   ├── service_keeper.py                  # 本地桥、SSH 反向隧道与后台自愈巡检守护进程
+│   ├── cdp_driver.py                      # 纯标准库按账号独立后台 Chrome CDP 驱动
+│   ├── web_worker.py                      # 多账号并发派单 CLI（run/batch/wait/rescue/status/doctor/login）
+│   ├── service_keeper.py                  # 本地桥、SSH 反向隧道、CDP 浏览器与自愈巡检守护进程
 │   └── README.md                          # 工具组件与配置说明
 ├── skill/
 │   ├── gemini-web-worker/SKILL.md         # 通用 Orca / Magpie AI 技能
@@ -340,7 +368,7 @@ gemini-web-worker/
 │   ├── cloudflared-config.example.yml     # Cloudflare Tunnel ingress 示例
 │   └── Caddyfile.example                  # Linux 服务器 Caddyfile 示例
 └── tests/
-    └── test_gemini_web_worker.py          # 零外网依赖离线单元测试（58 条用例）
+    └── test_gemini_web_worker.py          # 零外网依赖离线单元测试（122 条用例）
 ```
 
 在仓库根目录可直接运行全套离线单元测试（无需浏览器、无需公网、零第三方依赖）：

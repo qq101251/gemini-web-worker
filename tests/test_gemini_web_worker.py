@@ -5,7 +5,11 @@ Runs 100% offline with zero third-party dependencies, no real browser, and no ex
 
 from __future__ import annotations
 
+import base64
 import concurrent.futures
+import contextlib
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
 import json
@@ -13,6 +17,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,6 +26,7 @@ import time
 from typing import Any
 import unittest
 from unittest.mock import patch
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL_DIR = ROOT / "tools"
@@ -39,6 +45,7 @@ def _load_module(name: str, file_path: Path):
 
 
 bridge_server = _load_module("bridge_server", TOOL_DIR / "bridge_server.py")
+cdp_driver = _load_module("cdp_driver", TOOL_DIR / "cdp_driver.py")
 web_worker = _load_module("web_worker", TOOL_DIR / "web_worker.py")
 service_keeper = _load_module("service_keeper", TOOL_DIR / "service_keeper.py")
 
@@ -9355,6 +9362,3379 @@ process.stdout.write(JSON.stringify({ result }));
             self.assertFalse(busy)
             self.assertEqual(mounted, 2)
             self.assertIn("missing_mounted_files=['doc.pdf']", detail)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+def _ws_server_encode_frame(opcode: int, payload: bytes, *, fin: bool = True) -> bytes:
+    b0 = (0x80 if fin else 0x00) | (opcode & 0x0F)
+    n = len(payload)
+    if n < 126:
+        return bytes([b0, n]) + payload
+    if n <= 0xFFFF:
+        return bytes([b0, 126]) + struct.pack("!H", n) + payload
+    return bytes([b0, 127]) + struct.pack("!Q", n) + payload
+
+
+def _ws_server_recv_frame(conn: socket.socket) -> tuple[bool, int, bool, bytes]:
+    def _rx(k: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < k:
+            chunk = conn.recv(k - len(buf))
+            if not chunk:
+                raise EOFError("peer closed")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    hdr = _rx(2)
+    fin = bool(hdr[0] & 0x80)
+    opcode = hdr[0] & 0x0F
+    masked = bool(hdr[1] & 0x80)
+    length = hdr[1] & 0x7F
+    if length == 126:
+        (length,) = struct.unpack("!H", _rx(2))
+    elif length == 127:
+        (length,) = struct.unpack("!Q", _rx(8))
+    mask = _rx(4) if masked else b""
+    payload = _rx(length)
+    if masked:
+        payload = cdp_driver._xor_mask(payload, mask)
+    return fin, opcode, masked, payload
+
+
+class PerAccountCDPDriverTests(unittest.TestCase):
+    """Offline positive & negative tests for stdlib CDP driver, AccountLock concurrency, login, doctor & keeper."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(
+            prefix="gww_cdp_test_", dir=str(TEMP_ROOT) if TEMP_ROOT else None
+        )
+        self.base = Path(self._tmp.name)
+        self.state_dir = self.base / "state"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.work_dir = self.base / "work"
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.cfg_path = self.base / "config.json"
+        self.cfg_raw: dict[str, Any] = {
+            "local_host": "127.0.0.1",
+            "local_port": 18791,
+            "remote_ssh_host": "test-host",
+            "remote_port": 18791,
+            "secret_path": VALID_TEST_SECRET,
+            "public_url": f"https://example.com{VALID_TEST_SECRET}",
+            "state_dir": str(self.state_dir),
+            "default_backend": "bridge",
+            "default_model": "neon",
+            "browser_driver": "cdp",
+            "cdp_port_base": 19280,
+            "accounts": [1, 2],
+        }
+        bridge_server.atomic_write_json(self.cfg_path, self.cfg_raw)
+        self.cfg = bridge_server.load_config(self.cfg_path)
+        cdp_driver.enrich_config(self.cfg)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _make_fake_gemini_runner(
+        self,
+        *,
+        url_recorder: list[str] | None = None,
+        on_tab_create: Any = None,
+        approval_job_id: str | None = None,
+        approval_attempt: int = 1,
+        actual_chat_url: str | None = None,
+    ):
+        state = {"tab_seq": 0, "task_active": False, "pages": {}}
+
+        def _runner(args: list[str], stdin_text: str | None = None, timeout: int = 45) -> dict[str, Any]:
+            del stdin_text, timeout
+            cmd = args[0]
+            if cmd == "tab" and args[1] == "create":
+                url = args[args.index("--url") + 1]
+                if url_recorder is not None:
+                    url_recorder.append(url)
+                if on_tab_create is not None:
+                    on_tab_create(url)
+                state["tab_seq"] += 1
+                pid = f"page_{state['tab_seq']}"
+                state["pages"][pid] = {"url": url, "sent": False}
+                return {"ok": True, "result": {"browserPageId": pid}}
+            if cmd == "tab" and args[1] == "close":
+                return {"ok": True, "result": {"closed": True}}
+            if cmd == "tab" and args[1] == "list":
+                return {"ok": True, "result": {"tabs": []}}
+            if cmd == "snapshot":
+                pid = args[args.index("--page") + 1]
+                if approval_job_id is not None:
+                    if state["pages"][pid].get("approved"):
+                        return {
+                            "ok": True,
+                            "text": 'textbox "为 Gemini 输入提示" [ref=e4]',
+                        }
+                    return {
+                        "ok": True,
+                        "text": 'button "允许" [ref=e9]\ntextbox "为 Gemini 输入提示" [ref=e4]',
+                    }
+                task_line = (
+                    'button "取消选择 任务" [ref=e2] [pressed=true]'
+                    if state["task_active"]
+                    else 'button "任务" [ref=e2] [pressed=false]'
+                )
+                return {
+                    "ok": True,
+                    "text": (
+                        f"{task_line}\n"
+                        'button "打开模式选择器，当前模式为“Neon”" [ref=e3]\n'
+                        'textbox "为 Gemini 输入提示" [ref=e4]\n'
+                        'button "发送" [ref=e5]'
+                    ),
+                }
+            if cmd == "click":
+                pid = args[args.index("--page") + 1]
+                if "--element" in args:
+                    el = args[args.index("--element") + 1]
+                    if el == "@e2":
+                        state["task_active"] = True
+                    elif el == "@e5":
+                        state["pages"][pid]["sent"] = True
+                elif "--selector" in args and approval_job_id is not None:
+                    state["pages"][pid]["approved"] = True
+                return {"ok": True, "result": {}}
+            if cmd == "fill":
+                return {"ok": True, "result": {"effects": {"page": {"lines": ['button "发送" [ref=e5]']}}}}
+            if cmd == "eval":
+                pid = args[args.index("--page") + 1]
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    if approval_job_id is not None:
+                        return {
+                            "ok": True,
+                            "result": {"result": actual_chat_url or state["pages"][pid]["url"]},
+                        }
+                    if state["pages"][pid].get("sent"):
+                        return {
+                            "ok": True,
+                            "result": {"result": f"https://gemini.google.com/app/chat{pid}123456"},
+                        }
+                    return {"ok": True, "result": {"result": state["pages"][pid]["url"]}}
+                if "aria-pressed" in expr:
+                    return {"ok": True, "result": {"result": state["task_active"]}}
+                if approval_job_id is not None and "data-gww-approve-target" in expr:
+                    if state["pages"][pid].get("approved"):
+                        return {
+                            "ok": True,
+                            "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})},
+                        }
+                    card_txt = (
+                        "请审核你认为可能敏感的操作和信息\n"
+                        f"Job id: {approval_job_id}\n"
+                        f"Attempt: {approval_attempt}\n"
+                        "工具: read_files"
+                    )
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "button_count": 1,
+                                    "ambiguous": False,
+                                    "card_found": True,
+                                    "card_kind": "sensitive_review",
+                                    "card_text": card_txt,
+                                    "button_selector": '[data-gww-approve-target="tok1"]',
+                                }
+                            )
+                        },
+                    }
+                if "platform_err_text" in expr:
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {"page_text": f"Job id: {approval_job_id}", "platform_err_text": "", "dom_generating": False}
+                            )
+                        },
+                    }
+                return {"ok": True, "result": {"result": None}}
+            return {"ok": True, "result": {}}
+
+        return _runner
+
+    # 1. RFC 6455: leftover bytes after HTTP 101, client mask, 126/127 ext lengths, FIN=0 frag + interleaved Ping->Pong, timeout
+    def test_cdp_rfc6455_leftover_bytes_extended_lengths_fragmentation_and_ping_pong(self) -> None:
+        observed: dict[str, Any] = {"masked_flags": [], "client_payload_lens": [], "pongs": []}
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(1)
+        port = srv_sock.getsockname()[1]
+
+        def _server() -> None:
+            conn, _ = srv_sock.accept()
+            with conn:
+                conn.settimeout(5.0)
+                req_buf = bytearray()
+                while b"\r\n\r\n" not in req_buf:
+                    req_buf.extend(conn.recv(4096))
+                req_txt = req_buf.decode("latin-1")
+                sec_key = ""
+                for line in req_txt.split("\r\n"):
+                    if line.lower().startswith("sec-websocket-key:"):
+                        sec_key = line.split(":", 1)[1].strip()
+                accept = base64.b64encode(
+                    hashlib.sha1((sec_key + cdp_driver.WS_MAGIC_GUID).encode("ascii")).digest()
+                ).decode("ascii")
+                # Coalesce an async CDP event right after \r\n\r\n in the exact same TCP packet!
+                leftover_evt = _ws_server_encode_frame(
+                    0x1, json.dumps({"method": "Target.targetCreated", "params": {"ok": 1}}).encode("utf-8")
+                )
+                handshake = (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                ).encode("ascii") + leftover_evt
+                conn.sendall(handshake)
+
+                # Handle 3 RPCs (small <126B, medium 126-ext >300B, large 127-ext >70000B)
+                for expected_idx in range(3):
+                    fin, op, masked, payload = _ws_server_recv_frame(conn)
+                    observed["masked_flags"].append(masked)
+                    observed["client_payload_lens"].append(len(payload))
+                    msg = json.loads(payload.decode("utf-8"))
+                    if expected_idx == 0:
+                        # Reply via FIN=0 fragmented text with an interleaved Ping (0x9) in the middle!
+                        full_reply = json.dumps(
+                            {"id": msg["id"], "result": {"echo": msg["params"]["v"], "zh": "你好世界"}}
+                        ).encode("utf-8")
+                        mid = len(full_reply) // 2
+                        conn.sendall(_ws_server_encode_frame(0x1, full_reply[:mid], fin=False))
+                        conn.sendall(_ws_server_encode_frame(0x9, b"hb-42", fin=True))
+                        # Expect automatic Pong frame back from client!
+                        p_fin, p_op, p_masked, p_payload = _ws_server_recv_frame(conn)
+                        observed["pongs"].append((p_fin, p_op, p_masked, p_payload))
+                        conn.sendall(_ws_server_encode_frame(0x0, full_reply[mid:], fin=True))
+                    else:
+                        reply = json.dumps(
+                            {"id": msg["id"], "result": {"len": len(msg["params"]["blob"])}}
+                        ).encode("utf-8")
+                        conn.sendall(_ws_server_encode_frame(0x1, reply, fin=True))
+
+                # 4th RPC: intentionally stall so client hard-timeout triggers cleanly
+                try:
+                    _ws_server_recv_frame(conn)
+                    time.sleep(1.0)
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=_server, daemon=True)
+        t.start()
+        try:
+            with cdp_driver.CDPClient(f"ws://127.0.0.1:{port}/devtools/browser/test", connect_timeout=5.0) as cli:
+                r1 = cli.send("Test.small", {"v": "ok"}, timeout=5.0)
+                self.assertEqual(r1, {"echo": "ok", "zh": "你好世界"})
+                # Coalesced leftover event after 101 must have been captured without corruption
+                evts = cli.drain_events()
+                self.assertEqual(len(evts), 1)
+                self.assertEqual(evts[0]["method"], "Target.targetCreated")
+
+                # 126 extended length (> 125B and <= 65535B)
+                r2 = cli.send("Test.med", {"blob": "x" * 500}, timeout=5.0)
+                self.assertEqual(r2["len"], 500)
+
+                # 127 extended length (> 65535B)
+                r3 = cli.send("Test.big", {"blob": "y" * 70000}, timeout=5.0)
+                self.assertEqual(r3["len"], 70000)
+
+                # Hard RPC timeout marks client broken/closed
+                with self.assertRaises(TimeoutError):
+                    cli.send("Test.stall", {}, timeout=0.2)
+                self.assertFalse(cli.is_open())
+        finally:
+            srv_sock.close()
+            t.join(timeout=3.0)
+
+        self.assertEqual(observed["masked_flags"], [True, True, True])
+        self.assertEqual(len(observed["pongs"]), 1)
+        self.assertEqual(observed["pongs"][0], (True, 0xA, True, b"hb-42"))
+        self.assertGreater(observed["client_payload_lens"][2], 70000)
+
+    # 2. ProxyHandler({}) bypasses HTTP_PROXY / WinInet / Clash for loopback CDP HTTP calls
+    def test_cdp_http_no_proxy_opener_bypasses_system_proxy(self) -> None:
+        # build_opener(ProxyHandler({})) strips default ProxyHandler completely so no proxy can intercept loopback.
+        self.assertFalse(
+            any(isinstance(h, urllib.request.ProxyHandler) for h in cdp_driver._NO_PROXY_OPENER.handlers)
+        )
+        fresh_opener = cdp_driver.build_no_proxy_opener()
+        self.assertFalse(
+            any(isinstance(h, urllib.request.ProxyHandler) for h in fresh_opener.handlers)
+        )
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/json/version":
+                    body = json.dumps(
+                        {"Browser": "Chrome/158.0.0.0", "webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/browser/a"}
+                    ).encode("utf-8")
+                elif self.path == "/json/list":
+                    body = json.dumps([{"type": "page", "id": "p1"}, {"type": "worker", "id": "w1"}]).encode("utf-8")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            with patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1"}):
+                probe = cdp_driver.probe_cdp_endpoint(f"http://127.0.0.1:{port}", timeout=3.0)
+            self.assertTrue(probe["ok"], msg=probe)
+            self.assertEqual(probe["browser_version"], "Chrome/158.0.0.0")
+            self.assertEqual(probe["open_tabs"], 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3.0)
+
+    # 3. Mode B launch args invariants + default daily Chrome/Edge User Data protection guard
+    def test_cdp_mode_b_launch_args_and_default_user_data_guard(self) -> None:
+        profile_dir = self.state_dir / "chrome-profiles" / "acct-1"
+        args = cdp_driver.build_chrome_launch_args(
+            "chrome.exe", profile_dir, 19221, window_size="1280,900"
+        )
+        self.assertIn("--remote-debugging-address=127.0.0.1", args)
+        self.assertIn("--remote-debugging-port=19221", args)
+        self.assertIn("--no-first-run", args)
+        self.assertIn("--no-default-browser-check", args)
+        self.assertIn("--disable-background-timer-throttling", args)
+        self.assertIn("--disable-backgrounding-occluded-windows", args)
+        self.assertIn("--disable-renderer-backgrounding", args)
+        self.assertIn("--window-size=1280,900", args)
+        self.assertNotIn("--enable-automation", args)
+        self.assertFalse(any(a.startswith("--headless") for a in args))
+
+        # Refuses daily Chrome/Edge User Data dir and any subpath inside it!
+        forbidden_dirs = cdp_driver._default_browser_user_data_dirs()
+        self.assertTrue(forbidden_dirs)
+        with self.assertRaises(PermissionError):
+            cdp_driver.assert_safe_profile_dir(forbidden_dirs[0])
+        with self.assertRaises(PermissionError):
+            cdp_driver.assert_safe_profile_dir(forbidden_dirs[0] / "Default")
+
+    # 4. Config resolution precedence (default orca, config.json cdp, CLI override, external cdp_endpoints)
+    def test_cdp_config_resolution_precedence_and_external_endpoints(self) -> None:
+        # Default with empty/orca config is "orca"
+        self.assertEqual(cdp_driver.resolve_browser_driver({"state_dir": str(self.state_dir)}), "orca")
+        # Raw bridge_server.load_config result still resolves config.json's browser_driver="cdp"!
+        loaded_only = bridge_server.load_config(self.cfg_path)
+        self.assertNotIn("browser_driver", loaded_only)
+        self.assertEqual(cdp_driver.resolve_browser_driver(loaded_only), "cdp")
+        # Explicit override wins over config.json
+        self.assertEqual(cdp_driver.resolve_browser_driver(loaded_only, driver_override="orca"), "orca")
+        with self.assertRaises(ValueError):
+            cdp_driver.resolve_browser_driver(loaded_only, driver_override="invalid")
+
+        # External cdp_endpoints (HTTP + WS): attach-only, never launch or kill
+        cfg_ext = {
+            **self.cfg,
+            "cdp_endpoints": {
+                "1": "http://127.0.0.1:29221",
+                "u/2": "ws://127.0.0.1:29222/devtools/browser/ext",
+            },
+        }
+        mgr = cdp_driver.ChromeAccountManager(cfg_ext)
+        self.assertTrue(mgr.is_external(1))
+        self.assertTrue(mgr.is_external(2))
+        self.assertEqual(mgr.endpoint_url(1), "http://127.0.0.1:29221")
+        self.assertEqual(mgr.endpoint_url(2), "ws://127.0.0.1:29222/devtools/browser/ext")
+        with self.assertRaises(ValueError):
+            mgr.launch_account(1)
+        # stop_account on external endpoint MUST be a safe no-op
+        with patch.object(cdp_driver, "find_pids_by_profile_dir", side_effect=AssertionError("must not scan")):
+            ok, err = mgr.stop_account(1)
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+
+        with self.assertRaises(ValueError):
+            cdp_driver.get_cdp_endpoints({"cdp_endpoints": {"1": "ftp://bad.local"}})
+
+    # 5. AXTree formatting -> Orca-compatible snapshot lines + regex & ref map verification
+    def test_cdp_format_ax_tree_snapshot_and_orca_regex_compatibility(self) -> None:
+        nodes = [
+            {"nodeId": "1", "ignored": True, "role": {"value": "button"}, "name": {"value": "隐藏"}, "backendDOMNodeId": 10},
+            {"nodeId": "2", "ignored": False, "role": {"value": "StaticText"}, "name": {"value": "正文"}, "backendDOMNodeId": 11},
+            {
+                "nodeId": "3",
+                "ignored": False,
+                "role": {"value": "ToggleButton"},
+                "name": {"value": "任务"},
+                "backendDOMNodeId": 101,
+                "properties": [{"name": "pressed", "value": {"value": "true"}}],
+            },
+            {
+                "nodeId": "4",
+                "ignored": False,
+                "role": {"value": "button"},
+                "name": {"value": '打开模式选择器，当前模式为“Neon”'},
+                "backendDOMNodeId": 102,
+                "properties": [{"name": "expanded", "value": {"value": False}}],
+            },
+            {
+                "nodeId": "5",
+                "ignored": False,
+                "role": {"value": "menuitemradio"},
+                "name": {"value": "4 Carbon"},
+                "backendDOMNodeId": 103,
+                "properties": [{"name": "checked", "value": {"value": "false"}}],
+            },
+            {
+                "nodeId": "6",
+                "ignored": False,
+                "role": {"value": "textbox"},
+                "name": {"value": "为 Gemini 输入提示"},
+                "backendDOMNodeId": 104,
+            },
+            {
+                "nodeId": "7",
+                "ignored": False,
+                "role": {"value": "button"},
+                "name": {"value": "允许"},
+                "backendDOMNodeId": 105,
+                "properties": [{"name": "disabled", "value": {"value": True}}],
+            },
+            {
+                "nodeId": "8",
+                "ignored": False,
+                "role": {"value": "alert"},
+                "name": {"value": ""},
+                "childIds": ["9"],
+            },
+            {"nodeId": "9", "ignored": False, "role": {"value": "StaticText"}, "name": {"value": "已达到使用上限"}},
+        ]
+        snap, ref_map = cdp_driver.format_ax_tree_snapshot(nodes)
+        self.assertNotIn("隐藏", snap)
+        self.assertNotIn("正文", snap)
+        self.assertEqual(ref_map["@e1"], 101)
+        self.assertEqual(ref_map["@e4"], 104)
+        self.assertTrue(web_worker.is_task_mode_active(snap))
+        self.assertEqual(web_worker.find_model_selector(snap), "@e2")
+        self.assertTrue(web_worker._is_model_selected(snap, "Neon"))
+        self.assertEqual(web_worker._find_model_option(snap, "Carbon"), "@e3")
+        self.assertEqual(web_worker.find_ref(snap, web_worker.PROMPT_TEXTBOX_RE), "@e4")
+        # Disabled "允许" button MUST be skipped by _find_enabled_allow_refs
+        self.assertEqual(web_worker._find_enabled_allow_refs(snap), [])
+        # Alert text extracted from descendant StaticText
+        alerts = web_worker._extract_snap_alert_lines(snap)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("已达到使用上限", alerts[0])
+
+    # 6. CDPRunner 8-verb contract, multiline UTF-8 fill (zero Enter keydown), zero-rect guard & multi-file upload
+    def test_cdp_runner_8_verbs_and_zorder_reassert_and_zero_rect_guard(self) -> None:
+        calls: list[tuple[str, dict[str, Any] | None, str | None]] = []
+        zorder_calls: list[int] = []
+        zero_rect = {"enabled": False}
+
+        class _FakeClient:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def is_open(self) -> bool:
+                return not self.closed
+
+            def close(self) -> None:
+                self.closed = True
+
+            def send(
+                self,
+                method: str,
+                params: dict[str, Any] | None = None,
+                *,
+                session_id: str | None = None,
+                timeout: float = 45.0,
+            ) -> dict[str, Any]:
+                del timeout
+                calls.append((method, params, session_id))
+                if method == "Target.createTarget":
+                    return {"targetId": "tgt-1"}
+                if method == "Target.attachToTarget":
+                    return {"sessionId": "sid-1"}
+                if method == "Target.getTargets":
+                    return {
+                        "targetInfos": [
+                            {"targetId": "tgt-1", "type": "page", "url": "https://gemini.google.com/app", "title": "Gemini"},
+                            {"targetId": "sw-1", "type": "service_worker", "url": "https://gemini.google.com/sw.js"},
+                        ]
+                    }
+                if method == "Runtime.evaluate":
+                    expr = (params or {}).get("expression", "")
+                    if "readyState" in expr:
+                        return {"result": {"value": {"state": "complete", "href": "https://gemini.google.com/app"}}}
+                    if expr == "throw_err()":
+                        return {"exceptionDetails": {"text": "Uncaught Error: boom"}}
+                    return {"result": {"value": "eval-ok"}}
+                if method == "Accessibility.getFullAXTree":
+                    return {
+                        "nodes": [
+                            {"nodeId": "1", "ignored": False, "role": {"value": "button"}, "name": {"value": "发送"}, "backendDOMNodeId": 701},
+                            {"nodeId": "2", "ignored": False, "role": {"value": "textbox"}, "name": {"value": "为 Gemini 输入提示"}, "backendDOMNodeId": 702},
+                        ]
+                    }
+                if method == "DOM.resolveNode":
+                    return {"object": {"objectId": f"obj-{(params or {}).get('backendNodeId') or (params or {}).get('nodeId')}"}}
+                if method == "DOM.getDocument":
+                    return {"root": {"nodeId": 10}}
+                if method == "DOM.querySelector":
+                    return {"nodeId": 55}
+                if method == "Runtime.callFunctionOn":
+                    decl = (params or {}).get("functionDeclaration", "")
+                    if "scrollIntoView" in decl and "isContentEditable" not in decl:
+                        if zero_rect["enabled"]:
+                            return {"result": {"value": {"x": 0, "y": 0, "width": 0, "height": 0}}}
+                        return {"result": {"value": {"x": 120.5, "y": 240.5, "width": 80, "height": 32}}}
+                    return {"result": {"value": {"ok": True, "kind": "contenteditable", "width": 400, "height": 60}}}
+                return {"success": True}
+
+        class _FakeMgr:
+            def push_account_to_bottom(self, acc: int) -> int:
+                zorder_calls.append(acc)
+                return 1
+
+        f1 = self.base / "img.png"
+        f2 = self.base / "spec.pdf"
+        f1.write_bytes(b"\x89PNG\r\n\x1a\n")
+        f2.write_bytes(b"%PDF-1.4\n")
+
+        fake_cli = _FakeClient()
+        runner = cdp_driver.CDPRunner(
+            "ws://127.0.0.1:19281/devtools/browser/fake",
+            client=fake_cli,  # type: ignore[arg-type]
+            manager=_FakeMgr(),  # type: ignore[arg-type]
+            account=1,
+            sleep_fn=lambda _s: None,
+        )
+        try:
+            tab = runner(["tab", "create", "--url", "https://gemini.google.com/app", "--json"])
+            self.assertEqual(tab["result"]["browserPageId"], "tgt-1")
+            self.assertTrue(zorder_calls)
+
+            listed = runner(["tab", "list", "--json"])
+            self.assertEqual(len(listed["result"]["tabs"]), 1)
+
+            snap = runner(["snapshot", "--page", "tgt-1", "--interactive"])
+            self.assertIn('button "发送" [ref=e1]', snap["text"])
+            self.assertIn('textbox "为 Gemini 输入提示" [ref=e2]', snap["text"])
+
+            # Click by @e1 dispatches mouseMoved -> mousePressed -> mouseReleased
+            runner(["click", "--page", "tgt-1", "--element", "@e1", "--json"])
+            mouse_types = [
+                p["type"] for m, p, _ in calls if m == "Input.dispatchMouseEvent" and p is not None
+            ]
+            self.assertEqual(mouse_types, ["mouseMoved", "mousePressed", "mouseReleased"])
+
+            # Negative: zero-sized invisible element MUST fail click
+            zero_rect["enabled"] = True
+            with self.assertRaisesRegex(RuntimeError, r"not visible"):
+                runner(["click", "--page", "tgt-1", "--selector", "[data-gww-approve-target='x']", "--json"])
+            zero_rect["enabled"] = False
+
+            # Multiline UTF-8 / Chinese fill uses Input.insertText, NEVER Input.dispatchKeyEvent Enter
+            multiline_prompt = "第一行：请检查代码\r\n第二行：不要提前发送\n第三行：完成"
+            runner(
+                ["fill", "--page", "tgt-1", "--element", "@e2", "--value-stdin", "--json"],
+                stdin_text=multiline_prompt,
+            )
+            insert_calls = [p for m, p, _ in calls if m == "Input.insertText"]
+            self.assertEqual(len(insert_calls), 1)
+            self.assertEqual(insert_calls[0]["text"], "第一行：请检查代码\n第二行：不要提前发送\n第三行：完成")
+            self.assertFalse(any(m == "Input.dispatchKeyEvent" for m, _, _ in calls))
+
+            # Upload passes resolved paths directly to DOM.setFileInputFiles
+            runner(
+                [
+                    "upload",
+                    "--page",
+                    "tgt-1",
+                    "--selector",
+                    web_worker.MEDIA_UPLOAD_SELECTOR,
+                    "--files",
+                    f"{f1},{f2}",
+                    "--json",
+                ]
+            )
+            upload_calls = [p for m, p, _ in calls if m == "DOM.setFileInputFiles"]
+            self.assertEqual(len(upload_calls), 1)
+            self.assertEqual(upload_calls[0]["files"], [str(f1.resolve()), str(f2.resolve())])
+
+            # Negative: upload missing file fails fast
+            with self.assertRaises(FileNotFoundError):
+                runner(["upload", "--page", "tgt-1", "--selector", "input", "--files", str(self.base / "nope.png"), "--json"])
+
+            # Eval returns value & raises on exceptionDetails
+            ev = runner(["eval", "--page", "tgt-1", "--expression", "1+1", "--json"])
+            self.assertEqual(ev["result"]["result"], "eval-ok")
+            with self.assertRaisesRegex(RuntimeError, r"CDP eval exception"):
+                runner(["eval", "--page", "tgt-1", "--expression", "throw_err()", "--json"])
+
+            # Goto clears stale refs -> stale @e1 must fail
+            runner(["goto", "--page", "tgt-1", "--url", "https://gemini.google.com/app", "--json"])
+            with self.assertRaisesRegex(RuntimeError, r"Unknown or stale accessibility ref"):
+                runner(["click", "--page", "tgt-1", "--element", "@e1", "--json"])
+
+            runner(["tab", "close", "--page", "tgt-1", "--json"])
+        finally:
+            runner.close()
+        self.assertTrue(fake_cli.closed)
+
+    # 7. Login marker deference (live PID blocks Z-order push & force-launch; dead PID auto-cleans)
+    def test_cdp_login_marker_stale_pid_cleanup_and_zorder_deference(self) -> None:
+        marker = cdp_driver.write_login_marker(self.state_dir, 1, pid=os.getpid())
+        self.assertTrue(marker.is_file())
+        self.assertTrue(cdp_driver.is_login_active(self.state_dir, 1))
+
+        mgr = cdp_driver.ChromeAccountManager(self.cfg)
+        with patch.object(cdp_driver, "send_process_windows_to_bottom", side_effect=AssertionError("must not push")):
+            self.assertEqual(mgr.push_account_to_bottom(1, pid=12345), 0)
+
+        with patch.object(mgr, "probe_account", return_value={"ok": False, "error": "down"}):
+            with self.assertRaisesRegex(RuntimeError, r"active interactive login"):
+                mgr.ensure_running(1, visible_interactive=False)
+
+        # Dead PID marker auto-cleans
+        cdp_driver.write_login_marker(self.state_dir, 1, pid=999999)
+        self.assertFalse(cdp_driver.is_login_active(self.state_dir, 1, pid_alive_fn=lambda _p: False))
+        self.assertFalse(marker.exists())
+
+        # Non-JSON plain marker is fail-safe active
+        marker.write_text("active", encoding="utf-8")
+        self.assertTrue(cdp_driver.is_login_active(self.state_dir, 1))
+        cdp_driver.clear_login_marker(self.state_dir, 1)
+        self.assertFalse(cdp_driver.is_login_active(self.state_dir, 1))
+
+    # 8. Exact --user-data-dir process matching & targeted cleanup NEVER uses taskkill /IM chrome.exe
+    def test_cdp_cmdline_matching_and_precise_stop_never_uses_im_chrome(self) -> None:
+        acct1_dir = self.state_dir / "chrome-profiles" / "acct-1"
+        acct10_dir = self.state_dir / "chrome-profiles" / "acct-10"
+        self.assertTrue(
+            cdp_driver._cmdline_matches_profile_dir(
+                f'"chrome.exe" --user-data-dir="{acct1_dir}" --remote-debugging-port=19281',
+                acct1_dir,
+            )
+        )
+        # Sibling prefix acct-10 MUST NOT match acct-1!
+        self.assertFalse(
+            cdp_driver._cmdline_matches_profile_dir(
+                f'"chrome.exe" --user-data-dir="{acct10_dir}" --remote-debugging-port=19290',
+                acct1_dir,
+            )
+        )
+        self.assertFalse(
+            cdp_driver._cmdline_matches_profile_dir(
+                f"Get-CimInstance Win32_Process --user-data-dir={acct1_dir}",
+                acct1_dir,
+            )
+        )
+
+        mgr = cdp_driver.ChromeAccountManager(self.cfg)
+        tk_cmds: list[list[str]] = []
+        posix_kills: list[tuple[int, int]] = []
+        alive_pids = {44112}
+
+        def _fake_run(cmd: list[str], **_kw: Any):
+            tk_cmds.append(list(cmd))
+            if "/PID" in [c.upper() for c in cmd]:
+                idx = [c.upper() for c in cmd].index("/PID")
+                alive_pids.discard(int(cmd[idx + 1]))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def _fake_os_kill(pid: int, sig: int) -> None:
+            posix_kills.append((pid, sig))
+            alive_pids.discard(pid)
+
+        def _fake_scan(_d: Any, **_kw: Any) -> list[int]:
+            return sorted(alive_pids)
+
+        with (
+            patch.object(cdp_driver, "probe_cdp_endpoint", return_value={"ok": False}),
+            patch.object(cdp_driver, "find_pids_by_profile_dir", side_effect=_fake_scan),
+            patch.object(
+                cdp_driver,
+                "verify_managed_process_identity",
+                side_effect=lambda pid, *_a, **_kw: (pid in alive_pids, "verified" if pid in alive_pids else "gone"),
+            ),
+            patch.object(cdp_driver.subprocess, "run", side_effect=_fake_run),
+            patch.object(cdp_driver.os, "kill", side_effect=_fake_os_kill) if os.name != "nt" else contextlib.nullcontext(),
+        ):
+            ok, err = mgr.stop_account(1, graceful_timeout=0.05)
+        self.assertTrue(ok, msg=err)
+        self.assertEqual(alive_pids, set())
+        if os.name == "nt":
+            self.assertEqual(len(tk_cmds), 1, msg=f"Expected taskkill branch to actually fire once, got {tk_cmds}")
+            self.assertEqual(tk_cmds[0], ["taskkill", "/F", "/T", "/PID", "44112"])
+            self.assertNotIn("/IM", [c.upper() for c in tk_cmds[0]])
+        else:
+            self.assertEqual(len(posix_kills), 1)
+            self.assertEqual(posix_kills[0][0], 44112)
+
+    # 9. Lock layering: acquire_ui_lock -> BrowserUILock (orca) vs per-account AccountLock (cdp, cross-account parallel)
+    def test_acquire_ui_lock_layering_orca_global_vs_cdp_per_account_parallel(self) -> None:
+        with web_worker.acquire_ui_lock(self.state_dir, "orca", 1, timeout_sec=1.0) as lk_orca:
+            self.assertIsInstance(lk_orca, web_worker.BrowserUILock)
+            with self.assertRaises(TimeoutError):
+                with web_worker.acquire_ui_lock(self.state_dir, "orca", 2, timeout_sec=0.12):
+                    pass
+
+        # In cdp mode, Account 1 and Account 2 MUST acquire concurrently with zero contention!
+        barrier = threading.Barrier(2, timeout=3.0)
+        errors: list[Exception] = []
+
+        def _hold(acc: int) -> None:
+            try:
+                with web_worker.acquire_ui_lock(self.state_dir, "cdp", acc, timeout_sec=2.0) as lk:
+                    self.assertIsInstance(lk, web_worker.AccountLock)
+                    barrier.wait()
+            except Exception as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_hold, args=(1,))
+        t2 = threading.Thread(target=_hold, args=(2,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=4.0)
+        t2.join(timeout=4.0)
+        self.assertEqual(errors, [])
+
+        # Same account in cdp mode MUST strictly serialize!
+        with web_worker.acquire_ui_lock(self.state_dir, "cdp", 1, timeout_sec=1.0):
+            with self.assertRaises(TimeoutError):
+                with web_worker.acquire_ui_lock(self.state_dir, "cdp", 1, timeout_sec=0.12):
+                    pass
+
+        # Negative: cdp mode without account raises ValueError
+        with self.assertRaises(ValueError):
+            with web_worker.acquire_ui_lock(self.state_dir, "cdp", None, timeout_sec=1.0):
+                pass
+
+    # 10. Multi-account CDP dispatch runs physically in parallel + uses /app?pli=1 + persists browser_driver
+    def test_cdp_dispatch_multi_account_true_parallel_and_base_url_and_driver_field(self) -> None:
+        j1 = web_worker.prepare_job_record(
+            {"job_id": "cdp_par_1", "mode": "content", "task": "hello 1", "account": 1},
+            self.cfg,
+        )
+        j2 = web_worker.prepare_job_record(
+            {"job_id": "cdp_par_2", "mode": "content", "task": "hello 2", "account": 2},
+            self.cfg,
+        )
+        barrier = threading.Barrier(2, timeout=4.0)
+        urls_seen: list[str] = []
+        r1 = self._make_fake_gemini_runner(url_recorder=urls_seen, on_tab_create=lambda _u: barrier.wait())
+        r2 = self._make_fake_gemini_runner(url_recorder=urls_seen, on_tab_create=lambda _u: barrier.wait())
+        runners = {1: r1, 2: r2}
+
+        out = web_worker.dispatch_jobs(
+            [j1, j2],
+            self.cfg,
+            driver="cdp",
+            cdp_runner_factory=lambda acc: runners[acc],
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual([j["status"] for j in out], ["dispatched", "dispatched"])
+        self.assertEqual(urls_seen, [web_worker.CDP_GEMINI_BASE_URL, web_worker.CDP_GEMINI_BASE_URL])
+        for rec in out:
+            self.assertEqual(rec["browser_driver"], "cdp")
+            summary = web_worker._summarize_job(rec, self.state_dir)
+            self.assertEqual(summary["browser_driver"], "cdp")
+
+        # Contrast: orca mode uses /u/<account>/app?pli=1
+        orca_urls: list[str] = []
+        j_orca = web_worker.prepare_job_record(
+            {"job_id": "orca_base_1", "mode": "content", "task": "hi orca", "account": 2, "driver": "orca"},
+            self.cfg,
+        )
+        out_orca = web_worker.fire_account_batch(
+            2,
+            [j_orca],
+            self.cfg,
+            driver="orca",
+            runner=self._make_fake_gemini_runner(url_recorder=orca_urls),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(orca_urls, ["https://gemini.google.com/u/2/app?pli=1"])
+        self.assertEqual(out_orca[0]["browser_driver"], "orca")
+
+    # 11. fire_account_batch reuses one hot CDPRunner per account and always closes in finally (even on error)
+    def test_cdp_fire_account_batch_reuses_hot_runner_and_closes_in_finally(self) -> None:
+        created: list[Any] = []
+
+        class _TrackedRunner:
+            def __init__(self, inner: Any, fail_second: bool = False) -> None:
+                self._inner = inner
+                self._fail_second = fail_second
+                self.creates = 0
+                self.closed = 0
+
+            def __call__(self, args: list[str], stdin_text: str | None = None, timeout: int = 45) -> dict[str, Any]:
+                if args[0] == "tab" and args[1] == "create":
+                    self.creates += 1
+                    if self._fail_second and self.creates == 2:
+                        raise RuntimeError("boom on second tab")
+                return self._inner(args, stdin_text=stdin_text, timeout=timeout)
+
+            def close(self) -> None:
+                self.closed += 1
+
+        def _factory(_acc: int):
+            tr = _TrackedRunner(self._make_fake_gemini_runner(), fail_second=True)
+            created.append(tr)
+            return tr
+
+        ja = web_worker.prepare_job_record(
+            {"job_id": "cdp_hot_a", "mode": "content", "task": "a", "account": 1}, self.cfg
+        )
+        jb = web_worker.prepare_job_record(
+            {"job_id": "cdp_hot_b", "mode": "content", "task": "b", "account": 1}, self.cfg
+        )
+        res = web_worker.fire_account_batch(
+            1,
+            [ja, jb],
+            self.cfg,
+            driver="cdp",
+            cdp_runner_factory=_factory,
+            sleep_fn=lambda _s: None,
+            isolate_errors=True,
+        )
+        self.assertEqual(len(created), 1, msg="Must reuse single hot CDPRunner for both jobs")
+        self.assertEqual(created[0].creates, 2)
+        self.assertEqual(created[0].closed, 1, msg="Must close hot CDPRunner in finally even after error")
+        self.assertEqual(res[0]["status"], "dispatched")
+        self.assertEqual(res[1]["status"], "failed")
+
+    # 12. Legacy /u/2/app/<id> URL normalization in cdp rescue (and preserved in orca)
+    def test_cdp_rescue_normalizes_legacy_u_n_url_and_matches_chat_id(self) -> None:
+        legacy = "https://gemini.google.com/u/2/app/abcdef123456"
+        self.assertEqual(
+            web_worker.normalize_chat_url_for_driver(legacy, "cdp"),
+            "https://gemini.google.com/app/abcdef123456",
+        )
+        self.assertEqual(web_worker.normalize_chat_url_for_driver(legacy, "orca"), legacy)
+
+        now = 2_000_000.0
+        job = web_worker.prepare_job_record(
+            {"job_id": "cdp_legacy_rescue", "mode": "coding", "worktree": str(self.work_dir), "task": "fix", "account": 2},
+            self.cfg,
+        )
+        job.update(
+            {
+                "status": "running",
+                "attempt": 1,
+                "active_attempt": 1,
+                "attempts": 1,
+                "dispatched_at": now - 500.0,
+                "chat_url": legacy,
+            }
+        )
+        web_worker.save_job_record(self.state_dir, job)
+
+        opened_urls: list[str] = []
+        # Even if Chrome inside isolated profile redirects to /u/0/app/abcdef123456, same chat ID matches!
+        r_ok = self._make_fake_gemini_runner(
+            url_recorder=opened_urls,
+            approval_job_id="cdp_legacy_rescue",
+            approval_attempt=1,
+            actual_chat_url="https://gemini.google.com/u/0/app/abcdef123456",
+        )
+        res = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["cdp_legacy_rescue"],
+            idle_sec=60.0,
+            driver="cdp",
+            runner=r_ok,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: now,
+        )
+        self.assertEqual(opened_urls, ["https://gemini.google.com/app/abcdef123456"])
+        self.assertEqual(res["approved"], 1)
+
+        # Negative: wrong chat ID still rejected as url_mismatch
+        r_bad = self._make_fake_gemini_runner(
+            approval_job_id="cdp_legacy_rescue",
+            approval_attempt=1,
+            actual_chat_url="https://gemini.google.com/app/otherchat9999",
+        )
+        res_bad = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["cdp_legacy_rescue"],
+            idle_sec=60.0,
+            driver="cdp",
+            runner=r_bad,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: now + 200.0,
+        )
+        self.assertEqual(res_bad["actions"][0]["action"], "url_mismatch")
+
+    # 13. Rescue in cdp mode: busy Account 1 yields WITHOUT starving Account 2 (rescued immediately!)
+    def test_cdp_rescue_busy_account_a_yields_and_immediately_rescues_account_b(self) -> None:
+        now = 2_100_000.0
+        for jid, acc, age in (("cdp_busy_a", 1, 900.0), ("cdp_free_b", 2, 400.0)):
+            rec = web_worker.prepare_job_record(
+                {"job_id": jid, "mode": "coding", "worktree": str(self.work_dir), "task": "t", "account": acc},
+                self.cfg,
+            )
+            rec.update(
+                {
+                    "status": "running",
+                    "attempt": 1,
+                    "active_attempt": 1,
+                    "attempts": 1,
+                    "dispatched_at": now - age,
+                    "chat_url": f"https://gemini.google.com/app/{jid}12345",
+                }
+            )
+            web_worker.save_job_record(self.state_dir, rec)
+
+        holder: dict[str, Any] = {}
+        r_b = self._make_fake_gemini_runner(approval_job_id="cdp_free_b", approval_attempt=1)
+
+        def _worker() -> None:
+            holder["res"] = web_worker.rescue_jobs(
+                self.cfg,
+                idle_sec=60.0,
+                max_jobs=1,
+                lock_timeout_sec=0.15,
+                skip_on_lock_busy=True,
+                driver="cdp",
+                runner=r_b,
+                sleep_fn=lambda _s: None,
+                now_fn=lambda: now,
+            )
+
+        # Hold ONLY Account 1's AccountLock in main thread; Account 2 MUST be rescued immediately!
+        with web_worker.AccountLock(self.state_dir, 1, timeout_sec=1.0):
+            t = threading.Thread(target=_worker)
+            t.start()
+            t.join(timeout=5.0)
+
+        res = holder["res"]
+        by_id = {a["job_id"]: a for a in res["actions"]}
+        self.assertEqual(by_id["cdp_busy_a"]["action"], "skipped_ui_busy")
+        self.assertEqual(by_id["cdp_free_b"]["action"], "approved")
+        self.assertEqual(res["approved"], 1)
+        self.assertEqual(res["skipped_ui_busy"], 1)
+        # Skipped busy job A must NOT have last_rescue_check_at cooldown written
+        self.assertIsNone(web_worker.load_job_record(self.state_dir, "cdp_busy_a").get("last_rescue_check_at"))
+
+    # 14. Rescue in cdp mode reuses one hot CDPRunner per account & closes all in finally
+    def test_cdp_rescue_reuses_hot_runner_per_account_and_closes_in_finally(self) -> None:
+        now = 2_200_000.0
+        specs = [("cdp_r_a1", 1, 800.0), ("cdp_r_a2", 1, 700.0), ("cdp_r_b1", 2, 600.0)]
+        for jid, acc, age in specs:
+            rec = web_worker.prepare_job_record(
+                {"job_id": jid, "mode": "coding", "worktree": str(self.work_dir), "task": "t", "account": acc},
+                self.cfg,
+            )
+            rec.update(
+                {
+                    "status": "running",
+                    "attempt": 1,
+                    "active_attempt": 1,
+                    "attempts": 1,
+                    "dispatched_at": now - age,
+                    "chat_url": f"https://gemini.google.com/app/{jid}99999",
+                }
+            )
+            web_worker.save_job_record(self.state_dir, rec)
+
+        created_by_acc: dict[int, list[Any]] = {}
+
+        class _HotRescueRunner:
+            def __init__(self, acc: int) -> None:
+                self.acc = acc
+                self.closed = 0
+                self.calls = 0
+
+            def __call__(self, args: list[str], stdin_text: str | None = None, timeout: int = 45) -> dict[str, Any]:
+                del stdin_text, timeout
+                self.calls += 1
+                cmd = args[0]
+                if cmd == "tab" and args[1] == "create":
+                    return {"ok": True, "result": {"browserPageId": f"p_{self.acc}_{self.calls}"}}
+                if cmd == "tab" and args[1] == "close":
+                    return {"ok": True, "result": {"closed": True}}
+                if cmd == "snapshot":
+                    return {"ok": True, "text": 'button "停止回答" [ref=e1]'}
+                if cmd == "eval":
+                    expr = args[args.index("--expression") + 1]
+                    if expr == "location.href":
+                        return {"ok": True, "result": {"result": "https://gemini.google.com/app/cdp_r_a199999"}}
+                    if "platform_err_text" in expr:
+                        return {
+                            "ok": True,
+                            "result": {"result": json.dumps({"page_text": "正在思考", "platform_err_text": "", "dom_generating": True})},
+                        }
+                return {"ok": True, "result": {"result": None}}
+
+            def close(self) -> None:
+                self.closed += 1
+
+        def _factory(acc: int):
+            inst = _HotRescueRunner(acc)
+            created_by_acc.setdefault(acc, []).append(inst)
+            return inst
+
+        web_worker.rescue_jobs(
+            self.cfg,
+            idle_sec=60.0,
+            driver="cdp",
+            cdp_runner_factory=_factory,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: now,
+        )
+        self.assertEqual(len(created_by_acc[1]), 1, msg="Account 1 must reuse 1 hot runner across 2 jobs")
+        self.assertEqual(len(created_by_acc[2]), 1)
+        self.assertEqual(created_by_acc[1][0].closed, 1)
+        self.assertEqual(created_by_acc[2][0].closed, 1)
+
+    # 15. web-worker login: marker lifecycle, visible launch, --register atomic update, timeout negative
+    def test_web_worker_login_subcommand_marker_lifecycle_and_register_flag(self) -> None:
+        marker_observed_during_poll: list[bool] = []
+        launch_flags: list[bool] = []
+        poll_step = {"n": 0}
+
+        class _FakeLoginMgr:
+            def is_external(self, _acc: int) -> bool:
+                return False
+
+            def endpoint_url(self, acc: int) -> str:
+                return f"http://127.0.0.1:{19280 + acc}"
+
+            def account_profile_dir(self, acc: int) -> Path:
+                return self_state / "chrome-profiles" / f"acct-{acc}"
+
+            def ensure_running(self, acc: int, *, visible_interactive: bool = False, start_url: str = "") -> dict[str, Any]:
+                launch_flags.append(visible_interactive)
+                return {
+                    "ok": True,
+                    "ws_url": f"ws://127.0.0.1:{19280 + acc}/devtools/browser/l",
+                    "endpoint": self.endpoint_url(acc),
+                    "profile_dir": str(self.account_profile_dir(acc)),
+                }
+
+        self_state = self.state_dir
+
+        class _FakeLoginRunner:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def __call__(self, args: list[str], **_kw: Any) -> dict[str, Any]:
+                if args[0] == "tab" and args[1] == "list":
+                    return {"ok": True, "result": {"tabs": [{"browserPageId": "lp1", "url": "https://gemini.google.com/app"}]}}
+                if args[0] == "eval":
+                    marker_observed_during_poll.append(cdp_driver.is_login_active(self_state, 3))
+                    poll_step["n"] += 1
+                    if poll_step["n"] == 1:
+                        return {
+                            "ok": True,
+                            "result": {
+                                "result": json.dumps(
+                                    {
+                                        "href": "https://accounts.google.com/v3/signin",
+                                        "readyState": "complete",
+                                        "hasSignInLink": True,
+                                        "hasAccountMenu": False,
+                                        "hasPrompt": False,
+                                        "hasTaskBtn": False,
+                                    }
+                                )
+                            },
+                        }
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "href": "https://gemini.google.com/app",
+                                    "readyState": "complete",
+                                    "hasSignInLink": False,
+                                    "hasAccountMenu": True,
+                                    "hasPrompt": True,
+                                    "hasTaskBtn": True,
+                                }
+                            )
+                        },
+                    }
+                return {"ok": True, "text": ""}
+
+            def close(self) -> None:
+                self.closed = True
+
+        fake_runner = _FakeLoginRunner()
+        res = web_worker.login_account(
+            self.cfg,
+            3,
+            timeout_sec=30.0,
+            register=True,
+            poll_sec=0.05,
+            manager=_FakeLoginMgr(),  # type: ignore[arg-type]
+            runner_factory=lambda _ws: fake_runner,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["logged_in"])
+        self.assertTrue(res["registered"])
+        self.assertEqual(launch_flags, [True])
+        self.assertTrue(all(marker_observed_during_poll))
+        # Marker MUST be cleaned up on exit!
+        self.assertFalse(cdp_driver.login_marker_path(self.state_dir, 3).exists())
+        self.assertTrue(fake_runner.closed)
+
+        # config.json now contains account 3 while preserving secret_path & [1, 2]
+        updated_cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(updated_cfg["accounts"], [1, 2, 3])
+        self.assertEqual(updated_cfg["secret_path"], VALID_TEST_SECRET)
+        # Re-registering same account is idempotent (returns False)
+        self.assertFalse(web_worker.register_account_in_config(self.cfg_path, 3))
+
+        # Negative: timeout does NOT register account 4 and STILL cleans marker!
+        clock = {"t": 100.0}
+
+        def _adv_sleep(_s: float) -> None:
+            clock["t"] += 2.0
+
+        def _always_login_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "list":
+                return {"ok": True, "result": {"tabs": [{"browserPageId": "lp2", "url": "https://accounts.google.com/ServiceLogin"}]}}
+            return {
+                "ok": True,
+                "result": {
+                    "result": json.dumps(
+                        {"href": "https://accounts.google.com/ServiceLogin", "readyState": "complete"}
+                    )
+                },
+            }
+
+        res_to = web_worker.login_account(
+            self.cfg,
+            4,
+            timeout_sec=1.5,
+            register=True,
+            poll_sec=0.05,
+            manager=_FakeLoginMgr(),  # type: ignore[arg-type]
+            runner_factory=lambda _ws: _always_login_runner,
+            sleep_fn=_adv_sleep,
+            now_fn=lambda: clock["t"],
+        )
+        self.assertFalse(res_to["ok"])
+        self.assertEqual(res_to["login_state"], "login_required")
+        self.assertFalse(res_to["registered"])
+        self.assertFalse(cdp_driver.login_marker_path(self.state_dir, 4).exists())
+        self.assertNotIn(4, json.loads(self.cfg_path.read_text(encoding="utf-8"))["accounts"])
+
+    # 16. classify_gemini_login_state positive & negative matrix
+    def test_classify_gemini_login_state_positive_and_negative(self) -> None:
+        self.assertEqual(
+            web_worker.classify_gemini_login_state("https://accounts.google.com/v3/signin?continue=gemini"),
+            (False, "login_required"),
+        )
+        self.assertEqual(
+            web_worker.classify_gemini_login_state(
+                "https://gemini.google.com/app",
+                {"readyState": "complete", "hasSignInLink": True, "hasAccountMenu": False, "hasTaskBtn": False, "hasPrompt": True},
+            ),
+            (False, "login_required"),
+        )
+        self.assertEqual(
+            web_worker.classify_gemini_login_state(
+                "https://gemini.google.com/app",
+                {"readyState": "complete", "hasSignInLink": False, "hasAccountMenu": True, "hasTaskBtn": True, "hasPrompt": True},
+            ),
+            (True, "logged_in"),
+        )
+        self.assertEqual(web_worker.classify_gemini_login_state("about:blank"), (False, "loading"))
+        self.assertEqual(web_worker.classify_gemini_login_state("https://example.com/"), (False, "not_on_gemini"))
+
+    # 17. doctor in cdp mode (reachable, version, tabs, login_required hint, busy yield) vs orca unchanged
+    def test_doctor_cdp_mode_endpoint_login_hint_busy_yield_and_orca_unchanged(self) -> None:
+        svc = bridge_server.BridgeService(self.state_dir, secret_path=VALID_TEST_SECRET)
+        srv = bridge_server.BridgeHTTPServer(("127.0.0.1", 0), svc)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            cfg3 = {
+                **self.cfg,
+                "local_port": port,
+                "public_url": f"http://127.0.0.1:{port}{VALID_TEST_SECRET}",
+                "accounts": [1, 2, 3],
+                "browser_driver": "cdp",
+            }
+
+            class _FakeDocMgr:
+                def is_external(self, _acc: int) -> bool:
+                    return False
+
+                def endpoint_url(self, acc: int) -> str:
+                    return f"http://127.0.0.1:{19280 + acc}"
+
+                def probe_account(self, acc: int, timeout: float = 3.0) -> dict[str, Any]:
+                    del timeout
+                    return {
+                        "ok": True,
+                        "endpoint": self.endpoint_url(acc),
+                        "ws_url": f"ws://127.0.0.1:{19280 + acc}/devtools/browser/d",
+                        "browser_version": "Chrome/158.0.8127.108",
+                        "open_tabs": acc,
+                        "external": False,
+                        "login_active": False,
+                        "latency_ms": 12,
+                    }
+
+            closed_tabs: list[str] = []
+
+            def _doc_runner_factory(acc: int):
+                def _r(args: list[str], **_kw: Any) -> dict[str, Any]:
+                    if args[0] == "tab" and args[1] == "create":
+                        return {"ok": True, "result": {"browserPageId": f"doc_{acc}"}}
+                    if args[0] == "tab" and args[1] == "close":
+                        closed_tabs.append(args[args.index("--page") + 1])
+                        return {"ok": True, "result": {"closed": True}}
+                    if args[0] == "eval":
+                        if acc == 1:
+                            return {
+                                "ok": True,
+                                "result": {
+                                    "result": json.dumps(
+                                        {
+                                            "href": "https://gemini.google.com/app",
+                                            "readyState": "complete",
+                                            "hasSignInLink": False,
+                                            "hasAccountMenu": True,
+                                            "hasTaskBtn": True,
+                                            "hasPrompt": True,
+                                        }
+                                    )
+                                },
+                            }
+                        return {
+                            "ok": True,
+                            "result": {
+                                "result": json.dumps(
+                                    {"href": "https://accounts.google.com/v3/signin", "readyState": "complete"}
+                                )
+                            },
+                        }
+                    return {"ok": True, "text": ""}
+
+                return _r
+
+            # Hold AccountLock(3) in another thread so doctor yields cleanly on acct 3!
+            lock_ready = threading.Event()
+            lock_release = threading.Event()
+
+            def _hold_acct3() -> None:
+                with web_worker.AccountLock(self.state_dir, 3, timeout_sec=2.0):
+                    lock_ready.set()
+                    lock_release.wait(timeout=5.0)
+
+            ht = threading.Thread(target=_hold_acct3, daemon=True)
+            ht.start()
+            self.assertTrue(lock_ready.wait(timeout=2.0))
+            try:
+                rep = web_worker.run_doctor(
+                    cfg3,
+                    driver="cdp",
+                    dc_checker=lambda: {"running": False, "pids": []},
+                    cdp_manager=_FakeDocMgr(),  # type: ignore[arg-type]
+                    cdp_runner_factory=_doc_runner_factory,
+                )
+            finally:
+                lock_release.set()
+                ht.join(timeout=3.0)
+
+            self.assertFalse(rep["ok"])  # acct 2 needs login
+            cdp_accts = rep["checks"]["cdp"]["accounts"]
+            self.assertTrue(cdp_accts["1"]["ok"])
+            self.assertTrue(cdp_accts["1"]["logged_in"])
+            self.assertEqual(cdp_accts["1"]["browser_version"], "Chrome/158.0.8127.108")
+            self.assertEqual(cdp_accts["1"]["open_tabs"], 1)
+            self.assertFalse(cdp_accts["2"]["ok"])
+            self.assertEqual(cdp_accts["2"]["login_state"], "login_required")
+            self.assertIn("login --account 2", cdp_accts["2"]["hint"])
+            self.assertTrue(cdp_accts["3"]["ok"])
+            self.assertEqual(cdp_accts["3"]["login_state"], "lock_busy_skipped")
+            self.assertEqual(sorted(closed_tabs), ["doc_1", "doc_2"])
+
+            # Orca mode keeps exact legacy output structure (no 'cdp' key!)
+            rep_orca = web_worker.run_doctor(
+                cfg3,
+                driver="orca",
+                runner=lambda args, **_kw: {"ok": True, "result": {"tabs": []}},
+                dc_checker=lambda: {"running": False, "pids": []},
+            )
+            self.assertTrue(rep_orca["ok"])
+            self.assertNotIn("cdp", rep_orca["checks"])
+            self.assertEqual(
+                set(rep_orca["checks"].keys()),
+                {"config", "local_healthz", "public_url", "orca", "dc_remote", "keeper"},
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3.0)
+
+    # 18. CLI --driver flag (before/after subcommand) + login parser + service_keeper --driver
+    def test_cli_driver_flag_and_login_arg_parsing(self) -> None:
+        parser = web_worker.build_arg_parser()
+        a1 = parser.parse_args(["--driver", "cdp", "doctor", "--json"])
+        self.assertEqual(a1.driver, "cdp")
+        a2 = parser.parse_args(["run", "--driver", "orca", "--mode", "content", "--task", "hi"])
+        self.assertEqual(a2.driver, "orca")
+        a3 = parser.parse_args(["login", "--account", "3", "--timeout", "120", "--register", "--json"])
+        self.assertEqual(a3.command, "login")
+        self.assertEqual(a3.account, 3)
+        self.assertEqual(a3.timeout, 120.0)
+        self.assertTrue(a3.register)
+        self.assertTrue(a3.json)
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["doctor", "--driver", "bogus"])
+
+        kp = service_keeper.build_arg_parser().parse_args(["--driver", "cdp", "--no-tunnel"])
+        self.assertEqual(kp.driver, "cdp")
+        self.assertTrue(kp.no_tunnel)
+
+    # 19. service_keeper in cdp mode: manages local, adopts live port, respects login marker, leaves external alone, passes driver to rescue
+    def test_service_keeper_cdp_supervision_adopt_login_external_and_stop(self) -> None:
+        cfg_k = {
+            **self.cfg,
+            "browser_driver": "cdp",
+            "accounts": [1, 2, 3, 4],
+            "cdp_endpoints": {"4": "http://127.0.0.1:29994"},
+        }
+        # Account 3 has active interactive login marker
+        cdp_driver.write_login_marker(self.state_dir, 3, pid=os.getpid())
+
+        # Create 1 idle job so background rescue patrol triggers and we verify driver="cdp" passthrough
+        now_t = time.time()
+        idle_j = web_worker.prepare_job_record(
+            {"job_id": "keeper_cdp_rescue", "mode": "coding", "worktree": str(self.work_dir), "task": "t", "account": 1},
+            cfg_k,
+        )
+        idle_j.update(
+            {
+                "status": "running",
+                "attempt": 1,
+                "active_attempt": 1,
+                "attempts": 1,
+                "dispatched_at": now_t - 600.0,
+                "chat_url": "https://gemini.google.com/app/keepercdp1234",
+            }
+        )
+        web_worker.save_job_record(self.state_dir, idle_j)
+
+        spawned_cmds: list[list[str]] = []
+        stopped_pids: list[int] = []
+        rescue_seen: list[dict[str, Any]] = []
+        rescue_ev = threading.Event()
+        pid_counter = {"n": 70000}
+
+        class _FakeProc:
+            def __init__(self, cmd: list[str]) -> None:
+                pid_counter["n"] += 1
+                self.pid = pid_counter["n"]
+                self.cmd = list(cmd)
+                self.rc: int | None = None
+                spawned_cmds.append(list(cmd))
+
+            def poll(self) -> int | None:
+                return self.rc
+
+            def terminate(self) -> None:
+                self.rc = 0
+                stopped_pids.append(self.pid)
+
+            def wait(self, timeout: float | None = None) -> int:
+                del timeout
+                self.rc = 0
+                return 0
+
+        def _fake_probe(acc: int) -> dict[str, Any]:
+            if acc == 2:
+                return {"ok": True, "browser_version": "Chrome/158", "open_tabs": 2}
+            if acc == 4:
+                return {"ok": True, "browser_version": "AdsPower/158", "open_tabs": 1}
+            return {"ok": False, "error": "not running"}
+
+        def _fake_rescue(rcfg: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            rescue_seen.append({"cfg_driver": rcfg.get("browser_driver"), "kw_driver": kw.get("driver")})
+            rescue_ev.set()
+            return {"ok": True, "checked": 1, "approved": 0, "nudged": 0, "reaped": 0, "skipped_ui_busy": 0, "actions": []}
+
+        def _fake_stop_tree(proc: Any, **_kw: Any):
+            proc.terminate()
+            return True, None
+
+        with (
+            patch.object(cdp_driver, "find_browser_executable", return_value="chrome.exe"),
+            patch.object(cdp_driver, "probe_cdp_endpoint", return_value={"ok": False}),
+            patch.object(bridge_server, "terminate_process_tree", side_effect=_fake_stop_tree),
+        ):
+            rc = service_keeper.run_keeper(
+                cfg_k,
+                no_tunnel=True,
+                status_interval_sec=0.05,
+                poll_interval_sec=0.05,
+                max_loops=4,
+                enable_rescue=True,
+                rescue_interval_sec=0.05,
+                rescue_idle_sec=60.0,
+                rescue_fn=_fake_rescue,
+                popen_fn=_FakeProc,
+                healthz_fn=lambda _h, _p: True,
+                probe_cdp_fn=_fake_probe,
+                sleep_fn=lambda _s: time.sleep(0.05),
+            )
+
+        self.assertEqual(rc, 0)
+        # Only bridge + Chrome acct-1 should be spawned (acct-2 adopted, acct-3 login_active, acct-4 external)!
+        chrome_cmds = [c for c in spawned_cmds if c and c[0] == "chrome.exe"]
+        self.assertEqual(len(chrome_cmds), 1, msg=f"Expected only acct-1 spawned, got {chrome_cmds}")
+        self.assertTrue(any("acct-1" in arg for arg in chrome_cmds[0]))
+        self.assertIn("--remote-debugging-port=19281", chrome_cmds[0])
+        self.assertNotIn("--enable-automation", chrome_cmds[0])
+        # Both bridge and self-spawned acct-1 stopped cleanly on shutdown
+        self.assertEqual(len(stopped_pids), 2)
+
+        # keeper-status.json reports browser_driver='cdp' and all 4 accounts' modes
+        status = json.loads((self.state_dir / "keeper-status.json").read_text(encoding="utf-8"))
+        self.assertEqual(status["status"], "stopped")
+        self.assertEqual(status["browser_driver"], "cdp")
+        self.assertEqual(set(status["browsers"].keys()), {"1", "2", "3", "4"})
+        self.assertEqual(status["browsers"]["2"]["mode"], "adopted")
+        self.assertEqual(status["browsers"]["3"]["mode"], "login_active")
+        self.assertEqual(status["browsers"]["4"]["mode"], "external")
+
+        # Rescue patrol passed browser_driver='cdp'
+        self.assertTrue(rescue_ev.is_set() and rescue_seen)
+        self.assertEqual(rescue_seen[0]["cfg_driver"], "cdp")
+        self.assertEqual(rescue_seen[0]["kw_driver"], "cdp")
+        cdp_driver.clear_login_marker(self.state_dir, 3)
+
+    # 20. service_keeper in default orca mode: zero Chrome spawning, no 'browsers' key, rescue gets 'orca'
+    def test_service_keeper_orca_default_zero_behavior_change(self) -> None:
+        cfg_orca = {**self.cfg, "browser_driver": "orca"}
+        spawned: list[list[str]] = []
+
+        class _FakeProc:
+            pid = 88801
+
+            def __init__(self, cmd: list[str]) -> None:
+                spawned.append(list(cmd))
+                self.rc: int | None = None
+
+            def poll(self) -> int | None:
+                return self.rc
+
+            def terminate(self) -> None:
+                self.rc = 0
+
+        with patch.object(
+            bridge_server, "terminate_process_tree", side_effect=lambda p, **_kw: (p.terminate() or True, None)
+        ):
+            rc = service_keeper.run_keeper(
+                cfg_orca,
+                no_tunnel=True,
+                enable_rescue=False,
+                status_interval_sec=0.05,
+                poll_interval_sec=0.05,
+                max_loops=2,
+                popen_fn=_FakeProc,
+                healthz_fn=lambda _h, _p: True,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(spawned), 1)  # strictly bridge only, zero Chrome
+        status = json.loads((self.state_dir / "keeper-status.json").read_text(encoding="utf-8"))
+        self.assertNotIn("browsers", status)
+        self.assertNotIn("browser_driver", status)
+
+    # 21. Ref-counted windows_no_focus_steal_guard locks once on 0->1 and unlocks once on 1->0 (even on exception)
+    def test_cdp_windows_no_focus_steal_guard_refcount_and_exception_safety(self) -> None:
+        calls: list[bool] = []
+        with (
+            patch.object(cdp_driver.os, "name", "nt"),
+            patch.object(cdp_driver, "_set_windows_foreground_lock", side_effect=lambda lock: calls.append(lock) or True),
+        ):
+            with cdp_driver.windows_no_focus_steal_guard(active=True):
+                with cdp_driver.windows_no_focus_steal_guard(active=True):
+                    self.assertEqual(calls, [True])
+                self.assertEqual(calls, [True])
+            self.assertEqual(calls, [True, False])
+
+            # Exception inside guard still releases LSFW_UNLOCK cleanly
+            calls.clear()
+            with self.assertRaises(RuntimeError):
+                with cdp_driver.windows_no_focus_steal_guard(active=True):
+                    raise RuntimeError("boom")
+            self.assertEqual(calls, [True, False])
+
+            # active=False is a no-op
+            calls.clear()
+            with cdp_driver.windows_no_focus_steal_guard(active=False):
+                pass
+            self.assertEqual(calls, [])
+
+    # 22. R1 B1: strict process ownership verification (spaces in argv, non-browser spoof, CreationTime, port listener, WS mismatch, keeper refuse adopt)
+    def test_r1_b1_process_ownership_verification_and_foreign_port_rejection(self) -> None:
+        spaced_dir = self.base / "dir with spaces" / "acct-1"
+        spaced_dir.mkdir(parents=True, exist_ok=True)
+        # Positive: real Windows Chrome argv with spaces in BOTH exe and --user-data-dir
+        self.assertTrue(
+            cdp_driver._cmdline_matches_profile_dir(
+                f'"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" '
+                f'--user-data-dir="{spaced_dir}" --remote-debugging-port=19281',
+                spaced_dir,
+                expected_port=19281,
+            )
+        )
+        self.assertTrue(
+            cdp_driver._cmdline_matches_profile_dir(
+                f'"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" '
+                f'"--user-data-dir={spaced_dir}" --remote-debugging-port=19281',
+                spaced_dir,
+                expected_port=19281,
+            )
+        )
+        # Negative: non-browser executable carrying --user-data-dir MUST be rejected!
+        self.assertFalse(
+            cdp_driver._cmdline_matches_profile_dir(
+                f'"python.exe" script.py --user-data-dir="{spaced_dir}" --remote-debugging-port=19281',
+                spaced_dir,
+                expected_port=19281,
+            )
+        )
+        # Negative: Chromium child renderer (--type=renderer) MUST be rejected!
+        self.assertFalse(
+            cdp_driver._cmdline_matches_profile_dir(
+                f'"chrome.exe" --type=renderer --user-data-dir="{spaced_dir}" --remote-debugging-port=19281',
+                spaced_dir,
+                expected_port=19281,
+            )
+        )
+        # Negative: mismatched port MUST be rejected!
+        self.assertFalse(
+            cdp_driver._cmdline_matches_profile_dir(
+                f'"chrome.exe" --user-data-dir="{spaced_dir}" --remote-debugging-port=19999',
+                spaced_dir,
+                expected_port=19281,
+            )
+        )
+        # Negative: PID reuse (CreationTime mismatch) MUST fail identity check!
+        with (
+            patch.object(cdp_driver, "is_pid_alive", return_value=True),
+            patch.object(cdp_driver, "get_process_creation_time", return_value=999999),
+            patch.object(
+                cdp_driver,
+                "get_process_cmdline",
+                return_value=f'"chrome.exe" --user-data-dir="{spaced_dir}" --remote-debugging-port=19281',
+            ),
+        ):
+            ok_reuse, reason_reuse = cdp_driver.verify_managed_process_identity(
+                5555, spaced_dir, 19281, expected_creation_time=111111
+            )
+            self.assertFalse(ok_reuse)
+            self.assertIn("creation_time_mismatch", reason_reuse)
+
+        # Foreign process listening on local CDP port -> ensure_running refuses adopt, stop_account refuses Browser.close, push_account_to_bottom refuses Z-order!
+        mgr = cdp_driver.ChromeAccountManager(self.cfg)
+        foreign_probe = {
+            "ok": True,
+            "endpoint": "http://127.0.0.1:19281",
+            "ws_url": "ws://127.0.0.1:19281/devtools/browser/foreign",
+            "browser_version": "Chrome/158",
+            "open_tabs": 1,
+        }
+        with (
+            patch.object(cdp_driver, "probe_cdp_endpoint", return_value=dict(foreign_probe)),
+            patch.object(cdp_driver, "find_listening_pid_on_port", return_value=77777),
+            patch.object(cdp_driver, "is_pid_alive", return_value=True),
+            patch.object(cdp_driver, "get_process_cmdline", return_value='"python.exe" fake_cdp_server.py'),
+            patch.object(cdp_driver, "CDPClient", side_effect=AssertionError("MUST NOT connect or send Browser.close to foreign process")),
+            patch.object(cdp_driver, "send_process_windows_to_bottom", side_effect=AssertionError("MUST NOT touch foreign window")),
+            patch.object(cdp_driver, "find_pids_by_profile_dir", return_value=[]),
+        ):
+            with self.assertRaises(PermissionError):
+                mgr.ensure_running(1, visible_interactive=False)
+            self.assertEqual(mgr.push_account_to_bottom(1, pid=77777), 0)
+            ok_stop, _err = mgr.stop_account(1, graceful_timeout=0.01)
+            self.assertTrue(ok_stop)  # zero managed PIDs -> did NOT send Browser.close to foreign port!
+
+        # service_keeper ManagedAccountBrowser refuses to adopt foreign process on local port and does NOT spawn over it!
+        spawned_foreign: list[Any] = []
+        mb = service_keeper.ManagedAccountBrowser(
+            1,
+            mgr,
+            popen_fn=lambda cmd: spawned_foreign.append(cmd),
+            probe_fn=None,  # production probe path -> runs verify_local_endpoint_ownership!
+        )
+        with (
+            patch.object(cdp_driver, "probe_cdp_endpoint", return_value=dict(foreign_probe)),
+            patch.object(cdp_driver, "find_listening_pid_on_port", return_value=77777),
+            patch.object(cdp_driver, "is_pid_alive", return_value=True),
+            patch.object(cdp_driver, "get_process_cmdline", return_value='"notepad.exe"'),
+        ):
+            mb.tick()
+        self.assertFalse(mb.adopted)
+        self.assertEqual(spawned_foreign, [])
+        self.assertIn("Refused to adopt", str(mb.last_error or ""))
+
+    # 23. R1 B2: LockSetForegroundWindow failure, KeyboardInterrupt recovery, unlock failure preservation & non-network micro-scope
+    def test_r1_b2_foreground_lock_failure_interrupt_unlock_failure_and_micro_scope(self) -> None:
+        # Reset module globals cleanly around test
+        orig_depth = cdp_driver._FG_LOCK_DEPTH
+        orig_held = cdp_driver._FG_LOCK_HELD
+        orig_fail = cdp_driver._FG_LOCK_UNLOCK_FAILURES
+        try:
+            cdp_driver._FG_LOCK_DEPTH = 0
+            cdp_driver._FG_LOCK_HELD = False
+            cdp_driver._FG_LOCK_UNLOCK_FAILURES = 0
+
+            # 1. Acquisition fails -> MUST NOT bump depth or call unlock!
+            calls: list[bool] = []
+            with (
+                patch.object(cdp_driver.os, "name", "nt"),
+                patch.object(cdp_driver, "_set_windows_foreground_lock", side_effect=lambda lock: calls.append(lock) or False),
+            ):
+                with cdp_driver.windows_no_focus_steal_guard(active=True):
+                    self.assertEqual(cdp_driver.get_foreground_lock_state()["depth"], 0)
+                    self.assertFalse(cdp_driver.get_foreground_lock_state()["held"])
+            self.assertEqual(calls, [True], msg="Unlock MUST NOT be called when acquisition failed")
+
+            # 2. KeyboardInterrupt inside guard -> MUST still unlock cleanly!
+            calls.clear()
+            with (
+                patch.object(cdp_driver.os, "name", "nt"),
+                patch.object(cdp_driver, "_set_windows_foreground_lock", side_effect=lambda lock: calls.append(lock) or True),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    with cdp_driver.windows_no_focus_steal_guard(active=True):
+                        raise KeyboardInterrupt("ctrl-c")
+            self.assertEqual(calls, [True, False])
+            self.assertFalse(cdp_driver.get_foreground_lock_state()["held"])
+
+            # 3. Unlock fails -> MUST NOT silently clear _FG_LOCK_HELD; failure count increments and recovery succeeds later!
+            calls.clear()
+            unlock_should_succeed = {"ok": False}
+
+            def _mock_lock(lock: bool) -> bool:
+                calls.append(lock)
+                return True if lock else unlock_should_succeed["ok"]
+
+            with (
+                patch.object(cdp_driver.os, "name", "nt"),
+                patch.object(cdp_driver, "_set_windows_foreground_lock", side_effect=_mock_lock),
+            ):
+                with cdp_driver.windows_no_focus_steal_guard(active=True):
+                    self.assertTrue(cdp_driver.get_foreground_lock_state()["held"])
+                st = cdp_driver.get_foreground_lock_state()
+                self.assertTrue(st["held"], msg="Must remain marked held when LSFW_UNLOCK fails")
+                self.assertEqual(st["depth"], 0)
+                self.assertEqual(st["unlock_failures"], 1)
+                # Retry recovery once OS unlock succeeds
+                unlock_should_succeed["ok"] = True
+                self.assertTrue(cdp_driver.release_stuck_foreground_lock())
+                self.assertFalse(cdp_driver.get_foreground_lock_state()["held"])
+
+            # 4. Scope check: launch_account releases LSFW_LOCK BEFORE HTTP readiness polling,
+            #    and CDPRunner._cmd_tab_create holds LSFW_LOCK ONLY for Page.bringToFront (not createTarget/attach)!
+            seen_held_during_probe: list[bool] = []
+            seen_held_by_rpc: dict[str, bool] = {}
+
+            class _FakeSpawnProc:
+                pid = 33333
+                def poll(self) -> int | None:
+                    return None
+
+            class _FakeScopeClient:
+                def is_open(self) -> bool:
+                    return True
+                def close(self) -> None:
+                    pass
+                def send(self, method: str, params: Any = None, *, session_id: Any = None, timeout: float = 45.0) -> dict[str, Any]:
+                    del params, session_id, timeout
+                    seen_held_by_rpc[method] = cdp_driver.get_foreground_lock_state()["held"]
+                    if method == "Target.createTarget":
+                        return {"targetId": "t_scope"}
+                    if method == "Target.attachToTarget":
+                        return {"sessionId": "s_scope"}
+                    if method == "Runtime.evaluate":
+                        return {"result": {"value": {"state": "complete", "href": "https://gemini.google.com/app"}}}
+                    return {}
+
+            mgr = cdp_driver.ChromeAccountManager(self.cfg)
+            with (
+                patch.object(cdp_driver.os, "name", "nt"),
+                patch.object(cdp_driver, "_set_windows_foreground_lock", return_value=True),
+                patch.object(cdp_driver, "find_browser_executable", return_value="chrome.exe"),
+                patch.object(cdp_driver.subprocess, "Popen", return_value=_FakeSpawnProc()),
+                patch.object(cdp_driver, "send_process_windows_to_bottom", return_value=1),
+                patch.object(mgr, "push_account_to_bottom", return_value=1),
+                patch.object(mgr, "verify_local_endpoint_ownership", return_value=(True, 33333, "verified")),
+                patch.object(
+                    cdp_driver,
+                    "probe_cdp_endpoint",
+                    side_effect=lambda *_a, **_kw: (
+                        seen_held_during_probe.append(cdp_driver.get_foreground_lock_state()["held"])
+                        or {"ok": True, "ws_url": "ws://127.0.0.1:19281/devtools/browser/s", "endpoint": "http://127.0.0.1:19281"}
+                    ),
+                ),
+            ):
+                mgr.launch_account(1, wait_ready=True)
+                self.assertEqual(seen_held_during_probe, [False], msg="LSFW_LOCK MUST NOT span HTTP polling!")
+
+                runner = cdp_driver.CDPRunner(
+                    "ws://127.0.0.1:19281/devtools/browser/s",
+                    client=_FakeScopeClient(),  # type: ignore[arg-type]
+                    manager=mgr,
+                    account=1,
+                    sleep_fn=lambda _s: None,
+                )
+                runner(["tab", "create", "--url", "https://gemini.google.com/app", "--json"])
+                self.assertFalse(seen_held_by_rpc["Target.createTarget"])
+                self.assertFalse(seen_held_by_rpc["Target.attachToTarget"])
+                self.assertTrue(seen_held_by_rpc["Page.bringToFront"])
+                self.assertFalse(cdp_driver.get_foreground_lock_state()["held"])
+        finally:
+            cdp_driver._FG_LOCK_DEPTH = orig_depth
+            cdp_driver._FG_LOCK_HELD = orig_held
+            cdp_driver._FG_LOCK_UNLOCK_FAILURES = orig_fail
+
+    # 24. R1 B3: owner-tokenized login marker, active-login blocking across CDP/dispatch/rescue, and no KILL_ON_JOB_CLOSE kill on keeper stop
+    def test_r1_b3_login_marker_token_isolation_blocking_and_keeper_stop_preserves_login_chrome(self) -> None:
+        # 1. Owner token prevents earlier process from deleting later login's marker!
+        m_path, tok_a = cdp_driver.acquire_login_marker(self.state_dir, 1, pid=os.getpid())
+        self.assertTrue(m_path.is_file())
+        _, tok_b = cdp_driver.acquire_login_marker(self.state_dir, 1, pid=os.getpid())
+        self.assertNotEqual(tok_a, tok_b)
+        self.assertFalse(cdp_driver.clear_login_marker(self.state_dir, 1, token=tok_a))
+        self.assertTrue(cdp_driver.is_login_active(self.state_dir, 1))
+        self.assertTrue(cdp_driver.clear_login_marker(self.state_dir, 1, token=tok_b))
+        self.assertFalse(cdp_driver.is_login_active(self.state_dir, 1))
+
+        # 2. Active login blocks background ensure_running (even when Chrome already running!), CDPRunner ops, fire_account_batch, and rescue_jobs!
+        _, tok_live = cdp_driver.acquire_login_marker(self.state_dir, 1, pid=os.getpid())
+        try:
+            mgr = cdp_driver.ChromeAccountManager(self.cfg)
+            with patch.object(mgr, "probe_account", return_value={"ok": True, "ws_url": "ws://127.0.0.1:19281/devtools/browser/x"}):
+                with self.assertRaisesRegex(RuntimeError, r"active interactive login"):
+                    mgr.ensure_running(1, visible_interactive=False)
+
+            runner_blocked = cdp_driver.CDPRunner(
+                "ws://127.0.0.1:19281/devtools/browser/x",
+                manager=mgr,
+                account=1,
+                allow_during_login=False,
+            )
+            with self.assertRaisesRegex(RuntimeError, r"active interactive login"):
+                runner_blocked(["tab", "create", "--url", "https://gemini.google.com/app", "--json"])
+
+            # dispatch refuses without opening a tab
+            j_blk = web_worker.prepare_job_record(
+                {"job_id": "b3_login_blk", "mode": "content", "task": "hi", "account": 1}, self.cfg
+            )
+            with self.assertRaisesRegex(RuntimeError, r"active interactive login"):
+                web_worker.fire_account_batch(
+                    1,
+                    [j_blk],
+                    self.cfg,
+                    driver="cdp",
+                    runner=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not call runner")),
+                    sleep_fn=lambda _s: None,
+                )
+
+            # rescue yields skipped_login_active without opening a tab
+            now = 2_500_000.0
+            j_r = web_worker.prepare_job_record(
+                {"job_id": "b3_rescue_blk", "mode": "coding", "worktree": str(self.work_dir), "task": "t", "account": 1},
+                self.cfg,
+            )
+            j_r.update({"status": "running", "attempt": 1, "active_attempt": 1, "attempts": 1, "dispatched_at": now - 500.0, "chat_url": "https://gemini.google.com/app/b3test12345"})
+            web_worker.save_job_record(self.state_dir, j_r)
+            r_res = web_worker.rescue_jobs(
+                self.cfg,
+                job_ids=["b3_rescue_blk"],
+                idle_sec=60.0,
+                driver="cdp",
+                runner=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not open tab during login")),
+                sleep_fn=lambda _s: None,
+                now_fn=lambda: now,
+            )
+            self.assertEqual(r_res["actions"][0]["action"], "skipped_login_active")
+        finally:
+            cdp_driver.clear_login_marker(self.state_dir, 1, token=tok_live)
+
+        # 3. service_keeper launches Chrome WITHOUT KILL_ON_JOB_CLOSE (bind_job_object=False) and stop() detaches cleanly if login starts!
+        mgr2 = cdp_driver.ChromeAccountManager(self.cfg)
+        bind_flags: list[bool] = []
+        terminated: list[int] = []
+
+        class _FakeProcB3:
+            pid = 61234
+            def poll(self) -> int | None:
+                return None
+
+        orig_launch = mgr2.launch_account
+        def _spy_launch(acc: int, **kw: Any) -> dict[str, Any]:
+            bind_flags.append(bool(kw.get("bind_job_object", False)))
+            return {"ok": True, "proc": _FakeProcB3(), "job_obj": None, "pid": 61234}
+
+        mb = service_keeper.ManagedAccountBrowser(
+            1,
+            mgr2,
+            probe_fn=lambda _a: {"ok": False},
+        )
+        with patch.object(mgr2, "launch_account", side_effect=_spy_launch):
+            mb.tick()
+        self.assertEqual(bind_flags, [False], msg="ManagedAccountBrowser MUST NOT bind KILL_ON_JOB_CLOSE Job Object")
+        self.assertIsNone(mb._job_obj)
+        self.assertIsNotNone(mb.proc)
+
+        # Now user starts interactive login -> keeper stop() MUST NOT terminate Chrome!
+        _, tok_k = cdp_driver.acquire_login_marker(self.state_dir, 1, pid=os.getpid())
+        try:
+            with patch.object(mgr2, "stop_account", side_effect=lambda *_a, **_kw: terminated.append(1) or (True, None)):
+                self.assertTrue(mb.stop())
+            self.assertEqual(terminated, [], msg="Keeper stop() MUST NOT kill Chrome while login is active")
+            self.assertIsNone(mb.proc)
+        finally:
+            cdp_driver.clear_login_marker(self.state_dir, 1, token=tok_k)
+        del orig_launch
+
+    # 25. R1 B4: concurrent --register under config.lock & preserving implicit default [1] when accounts omitted
+    def test_r1_b4_register_account_concurrent_lock_and_preserves_implicit_default(self) -> None:
+        bare_cfg = self.base / "bare_config.json"
+        bare_cfg.write_text(
+            json.dumps({"secret_path": VALID_TEST_SECRET, "state_dir": str(self.state_dir)}),
+            encoding="utf-8",
+        )
+        # Registering acct 3 when 'accounts' key is absent MUST preserve implicit default [1] -> [1, 3]!
+        changed = web_worker.register_account_in_config(bare_cfg, 3)
+        self.assertTrue(changed)
+        data = json.loads(bare_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(data["accounts"], [1, 3])
+
+        # Concurrent multi-thread registration of accounts [4, 5, 6, 7] MUST NOT lose any update!
+        barrier = threading.Barrier(4, timeout=5.0)
+        errs: list[Exception] = []
+
+        def _reg(acc_num: int) -> None:
+            try:
+                barrier.wait()
+                web_worker.register_account_in_config(bare_cfg, acc_num)
+            except Exception as exc:
+                errs.append(exc)
+
+        threads = [threading.Thread(target=_reg, args=(n,)) for n in (4, 5, 6, 7)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+        self.assertEqual(errs, [])
+        final_accounts = json.loads(bare_cfg.read_text(encoding="utf-8"))["accounts"]
+        self.assertEqual(sorted(final_accounts), [1, 3, 4, 5, 6, 7])
+        self.assertTrue((self.base / "config.lock").exists())
+
+    # 26. R1 B5: strict login detection (no false green on logged-out Chinese page / conflict) + OAuth tab close recovery
+    def test_r1_b5_login_strict_positive_evidence_conflict_rejection_and_oauth_recovery(self) -> None:
+        # Negative 1: logged-out Chinese homepage renders BOTH "登录" AND "任务" AND prompt textbox -> MUST be login_required!
+        self.assertEqual(
+            web_worker.classify_gemini_login_state(
+                "https://gemini.google.com/app",
+                {"readyState": "complete", "hasSignInLink": True, "hasAccountMenu": False, "hasTaskBtn": True, "hasPrompt": True},
+            ),
+            (False, "login_required"),
+        )
+        # Negative 2: conflict (both sign-in link AND account menu) -> MUST fail closed (login_required)!
+        self.assertEqual(
+            web_worker.classify_gemini_login_state(
+                "https://gemini.google.com/app",
+                {"readyState": "complete", "hasSignInLink": True, "hasAccountMenu": True, "hasTaskBtn": True, "hasPrompt": True},
+            ),
+            (False, "login_required"),
+        )
+        # Negative 3: prompt + task WITHOUT positive Google account evidence -> MUST NOT pass as logged_in!
+        self.assertEqual(
+            web_worker.classify_gemini_login_state(
+                "https://gemini.google.com/app",
+                {"readyState": "complete", "hasSignInLink": False, "hasAccountMenu": False, "hasTaskBtn": True, "hasPrompt": True},
+            ),
+            (False, "loading"),
+        )
+        # Positive: snapshot Google account button with zero sign-in conflict -> logged_in!
+        self.assertEqual(
+            web_worker.classify_gemini_login_state(
+                "https://gemini.google.com/app",
+                {"readyState": "complete", "hasSignInLink": False, "hasAccountMenu": False},
+                'button "Google 账号：Test User (test@example.invalid)" [ref=e1]',
+            ),
+            (True, "logged_in"),
+        )
+
+        # OAuth tab close recovery: initial tab dies with CDPError -> login_account MUST re-list and switch to new Gemini tab!
+        class _FakeMgrB5:
+            def is_external(self, _acc: int) -> bool:
+                return False
+            def endpoint_url(self, acc: int) -> str:
+                return f"http://127.0.0.1:{19280 + acc}"
+            def account_profile_dir(self, acc: int) -> Path:
+                return self.state_dir / "chrome-profiles" / f"acct-{acc}"
+            def ensure_running(self, acc: int, **_kw: Any) -> dict[str, Any]:
+                return {"ok": True, "ws_url": f"ws://127.0.0.1:{19280 + acc}/devtools/browser/r", "endpoint": self.endpoint_url(acc)}
+
+        mgr_b5 = _FakeMgrB5()
+        mgr_b5.state_dir = self.state_dir  # type: ignore[attr-defined]
+        calls_b5: list[tuple[str, str | None]] = []
+        tab_list_calls = {"n": 0}
+
+        def _oauth_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "list":
+                tab_list_calls["n"] += 1
+                if tab_list_calls["n"] == 1:
+                    return {"ok": True, "result": {"tabs": [{"browserPageId": "oauth_old", "url": "https://accounts.google.com/v3/signin"}]}}
+                return {"ok": True, "result": {"tabs": [{"browserPageId": "gem_new", "url": "https://gemini.google.com/app"}]}}
+            if args[0] == "eval":
+                pid = args[args.index("--page") + 1]
+                calls_b5.append(("eval", pid))
+                if pid == "oauth_old":
+                    raise cdp_driver.CDPError("Runtime.evaluate", {"code": -32000, "message": "Target closed"})
+                return {
+                    "ok": True,
+                    "result": {
+                        "result": json.dumps(
+                            {
+                                "href": "https://gemini.google.com/app",
+                                "readyState": "complete",
+                                "hasSignInLink": False,
+                                "hasAccountMenu": True,
+                                "hasPrompt": True,
+                                "hasTaskBtn": True,
+                            }
+                        )
+                    },
+                }
+            return {"ok": True, "text": ""}
+
+        res_rec = web_worker.login_account(
+            self.cfg,
+            5,
+            timeout_sec=10.0,
+            register=True,
+            poll_sec=0.05,
+            manager=mgr_b5,  # type: ignore[arg-type]
+            runner_factory=lambda _ws: _oauth_runner,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(res_rec["ok"])
+        self.assertTrue(res_rec["logged_in"])
+        self.assertTrue(res_rec["registered"])
+        self.assertGreaterEqual(tab_list_calls["n"], 2)
+        self.assertIn(("eval", "oauth_old"), calls_b5)
+        self.assertIn(("eval", "gem_new"), calls_b5)
+
+    # 27. R1 B6: AXTree keeps visible heading nodes -> _dismiss_known_popups -> _activate_task_mode E2E
+    def test_r1_b6_axtree_preserves_heading_for_welcome_popup_dismissal_e2e(self) -> None:
+        phase = {"dismissed": False, "task_on": False}
+        clicked_backend_ids: list[int] = []
+
+        class _WelcomeAXClient:
+            def is_open(self) -> bool:
+                return True
+            def close(self) -> None:
+                pass
+            def send(self, method: str, params: Any = None, *, session_id: Any = None, timeout: float = 45.0) -> dict[str, Any]:
+                del session_id, timeout
+                if method == "Target.attachToTarget":
+                    return {"sessionId": "sid-b6"}
+                if method == "Accessibility.getFullAXTree":
+                    if not phase["dismissed"]:
+                        return {
+                            "nodes": [
+                                {"nodeId": "10", "ignored": False, "role": {"value": "heading"}, "name": {"value": ""}, "backendDOMNodeId": 900, "childIds": ["11"]},
+                                {"nodeId": "11", "ignored": False, "role": {"value": "StaticText"}, "name": {"value": "将任务交给 Gemini"}},
+                                {"nodeId": "12", "ignored": False, "role": {"value": "button"}, "name": {"value": "继续"}, "backendDOMNodeId": 901},
+                            ]
+                        }
+                    return {
+                        "nodes": [
+                            {
+                                "nodeId": "20",
+                                "ignored": False,
+                                "role": {"value": "ToggleButton"},
+                                "name": {"value": "任务"},
+                                "backendDOMNodeId": 902,
+                                "properties": [{"name": "pressed", "value": {"value": "true" if phase["task_on"] else "false"}}],
+                            },
+                            {"nodeId": "21", "ignored": False, "role": {"value": "textbox"}, "name": {"value": "为 Gemini 输入提示"}, "backendDOMNodeId": 903},
+                        ]
+                    }
+                if method == "DOM.resolveNode":
+                    bid = int((params or {}).get("backendNodeId") or 0)
+                    return {"object": {"objectId": f"obj-{bid}"}}
+                if method == "Runtime.callFunctionOn":
+                    oid = str((params or {}).get("objectId") or "")
+                    bid = int(oid.split("-")[1])
+                    clicked_backend_ids.append(bid)
+                    return {"result": {"value": {"ok": True, "x": 100, "y": 100, "width": 80, "height": 32}}}
+                if method == "Input.dispatchMouseEvent" and (params or {}).get("type") == "mouseReleased":
+                    if clicked_backend_ids[-1] == 901:
+                        phase["dismissed"] = True
+                    elif clicked_backend_ids[-1] == 902:
+                        phase["task_on"] = True
+                    return {}
+                if method == "Runtime.evaluate" and "aria-pressed" in str((params or {}).get("expression") or ""):
+                    return {"result": {"value": phase["task_on"]}}
+                return {}
+
+        cdp_runner = cdp_driver.CDPRunner(
+            "ws://127.0.0.1:19281/devtools/browser/b6",
+            client=_WelcomeAXClient(),  # type: ignore[arg-type]
+            sleep_fn=lambda _s: None,
+        )
+        snap0 = cdp_runner(["snapshot", "--page", "tgt-b6", "--interactive"])["text"]
+        self.assertIn('heading "将任务交给 Gemini"', snap0)
+        self.assertIn('button "继续" [ref=e1]', snap0)
+        # Heading MUST NOT consume interactive ref e1!
+        self.assertNotIn('heading "将任务交给 Gemini" [ref=', snap0)
+
+        final_snap = web_worker._activate_task_mode(cdp_runner, "tgt-b6", "job_b6", sleep_fn=lambda _s: None)
+        self.assertTrue(phase["dismissed"])
+        self.assertTrue(phase["task_on"])
+        self.assertEqual(clicked_backend_ids, [901, 902])
+        self.assertIn('[pressed=true]', final_snap)
+
+    # 28. R1 B7: default cdp rescue (skip_on_lock_busy=False, max_jobs=1) rescues free B immediately without waiting 600s on busy A!
+    def test_r1_b7_cdp_rescue_default_nonblocking_max_jobs_1_rescues_b_fast(self) -> None:
+        now = 2_600_000.0
+        for jid, acc, age in (("b7_busy_a", 1, 900.0), ("b7_free_b", 2, 400.0)):
+            rec = web_worker.prepare_job_record(
+                {"job_id": jid, "mode": "coding", "worktree": str(self.work_dir), "task": "t", "account": acc},
+                self.cfg,
+            )
+            rec.update(
+                {
+                    "status": "running",
+                    "attempt": 1,
+                    "active_attempt": 1,
+                    "attempts": 1,
+                    "dispatched_at": now - age,
+                    "chat_url": f"https://gemini.google.com/app/{jid}12345",
+                }
+            )
+            web_worker.save_job_record(self.state_dir, rec)
+
+        holder: dict[str, Any] = {}
+        r_b = self._make_fake_gemini_runner(approval_job_id="b7_free_b", approval_attempt=1)
+
+        def _worker() -> None:
+            t0 = time.monotonic()
+            # Default skip_on_lock_busy=False and default lock_timeout_sec=None (600s)!
+            holder["res"] = web_worker.rescue_jobs(
+                self.cfg,
+                idle_sec=60.0,
+                max_jobs=1,
+                skip_on_lock_busy=False,
+                driver="cdp",
+                runner=r_b,
+                sleep_fn=lambda _s: None,
+                now_fn=lambda: now,
+            )
+            holder["elapsed"] = time.monotonic() - t0
+
+        with web_worker.AccountLock(self.state_dir, 1, timeout_sec=1.0):
+            t = threading.Thread(target=_worker)
+            t.start()
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive(), msg="cdp rescue MUST NOT block 600s on busy Account 1!")
+
+        self.assertLess(holder["elapsed"], 2.0)
+        res = holder["res"]
+        self.assertEqual(res["approved"], 1)
+        by_id = {a["job_id"]: a for a in res["actions"]}
+        self.assertEqual(by_id["b7_free_b"]["action"], "approved")
+        self.assertEqual(by_id["b7_busy_a"]["action"], "skipped_ui_busy")
+        self.assertIsNone(web_worker.load_job_record(self.state_dir, "b7_busy_a").get("last_rescue_check_at"))
+
+    # 29. R1 B8: cross-account URL isolation, selector pre-click verification, and dialog_cleared=False refuses approved
+    def test_r1_b8_cross_account_url_isolation_selector_reverify_and_unconfirmed_approval(self) -> None:
+        # 1. Cross-account URL validation in BOTH cdp & orca + orca /app/<id> backfill
+        with self.assertRaisesRegex(ValueError, r"Cross-account"):
+            web_worker.normalize_chat_url_for_driver(
+                "https://gemini.google.com/u/2/app/abcdef123456", "cdp", account=1
+            )
+        with self.assertRaisesRegex(ValueError, r"Cross-account"):
+            web_worker.normalize_chat_url_for_driver(
+                "https://gemini.google.com/u/1/app/abcdef123456", "orca", account=2
+            )
+        self.assertEqual(
+            web_worker.normalize_chat_url_for_driver(
+                "https://gemini.google.com/app/abcdef123456", "orca", account=2
+            ),
+            "https://gemini.google.com/u/2/app/abcdef123456",
+        )
+        with self.assertRaises(ValueError):
+            web_worker.normalize_chat_url_for_driver(
+                "https://gemini.google.com/app/abcdef123456", "orca", account=None
+            )
+        self.assertFalse(
+            web_worker._chat_urls_match(
+                "https://gemini.google.com/u/2/app/abcdef123456",
+                "https://gemini.google.com/app/abcdef123456",
+                driver="orca",
+                account=2,
+            )
+        )
+
+        # Rescue refuses cross-account URL BEFORE opening any tab!
+        now = 2_700_000.0
+        j_cross = web_worker.prepare_job_record(
+            {"job_id": "b8_cross", "mode": "coding", "worktree": str(self.work_dir), "task": "t", "account": 1},
+            self.cfg,
+        )
+        j_cross.update(
+            {
+                "status": "running",
+                "attempt": 1,
+                "active_attempt": 1,
+                "attempts": 1,
+                "dispatched_at": now - 500.0,
+                "chat_url": "https://gemini.google.com/u/2/app/wrongacct1234",
+            }
+        )
+        web_worker.save_job_record(self.state_dir, j_cross)
+        r_cross = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["b8_cross"],
+            idle_sec=60.0,
+            driver="cdp",
+            runner=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must reject before opening tab")),
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: now,
+        )
+        self.assertEqual(r_cross["actions"][0]["action"], "url_mismatch")
+
+        # 2. CDPRunner.click --selector refuses mouse dispatch if pre-click selector/occlusion check fails!
+        dispatched_mouse: list[Any] = []
+
+        class _BadSelectorClient:
+            def is_open(self) -> bool:
+                return True
+            def close(self) -> None:
+                pass
+            def send(self, method: str, params: Any = None, *, session_id: Any = None, timeout: float = 45.0) -> dict[str, Any]:
+                del session_id, timeout
+                if method == "Target.attachToTarget":
+                    return {"sessionId": "sid-b8"}
+                if method == "DOM.getDocument":
+                    return {"root": {"nodeId": 1}}
+                if method == "DOM.querySelector":
+                    return {"nodeId": 22}
+                if method == "DOM.resolveNode":
+                    return {"object": {"objectId": "obj-22"}}
+                if method == "Runtime.callFunctionOn":
+                    return {"result": {"value": {"ok": False, "reason": "occluded_by_other_element"}}}
+                if method == "Input.dispatchMouseEvent":
+                    dispatched_mouse.append(params)
+                return {}
+
+        b8_runner = cdp_driver.CDPRunner(
+            "ws://127.0.0.1:19281/devtools/browser/b8",
+            client=_BadSelectorClient(),  # type: ignore[arg-type]
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaisesRegex(RuntimeError, r"occluded_by_other_element"):
+            b8_runner(["click", "--page", "p_b8", "--selector", '[data-gww-approve-target="tok1"]', "--json"])
+        self.assertEqual(dispatched_mouse, [])
+
+        # 3. _rescue_single_job when dialog_cleared is False -> MUST NOT return approved or bump auto_approvals!
+        j_stuck = web_worker.prepare_job_record(
+            {"job_id": "b8_stuck", "mode": "coding", "worktree": str(self.work_dir), "task": "t", "account": 1},
+            self.cfg,
+        )
+        j_stuck.update(
+            {
+                "status": "running",
+                "attempt": 1,
+                "active_attempt": 1,
+                "attempts": 1,
+                "dispatched_at": now - 500.0,
+                "chat_url": "https://gemini.google.com/app/stuckdlg12345",
+            }
+        )
+        web_worker.save_job_record(self.state_dir, j_stuck)
+
+        def _stuck_dialog_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            cmd = args[0]
+            if cmd == "tab" and args[1] == "create":
+                return {"ok": True, "result": {"browserPageId": "p_stuck"}}
+            if cmd == "tab" and args[1] == "close":
+                return {"ok": True, "result": {"closed": True}}
+            if cmd == "snapshot":
+                return {"ok": True, "text": 'button "允许" [ref=e9]\ntextbox "为 Gemini 输入提示" [ref=e4]'}
+            if cmd == "click":
+                return {"ok": True, "result": {}}
+            if cmd == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": "https://gemini.google.com/app/stuckdlg12345"}}
+                if "data-gww-approve-target" in expr:
+                    # Dialog NEVER clears after click!
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "button_count": 1,
+                                    "ambiguous": False,
+                                    "card_found": True,
+                                    "card_kind": "sensitive_review",
+                                    "card_text": "请审核你认为可能敏感的操作和信息\nJob id: b8_stuck\nAttempt: 1\n工具: read_files",
+                                    "button_selector": '[data-gww-approve-target="tok1"]',
+                                }
+                            )
+                        },
+                    }
+                if "platform_err_text" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"page_text": "Job id: b8_stuck", "platform_err_text": "", "dom_generating": False})}}
+            return {"ok": True, "result": {"result": None}}
+
+        res_stuck = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["b8_stuck"],
+            idle_sec=60.0,
+            driver="cdp",
+            runner=_stuck_dialog_runner,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: now,
+        )
+        self.assertEqual(res_stuck["approved"], 0)
+        self.assertEqual(res_stuck["actions"][0]["action"], "approval_unconfirmed")
+        self.assertFalse(res_stuck["actions"][0]["dialog_cleared"])
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "b8_stuck").get("auto_approvals", 0), 0)
+
+    # 30. R1 B9: comma filenames + decoy files + duplicate basenames across directories pass 100% intact via --file
+    def test_r1_b9_comma_filename_and_duplicate_basename_upload_exact_paths(self) -> None:
+        up_dir = self.base / "uploads_b9"
+        d1 = up_dir / "dir1"
+        d2 = up_dir / "dir2"
+        d1.mkdir(parents=True, exist_ok=True)
+        d2.mkdir(parents=True, exist_ok=True)
+        comma_pdf = up_dir / "notes,copy.pdf"
+        decoy_a = up_dir / "notes"
+        decoy_b = up_dir / "copy.pdf"
+        b_pdf = up_dir / "b.pdf"
+        dup1 = d1 / "report.pdf"
+        dup2 = d2 / "report.pdf"
+        for p in (comma_pdf, decoy_a, decoy_b, b_pdf, dup1, dup2):
+            p.write_bytes(b"%PDF-1.4\n")
+
+        set_files_calls: list[list[str]] = []
+        raw_upload_cmds: list[list[str]] = []
+
+        class _UploadClient:
+            def is_open(self) -> bool:
+                return True
+            def close(self) -> None:
+                pass
+            def send(self, method: str, params: Any = None, *, session_id: Any = None, timeout: float = 45.0) -> dict[str, Any]:
+                del session_id, timeout
+                if method == "Target.attachToTarget":
+                    return {"sessionId": "sid-up"}
+                if method == "DOM.getDocument":
+                    return {"root": {"nodeId": 1}}
+                if method == "DOM.querySelector":
+                    return {"nodeId": 77}
+                if method == "DOM.setFileInputFiles":
+                    set_files_calls.append(list((params or {}).get("files") or []))
+                    return {}
+                if method == "Runtime.evaluate":
+                    last = set_files_calls[-1] if set_files_calls else []
+                    names = [Path(x).name for x in last]
+                    return {
+                        "ok": True,
+                        "result": {
+                            "value": json.dumps(
+                                {
+                                    "busy": False,
+                                    "mounted_count": len(last),
+                                    "preview_count": len(last),
+                                    "input_files_count": len(last),
+                                    "input_names": names,
+                                    "preview_names": names,
+                                    "selector_counts": {web_worker.DOC_UPLOAD_SELECTOR: len(last)},
+                                    "ready": True,
+                                }
+                            )
+                        },
+                    }
+                return {}
+
+        cdp_r = cdp_driver.CDPRunner(
+            "ws://127.0.0.1:19281/devtools/browser/up",
+            client=_UploadClient(),  # type: ignore[arg-type]
+            sleep_fn=lambda _s: None,
+        )
+
+        def _spy_runner(args: list[str], **kw: Any) -> dict[str, Any]:
+            if args and args[0] == "upload":
+                raw_upload_cmds.append(list(args))
+            return cdp_r(args, **kw)
+
+        # 1. Comma filename + sibling file (even with decoys present!)
+        web_worker._upload_attachments(
+            _spy_runner, "p_up", "job_b9_1", [str(comma_pdf), str(b_pdf)], lambda _s: None, driver="cdp"
+        )
+        self.assertEqual(set_files_calls[-1], [str(comma_pdf.resolve()), str(b_pdf.resolve())])
+        self.assertNotIn("--files", raw_upload_cmds[-1])
+        self.assertEqual(raw_upload_cmds[-1].count("--file"), 2)
+
+        # 2. Duplicate basenames across two distinct directories preserved 1-to-1
+        web_worker._upload_attachments(
+            _spy_runner, "p_up", "job_b9_2", [str(dup1), str(dup2)], lambda _s: None, driver="cdp"
+        )
+        self.assertEqual(set_files_calls[-1], [str(dup1.resolve()), str(dup2.resolve())])
+
+        # 3. Negative: Orca mode refuses multi-file upload containing comma instead of corrupting paths
+        with self.assertRaisesRegex(ValueError, r"comma"):
+            web_worker._upload_attachments(
+                _spy_runner, "p_up", "job_b9_orca", [str(comma_pdf), str(b_pdf)], lambda _s: None, driver="orca"
+            )
+
+    # 31. R1 B10: external CDP URL sanitization (0 occurrences of SECRET_TOKEN_XYZ across disk, stdout, and exception chain)
+    def test_r1_b10_external_cdp_url_sanitization_zero_secret_leak(self) -> None:
+        secret = "SECRET_TOKEN_XYZ"
+        ext_http = f"https://alice:{secret}@127.0.0.1:1/api/{secret}/cdp?token={secret}#{secret}"
+        ext_ws = f"ws://bob:{secret}@127.0.0.1:1/devtools/browser/{secret}?auth={secret}"
+
+        s_http = cdp_driver.sanitize_cdp_url(ext_http)
+        s_ws = cdp_driver.sanitize_cdp_url(ext_ws)
+        self.assertNotIn(secret, s_http)
+        self.assertNotIn("alice", s_http)
+        self.assertNotIn(secret, s_ws)
+        self.assertNotIn("bob", s_ws)
+        self.assertEqual(s_ws, "ws://127.0.0.1:1/devtools/browser/<redacted>")
+
+        cfg_sec = {
+            **self.cfg,
+            "browser_driver": "cdp",
+            "accounts": [1, 2],
+            "cdp_endpoints": {"1": ext_http, "2": ext_ws},
+        }
+        mgr = cdp_driver.ChromeAccountManager(cfg_sec)
+
+        # 1. Exception chain check (str(exc), __cause__, __context__ MUST all have 0 occurrences of secret!)
+        def _assert_exc_clean(exc: BaseException) -> None:
+            cur: BaseException | None = exc
+            visited: set[int] = set()
+            while cur is not None and id(cur) not in visited:
+                visited.add(id(cur))
+                self.assertNotIn(secret, str(cur))
+                self.assertNotIn(secret, repr(cur))
+                cur = cur.__cause__ or cur.__context__
+
+        with patch.object(cdp_driver, "cdp_http_json", side_effect=ConnectionError(f"HTTP Error 401 for {ext_http}")):
+            probe = cdp_driver.probe_cdp_endpoint(ext_http, timeout=0.5)
+            self.assertNotIn(secret, json.dumps(probe))
+            try:
+                mgr.ensure_running(1)
+                self.fail("Expected RuntimeError on unreachable external endpoint")
+            except Exception as exc:
+                _assert_exc_clean(exc)
+
+        with patch.object(cdp_driver.socket, "create_connection", side_effect=OSError(f"refused {ext_ws}")):
+            try:
+                cdp_driver.RFC6455WebSocket(ext_ws, connect_timeout=0.5)
+                self.fail("Expected ConnectionError")
+            except Exception as exc:
+                _assert_exc_clean(exc)
+
+        # 2. doctor + _cmd_doctor stdout + _cmd_login stdout MUST have 0 occurrences of secret!
+        buf_out = io.StringIO()
+        with (
+            patch.object(cdp_driver, "cdp_http_json", side_effect=ConnectionError(f"down {ext_http}")),
+            patch.object(cdp_driver.socket, "create_connection", side_effect=OSError(f"down {ext_ws}")),
+            patch.object(web_worker, "_check_http_healthz", return_value={"ok": True, "status_code": 200}),
+            patch.object(web_worker, "_check_public_mcp_ping", return_value={"ok": True, "status_code": 200}),
+            patch.object(web_worker, "_check_dc_remote_process", return_value={"running": False, "pids": []}),
+            contextlib.redirect_stdout(buf_out),
+        ):
+            doc_args = web_worker.build_arg_parser().parse_args(["--driver", "cdp", "doctor"])
+            web_worker._cmd_doctor(doc_args, cfg_sec)
+            doc_args_j = web_worker.build_arg_parser().parse_args(["--driver", "cdp", "doctor", "--json"])
+            web_worker._cmd_doctor(doc_args_j, cfg_sec)
+        self.assertNotIn(secret, buf_out.getvalue())
+
+        # login stdout/JSON check
+        buf_login = io.StringIO()
+        class _FakeLoginMgrSec:
+            def is_external(self, _acc: int) -> bool:
+                return True
+            def endpoint_url(self, _acc: int) -> str:
+                return ext_ws
+            def ensure_running(self, _acc: int, **_kw: Any) -> dict[str, Any]:
+                return {"ok": True, "ws_url": ext_ws, "endpoint": ext_ws}
+
+        with contextlib.redirect_stdout(buf_login):
+            res_l = web_worker.login_account(
+                cfg_sec,
+                2,
+                timeout_sec=5.0,
+                poll_sec=0.05,
+                manager=_FakeLoginMgrSec(),  # type: ignore[arg-type]
+                runner_factory=lambda _ws: (
+                    lambda args, **_kw: (
+                        {"ok": True, "result": {"tabs": [{"browserPageId": "p1", "url": "https://gemini.google.com/app"}]}}
+                        if args[0] == "tab"
+                        else {"ok": True, "result": {"result": json.dumps({"href": "https://gemini.google.com/app", "readyState": "complete", "hasSignInLink": False, "hasAccountMenu": True})}}
+                    )
+                ),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertNotIn(secret, json.dumps(res_l))
+            with patch.object(web_worker, "login_account", return_value=res_l):
+                l_args = web_worker.build_arg_parser().parse_args(["login", "--account", "2"])
+                web_worker._cmd_login(l_args, cfg_sec)
+        self.assertNotIn(secret, buf_login.getvalue())
+
+        # 3. service_keeper keeper-status.json on disk MUST have 0 occurrences of secret!
+        class _FakeProcSec:
+            pid = 81234
+            def __init__(self, _cmd: Any) -> None:
+                self.rc: int | None = None
+            def poll(self) -> int | None:
+                return self.rc
+            def terminate(self) -> None:
+                self.rc = 0
+
+        with (
+            patch.object(cdp_driver, "cdp_http_json", side_effect=ConnectionError(f"down {ext_http}")),
+            patch.object(cdp_driver.socket, "create_connection", side_effect=OSError(f"down {ext_ws}")),
+            patch.object(bridge_server, "terminate_process_tree", side_effect=lambda p, **_kw: (p.terminate() or True, None)),
+        ):
+            service_keeper.run_keeper(
+                cfg_sec,
+                no_tunnel=True,
+                enable_rescue=False,
+                status_interval_sec=0.05,
+                poll_interval_sec=0.05,
+                max_loops=2,
+                popen_fn=_FakeProcSec,
+                healthz_fn=lambda _h, _p: True,
+                sleep_fn=lambda _s: None,
+            )
+        keeper_txt = (self.state_dir / "keeper-status.json").read_text(encoding="utf-8")
+        self.assertNotIn(secret, keeper_txt)
+
+    # 32. R1 A1: RFC 6455 strict handshake (Upgrade/Connection/Accept), reject non-zero RSV & masked server frame, single Close reply
+    def test_r1_a1_rfc6455_strict_handshake_rsv_server_mask_and_single_close(self) -> None:
+        def _run_ws_case(
+            handshake_builder: Callable[[str], bytes],
+            after_handshake: Callable[[socket.socket], None] | None = None,
+        ) -> tuple[BaseException | None, list[tuple[bool, int, bool, bytes]]]:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+            client_frames: list[tuple[bool, int, bool, bytes]] = []
+
+            def _srv() -> None:
+                conn, _ = srv.accept()
+                with conn:
+                    conn.settimeout(3.0)
+                    buf = bytearray()
+                    while b"\r\n\r\n" not in buf:
+                        ch = conn.recv(4096)
+                        if not ch:
+                            return
+                        buf.extend(ch)
+                    sec_key = ""
+                    for ln in buf.decode("latin-1").split("\r\n"):
+                        if ln.lower().startswith("sec-websocket-key:"):
+                            sec_key = ln.split(":", 1)[1].strip()
+                    accept = base64.b64encode(
+                        hashlib.sha1((sec_key + cdp_driver.WS_MAGIC_GUID).encode("ascii")).digest()
+                    ).decode("ascii")
+                    conn.sendall(handshake_builder(accept))
+                    if after_handshake is not None:
+                        after_handshake(conn)
+                    # Drain any frames client sends until EOF
+                    conn.settimeout(0.4)
+                    while True:
+                        try:
+                            client_frames.append(_ws_server_recv_frame(conn))
+                        except Exception:
+                            break
+
+            t = threading.Thread(target=_srv, daemon=True)
+            t.start()
+            caught: BaseException | None = None
+            try:
+                ws = cdp_driver.RFC6455WebSocket(f"ws://127.0.0.1:{port}/devtools/browser/a1", connect_timeout=3.0)
+                try:
+                    ws.recv_message(timeout=2.0)
+                except BaseException as exc:
+                    caught = exc
+                finally:
+                    ws.close()
+            except BaseException as exc:
+                caught = exc
+            finally:
+                srv.close()
+                t.join(timeout=3.0)
+            return caught, client_frames
+
+        # 1. Missing/wrong Upgrade header -> rejected
+        exc1, _ = _run_ws_case(
+            lambda acc: f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode("ascii")
+        )
+        self.assertIsInstance(exc1, ConnectionError)
+        self.assertIn("Upgrade", str(exc1))
+
+        # 2. Missing/wrong Connection header -> rejected
+        exc2, _ = _run_ws_case(
+            lambda acc: f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode("ascii")
+        )
+        self.assertIsInstance(exc2, ConnectionError)
+        self.assertIn("Connection", str(exc2))
+
+        # 3. Bad Sec-WebSocket-Accept -> rejected
+        exc3, _ = _run_ws_case(
+            lambda _acc: b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: WRONG=\r\n\r\n"
+        )
+        self.assertIsInstance(exc3, ConnectionError)
+        self.assertIn("Sec-WebSocket-Accept", str(exc3))
+
+        ok_hs = lambda acc: f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode("ascii")
+
+        # 4. Non-zero RSV1 bit (0xC1) -> rejected
+        exc4, _ = _run_ws_case(ok_hs, lambda conn: conn.sendall(bytes([0xC1, 0x02]) + b"hi"))
+        self.assertIsInstance(exc4, ConnectionError)
+        self.assertIn("RSV", str(exc4))
+
+        # 5. Server masked frame (MASK=1) -> rejected
+        exc5, _ = _run_ws_case(ok_hs, lambda conn: conn.sendall(bytes([0x81, 0x82, 1, 2, 3, 4, 0, 0])))
+        self.assertIsInstance(exc5, ConnectionError)
+        self.assertIn("masked", str(exc5))
+
+        # 6. Server sends Close -> client replies with EXACTLY ONE Close frame (never double-Close)!
+        exc6, frames6 = _run_ws_case(
+            ok_hs,
+            lambda conn: conn.sendall(_ws_server_encode_frame(0x8, struct.pack("!H", 1000), fin=True)),
+        )
+        self.assertIsInstance(exc6, ConnectionError)
+        close_frames = [f for f in frames6 if f[1] == 0x8]
+        self.assertEqual(len(close_frames), 1, msg=f"Expected exactly 1 Close frame, got {close_frames}")
+
+    # 33. R1 A2: tab create closes newly created target on attach failure; detach timeout destroys broken client
+    def test_r1_a2_tab_create_attach_failure_cleanup_and_detach_timeout_teardown(self) -> None:
+        closed_targets: list[str] = []
+
+        class _AttachFailClient:
+            def __init__(self) -> None:
+                self.closed = False
+            def is_open(self) -> bool:
+                return not self.closed
+            def close(self) -> None:
+                self.closed = True
+            def send(self, method: str, params: Any = None, *, session_id: Any = None, timeout: float = 45.0) -> dict[str, Any]:
+                del session_id, timeout
+                if method == "Target.createTarget":
+                    return {"targetId": "tgt-new-orphan"}
+                if method == "Target.attachToTarget":
+                    raise RuntimeError("attach exploded")
+                if method == "Target.closeTarget":
+                    closed_targets.append(str((params or {}).get("targetId") or ""))
+                    return {"success": True}
+                return {}
+
+        r1 = cdp_driver.CDPRunner(
+            "ws://127.0.0.1:19281/devtools/browser/a2",
+            client=_AttachFailClient(),  # type: ignore[arg-type]
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaisesRegex(RuntimeError, r"attach exploded"):
+            r1(["tab", "create", "--url", "https://gemini.google.com/app", "--json"])
+        self.assertEqual(closed_targets, ["tgt-new-orphan"])
+
+        # Detach timeout MUST close & discard broken client so it is never reused!
+        class _DetachTimeoutClient:
+            def __init__(self, mode: str) -> None:
+                self.mode = mode
+                self.closed = False
+                self.close_target_called = False
+            def is_open(self) -> bool:
+                return not self.closed
+            def close(self) -> None:
+                self.closed = True
+            def send(self, method: str, params: Any = None, *, session_id: Any = None, timeout: float = 45.0) -> dict[str, Any]:
+                del params, session_id, timeout
+                if method == "Target.attachToTarget":
+                    return {"sessionId": "sid-d"}
+                if method == "Target.detachFromTarget":
+                    if self.mode == "timeout":
+                        raise TimeoutError("detach timed out")
+                    raise cdp_driver.CDPError("Target.detachFromTarget", {"code": -32000, "message": "Session not found"})
+                if method == "Target.closeTarget":
+                    self.close_target_called = True
+                    return {"success": True}
+                return {}
+
+        bad_cli = _DetachTimeoutClient("timeout")
+        r2 = cdp_driver.CDPRunner(
+            "ws://127.0.0.1:19281/devtools/browser/a2",
+            client=bad_cli,  # type: ignore[arg-type]
+            sleep_fn=lambda _s: None,
+        )
+        r2._sessions["p_to"] = cdp_driver._PageSession("p_to", "sid-d")
+        with self.assertRaises(TimeoutError):
+            r2(["tab", "close", "--page", "p_to", "--json"])
+        self.assertTrue(bad_cli.closed)
+        self.assertIsNone(r2._client)
+        self.assertEqual(r2._sessions, {})
+
+        # Contrast: benign CDPError on detach still closes target & keeps healthy client alive
+        ok_cli = _DetachTimeoutClient("cdp_err")
+        r3 = cdp_driver.CDPRunner(
+            "ws://127.0.0.1:19281/devtools/browser/a2",
+            client=ok_cli,  # type: ignore[arg-type]
+            sleep_fn=lambda _s: None,
+        )
+        r3._sessions["p_ok"] = cdp_driver._PageSession("p_ok", "sid-d")
+        r3(["tab", "close", "--page", "p_ok", "--json"])
+        self.assertTrue(ok_cli.close_target_called)
+        self.assertFalse(ok_cli.closed)
+
+    # 34. R1 A3: batch manifest item driver precedence across dispatch + retry, and explicit conflict/invalid rejection
+    def test_r1_a3_batch_manifest_item_driver_precedence_retry_and_conflict_rejection(self) -> None:
+        cfg_orca = {**self.cfg, "browser_driver": "orca", "accounts": [1, 2]}
+        cdp_urls: list[str] = []
+        orca_urls: list[str] = []
+
+        # 1. Manifest item 1 explicitly specifies driver="cdp" while cfg is "orca" -> item 1 uses cdp, item 2 uses orca!
+        items = [
+            {"job_id": "a3_cdp_item", "mode": "content", "task": "via cdp", "account": 1, "driver": "cdp"},
+            {"job_id": "a3_orca_item", "mode": "content", "task": "via orca", "account": 2},
+        ]
+        prepared, prep_failed = web_worker.prepare_batch_records(items, cfg_orca)
+        self.assertEqual(prep_failed, [])
+        recs = [rec for _, rec in prepared]
+        self.assertEqual(recs[0]["browser_driver"], "cdp")
+        self.assertEqual(recs[1]["browser_driver"], "orca")
+
+        # Dispatch honors per-job browser_driver (NOT silently overwritten by cfg's "orca"!)
+        cdp_factory_accs: list[int] = []
+
+        def _fake_cdp_factory(acc: int):
+            cdp_factory_accs.append(acc)
+            return self._make_fake_gemini_runner(url_recorder=cdp_urls)
+
+        # Pass runner=None and patch run_orca so cdp uses cdp_runner_factory and orca uses run_orca!
+        with patch.object(web_worker, "run_orca", side_effect=self._make_fake_gemini_runner(url_recorder=orca_urls)):
+            out = web_worker.dispatch_jobs(
+                recs,
+                cfg_orca,
+                cdp_runner_factory=_fake_cdp_factory,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(cdp_factory_accs, [1])
+        self.assertEqual(cdp_urls, [web_worker.CDP_GEMINI_BASE_URL])
+        self.assertEqual(orca_urls, ["https://gemini.google.com/u/2/app?pli=1"])
+        self.assertEqual([j["browser_driver"] for j in out], ["cdp", "orca"])
+
+        # 2. Zero-call retry inside wait_for_jobs preserves item 1's "cdp" driver (even though cfg is "orca")!
+        j_retry = web_worker.load_job_record(self.state_dir, "a3_cdp_item")
+        j_retry["dispatched_at"] = 100.0
+        web_worker.save_job_record(self.state_dir, j_retry)
+        retry_cdp_accs: list[int] = []
+        clock = {"t": 200.0}
+
+        def _retry_cdp_factory(acc: int):
+            retry_cdp_accs.append(acc)
+            # Mark DONE right after retry fires so wait_for_jobs terminates cleanly!
+            base_r = self._make_fake_gemini_runner()
+            def _wrapped(args: list[str], **kw: Any) -> dict[str, Any]:
+                res = base_r(args, **kw)
+                if args[0] == "tab" and args[1] == "close":
+                    done_p = Path(j_retry["done_file"])
+                    done_p.parent.mkdir(parents=True, exist_ok=True)
+                    done_p.write_text(json.dumps({"job_id": "a3_cdp_item", "attempt": 2, "status": "done"}), encoding="utf-8")
+                return res
+            return _wrapped
+
+        wait_res = web_worker.wait_for_jobs(
+            ["a3_cdp_item"],
+            cfg_orca,
+            timeout_sec=30.0,
+            retries=1,
+            watchdog_sec=35.0,
+            poll_sec=0.05,
+            auto_rescue=False,
+            cdp_runner_factory=_retry_cdp_factory,
+            now_fn=lambda: clock["t"],
+            sleep_fn=lambda _s: clock.__setitem__("t", clock["t"] + 1.0),
+        )
+        self.assertTrue(wait_res["ok"])
+        self.assertEqual(retry_cdp_accs, [1], msg="Retry MUST honor item's recorded 'cdp' driver!")
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "a3_cdp_item")["browser_driver"], "cdp")
+
+        # 3. Conflicts & invalid driver values MUST fail cleanly with clear error!
+        _, failed_cli_conflict = web_worker.prepare_batch_records(
+            [{"job_id": "a3_conf_cli", "mode": "content", "task": "x", "account": 1, "driver": "cdp"}],
+            cfg_orca,
+            cli_driver_override="orca",
+        )
+        self.assertEqual(len(failed_cli_conflict), 1)
+        self.assertIn("conflicts with CLI --driver", failed_cli_conflict[0][1]["error"])
+
+        with self.assertRaisesRegex(ValueError, r"conflicting 'driver'"):
+            web_worker.prepare_job_record(
+                {"job_id": "a3_conf_dual", "mode": "content", "task": "x", "account": 1, "driver": "cdp", "browser_driver": "orca"},
+                cfg_orca,
+            )
+
+        with self.assertRaisesRegex(ValueError, r"invalid driver"):
+            web_worker.prepare_job_record(
+                {"job_id": "a3_invalid", "mode": "content", "task": "x", "account": 1, "driver": "firefox"},
+                cfg_orca,
+            )
+
+    # 35. R2 B1: unified ownership check across launch_account first probe, doctor, and keeper/stop_account on replaced port
+    def test_r2_b1_unified_ownership_launch_doctor_and_keeper_stop_replaced_port(self) -> None:
+        mgr = cdp_driver.ChromeAccountManager(self.cfg)
+        foreign_probe = {
+            "ok": True,
+            "endpoint": "http://127.0.0.1:19281",
+            "ws_url": "ws://127.0.0.1:19281/devtools/browser/foreign",
+            "browser_version": "Chrome/158",
+            "open_tabs": 1,
+        }
+
+        # 1. launch_account(wait_ready=True): first probe hits a foreign listener -> MUST raise PermissionError & never control foreign WS!
+        killed_self: list[int] = []
+
+        class _SpawnedProc:
+            pid = 41001
+            def __init__(self) -> None:
+                self.rc: int | None = None
+            def poll(self) -> int | None:
+                return self.rc
+            def terminate(self) -> None:
+                self.rc = 0
+                killed_self.append(self.pid)
+
+        sp = _SpawnedProc()
+        with (
+            patch.object(cdp_driver, "find_browser_executable", return_value="chrome.exe"),
+            patch.object(cdp_driver, "probe_cdp_endpoint", return_value=dict(foreign_probe)),
+            patch.object(cdp_driver, "find_listening_pid_on_port", return_value=99999),
+            patch.object(cdp_driver, "is_pid_alive", return_value=True),
+            patch.object(cdp_driver, "get_process_creation_time", return_value=123456),
+            patch.object(cdp_driver, "get_process_cmdline", return_value='"python.exe" rogue.py'),
+            patch.object(cdp_driver, "CDPClient", side_effect=AssertionError("MUST NOT send Browser.close to foreign WS")),
+            patch.object(bridge_server, "terminate_process_tree", side_effect=lambda p, **_kw: (p.terminate() or True, None)),
+        ):
+            with self.assertRaises(PermissionError):
+                mgr.launch_account(1, wait_ready=True, popen_fn=lambda _cmd: sp)
+        self.assertEqual(killed_self, [41001])
+
+        # 2. doctor (_check_cdp_accounts): foreign process on local CDP port -> ownership_mismatch, NEVER opens tab or reports green!
+        with (
+            patch.object(cdp_driver, "probe_cdp_endpoint", return_value=dict(foreign_probe)),
+            patch.object(cdp_driver, "find_listening_pid_on_port", return_value=99999),
+            patch.object(cdp_driver, "is_pid_alive", return_value=True),
+            patch.object(cdp_driver, "get_process_cmdline", return_value='"notepad.exe"'),
+        ):
+            doc_res = web_worker._check_cdp_accounts(
+                {**self.cfg, "accounts": [1]},
+                manager=mgr,
+                runner_factory=lambda _acc: (_ for _ in ()).throw(AssertionError("doctor MUST NOT open tab on foreign port")),
+            )
+        self.assertFalse(doc_res["ok"])
+        self.assertFalse(doc_res["accounts"]["1"]["ok"])
+        self.assertEqual(doc_res["accounts"]["1"]["login_state"], "ownership_mismatch")
+
+        # 3a. keeper.stop() & stop_account(proc=...): original self-spawned PID already exited while new process took port -> NEVER sends Browser.close!
+        class _ExitedProc:
+            pid = 41002
+            def poll(self) -> int | None:
+                return 0
+
+        mb = service_keeper.ManagedAccountBrowser(1, mgr, probe_fn=lambda _a: {"ok": False})
+        mb.proc = _ExitedProc()
+        mb._proc_creation_time = 555000
+        with (
+            patch.object(cdp_driver, "probe_cdp_endpoint", side_effect=AssertionError("MUST NOT probe replaced port after proc exited")),
+            patch.object(cdp_driver, "CDPClient", side_effect=AssertionError("MUST NOT send Browser.close to replaced port")),
+        ):
+            self.assertTrue(mb.stop())
+            ok_s, err_s = mgr.stop_account(1, proc=_ExitedProc(), expected_creation_time=555000)
+            self.assertTrue(ok_s, msg=err_s)
+
+        # 3b. Original proc still alive (PID 41003) while replacement Chrome (PID 42004) owns port -> MUST NOT send Browser.close to PID 42004!
+        class _AliveProc:
+            pid = 41003
+            def __init__(self) -> None:
+                self.rc: int | None = None
+            def poll(self) -> int | None:
+                return self.rc
+            def terminate(self) -> None:
+                self.rc = 0
+
+        ap = _AliveProc()
+        acct1_dir = mgr.account_profile_dir(1)
+        with (
+            patch.object(cdp_driver, "probe_cdp_endpoint", return_value=dict(foreign_probe)),
+            patch.object(cdp_driver, "find_listening_pid_on_port", return_value=42004),
+            patch.object(cdp_driver, "is_pid_alive", return_value=True),
+            patch.object(cdp_driver, "get_process_creation_time", return_value=777000),
+            patch.object(
+                cdp_driver,
+                "get_process_cmdline",
+                return_value=f'"chrome.exe" --user-data-dir="{acct1_dir}" --remote-debugging-port=19281',
+            ),
+            patch.object(cdp_driver, "CDPClient", side_effect=AssertionError("MUST NOT send Browser.close to different PID 42004")),
+            patch.object(bridge_server, "terminate_process_tree", side_effect=lambda p, **_kw: (p.terminate() or True, None)),
+        ):
+            ok_s2, err_s2 = mgr.stop_account(1, proc=ap, expected_creation_time=777000)
+        self.assertTrue(ok_s2, msg=err_s2)
+
+    # 36. R2 B2: trace-injected KeyboardInterrupt immediately after LSFW_LOCK cannot leak, and slow SetWindowPos runs OUTSIDE LSFW_LOCK
+    def test_r2_b2_trace_interrupt_zero_leak_and_setwindowpos_outside_fg_lock(self) -> None:
+        orig_depth = cdp_driver._FG_LOCK_DEPTH
+        orig_held = cdp_driver._FG_LOCK_HELD
+        orig_fail = cdp_driver._FG_LOCK_UNLOCK_FAILURES
+        try:
+            cdp_driver._FG_LOCK_DEPTH = 0
+            cdp_driver._FG_LOCK_HELD = False
+            cdp_driver._FG_LOCK_UNLOCK_FAILURES = 0
+
+            # 1. Trace-injected KeyboardInterrupt right after _set_windows_foreground_lock(True) returns True!
+            lock_events: list[bool] = []
+            armed = {"fire": False, "fired": False}
+
+            def _mock_fg(lock: bool) -> bool:
+                lock_events.append(lock)
+                if lock:
+                    armed["fire"] = True
+                return True
+
+            def _tracer(frame: Any, event: str, _arg: Any):
+                if (
+                    event == "line"
+                    and armed["fire"]
+                    and not armed["fired"]
+                    and frame.f_code.co_name == "windows_no_focus_steal_guard"
+                ):
+                    armed["fired"] = True
+                    raise KeyboardInterrupt("injected between LSFW_LOCK and yield")
+                return _tracer
+
+            with (
+                patch.object(cdp_driver.os, "name", "nt"),
+                patch.object(cdp_driver, "_set_windows_foreground_lock", side_effect=_mock_fg),
+            ):
+                prev_trace = sys.gettrace()
+                sys.settrace(_tracer)
+                try:
+                    with self.assertRaises(KeyboardInterrupt):
+                        with cdp_driver.windows_no_focus_steal_guard(active=True):
+                            pass
+                finally:
+                    sys.settrace(prev_trace)
+
+            self.assertTrue(armed["fired"], msg="Trace hook must have injected KeyboardInterrupt")
+            self.assertEqual(lock_events, [True, False], msg="LSFW_UNLOCK MUST run even if interrupted right after LSFW_LOCK")
+            self.assertFalse(cdp_driver.get_foreground_lock_state()["held"])
+            self.assertEqual(cdp_driver.get_foreground_lock_state()["depth"], 0)
+
+            # 2. Slow SetWindowPos (both in launch_account and _bring_tab_to_front_safe) MUST execute with held=False!
+            held_during_popen: list[bool] = []
+            held_during_setwindowpos: list[bool] = []
+            held_during_btf: list[bool] = []
+
+            class _SlowBottomProc:
+                pid = 51001
+                def poll(self) -> int | None:
+                    return None
+
+            def _fake_popen(*_a: Any, **_kw: Any):
+                held_during_popen.append(cdp_driver.get_foreground_lock_state()["held"])
+                return _SlowBottomProc()
+
+            def _slow_bottom(_pid: Any) -> int:
+                held_during_setwindowpos.append(cdp_driver.get_foreground_lock_state()["held"])
+                time.sleep(0.05)
+                return 1
+
+            class _BtfClient:
+                def is_open(self) -> bool:
+                    return True
+                def close(self) -> None:
+                    pass
+                def send(self, method: str, params: Any = None, *, session_id: Any = None, timeout: float = 45.0) -> dict[str, Any]:
+                    del params, session_id, timeout
+                    if method == "Page.bringToFront":
+                        held_during_btf.append(cdp_driver.get_foreground_lock_state()["held"])
+                    return {}
+
+            mgr = cdp_driver.ChromeAccountManager(self.cfg)
+            with (
+                patch.object(cdp_driver.os, "name", "nt"),
+                patch.object(cdp_driver, "_set_windows_foreground_lock", return_value=True),
+                patch.object(cdp_driver, "find_browser_executable", return_value="chrome.exe"),
+                patch.object(cdp_driver.subprocess, "Popen", side_effect=_fake_popen),
+                patch.object(cdp_driver, "send_process_windows_to_bottom", side_effect=_slow_bottom),
+                patch.object(cdp_driver, "verify_managed_process_identity", return_value=(True, "verified")),
+                patch.object(mgr, "verify_local_endpoint_ownership", return_value=(True, 51001, "verified")),
+                patch.object(
+                    cdp_driver,
+                    "probe_cdp_endpoint",
+                    return_value={"ok": True, "ws_url": "ws://127.0.0.1:19281/devtools/browser/b2", "endpoint": "http://127.0.0.1:19281"},
+                ),
+            ):
+                mgr.launch_account(1, wait_ready=True)
+                runner = cdp_driver.CDPRunner(
+                    "ws://127.0.0.1:19281/devtools/browser/b2",
+                    client=_BtfClient(),  # type: ignore[arg-type]
+                    manager=mgr,
+                    account=1,
+                )
+                runner._bring_tab_to_front_safe(cdp_driver._PageSession("p1", "s1"), timeout=5.0)
+
+            self.assertEqual(held_during_popen, [True])
+            self.assertEqual(held_during_btf, [True])
+            self.assertTrue(held_during_setwindowpos)
+            self.assertTrue(
+                all(h is False for h in held_during_setwindowpos),
+                msg=f"SetWindowPos MUST run OUTSIDE LSFW_LOCK, got {held_during_setwindowpos}",
+            )
+            self.assertFalse(cdp_driver.get_foreground_lock_state()["held"])
+        finally:
+            cdp_driver._FG_LOCK_DEPTH = orig_depth
+            cdp_driver._FG_LOCK_HELD = orig_held
+            cdp_driver._FG_LOCK_UNLOCK_FAILURES = orig_fail
+
+    # 37. R2 B3: concurrent same-account login atomically rejects second login without overwriting or deleting owner's marker
+    def test_r2_b3_concurrent_same_account_login_refuses_overwrite_and_preserves_marker(self) -> None:
+        first_in_poll = threading.Event()
+        release_first = threading.Event()
+        ensure_calls: list[int] = []
+        first_res_box: dict[str, Any] = {}
+
+        class _FakeMgrB3:
+            def __init__(self, state_dir: Path) -> None:
+                self.state_dir = state_dir
+            def is_external(self, _acc: int) -> bool:
+                return False
+            def endpoint_url(self, acc: int) -> str:
+                return f"http://127.0.0.1:{19280 + acc}"
+            def account_profile_dir(self, acc: int) -> Path:
+                return self.state_dir / "chrome-profiles" / f"acct-{acc}"
+            def ensure_running(self, acc: int, **_kw: Any) -> dict[str, Any]:
+                ensure_calls.append(acc)
+                return {"ok": True, "ws_url": f"ws://127.0.0.1:{19280 + acc}/devtools/browser/l", "endpoint": self.endpoint_url(acc)}
+
+        mgr = _FakeMgrB3(self.state_dir)
+
+        def _first_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "list":
+                return {"ok": True, "result": {"tabs": [{"browserPageId": "p_l1", "url": "https://gemini.google.com/app"}]}}
+            if args[0] == "eval":
+                first_in_poll.set()
+                release_first.wait(timeout=5.0)
+                return {
+                    "ok": True,
+                    "result": {
+                        "result": json.dumps(
+                            {"href": "https://gemini.google.com/app", "readyState": "complete", "hasSignInLink": False, "hasAccountMenu": True}
+                        )
+                    },
+                }
+            return {"ok": True, "text": ""}
+
+        def _run_first() -> None:
+            first_res_box["res"] = web_worker.login_account(
+                self.cfg,
+                1,
+                timeout_sec=15.0,
+                poll_sec=0.05,
+                manager=mgr,  # type: ignore[arg-type]
+                runner_factory=lambda _ws: _first_runner,
+                sleep_fn=lambda _s: None,
+            )
+
+        t1 = threading.Thread(target=_run_first)
+        t1.start()
+        self.assertTrue(first_in_poll.wait(timeout=5.0))
+        marker_before = cdp_driver.read_login_marker(self.state_dir, 1)
+        self.assertIsNotNone(marker_before)
+        owner_tok = marker_before["token"]  # type: ignore[index]
+
+        # Second concurrent login for the SAME account 1 MUST be atomically rejected!
+        res2 = web_worker.login_account(
+            self.cfg,
+            1,
+            timeout_sec=10.0,
+            register=True,
+            poll_sec=0.05,
+            manager=mgr,  # type: ignore[arg-type]
+            runner_factory=lambda _ws: (_ for _ in ()).throw(AssertionError("second login must not connect")),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertFalse(res2["ok"])
+        self.assertEqual(res2["login_state"], "login_already_in_progress")
+        self.assertFalse(res2["registered"])
+        self.assertEqual(ensure_calls, [1], msg="Second login MUST NOT call ensure_running")
+        # Owner's marker MUST remain intact with exact same token!
+        marker_after_second = cdp_driver.read_login_marker(self.state_dir, 1)
+        self.assertIsNotNone(marker_after_second)
+        self.assertEqual(marker_after_second["token"], owner_tok)  # type: ignore[index]
+
+        # Release first login -> completes and removes its own marker cleanly
+        release_first.set()
+        t1.join(timeout=5.0)
+        self.assertTrue(first_res_box["res"]["ok"])
+        self.assertFalse(cdp_driver.login_marker_path(self.state_dir, 1).exists())
+
+    # 38. R2 B4: explicit empty accounts=[] preserves implicit default [1] (matching bridge_server.normalize_accounts)
+    def test_r2_b4_register_account_empty_list_preserves_implicit_default_1(self) -> None:
+        empty_cfg = self.base / "empty_accounts_config.json"
+        empty_cfg.write_text(
+            json.dumps({"secret_path": VALID_TEST_SECRET, "state_dir": str(self.state_dir), "accounts": []}),
+            encoding="utf-8",
+        )
+        self.assertTrue(web_worker.register_account_in_config(empty_cfg, 3))
+        self.assertEqual(json.loads(empty_cfg.read_text(encoding="utf-8"))["accounts"], [1, 3])
+
+        empty_cfg2 = self.base / "empty_accounts_config_1.json"
+        empty_cfg2.write_text(
+            json.dumps({"secret_path": VALID_TEST_SECRET, "state_dir": str(self.state_dir), "accounts": []}),
+            encoding="utf-8",
+        )
+        self.assertTrue(web_worker.register_account_in_config(empty_cfg2, 1))
+        self.assertEqual(json.loads(empty_cfg2.read_text(encoding="utf-8"))["accounts"], [1])
+
+    # 39. R2 B5: service_keeper pre-opened about:blank MUST NOT be picked by login; login opens Gemini URL cleanly
+    def test_r2_b5_login_ignores_preopened_about_blank_and_navigates_to_gemini(self) -> None:
+        self.assertIsNone(
+            web_worker._pick_login_tab_id([
+                {"browserPageId": "blank_1", "url": "about:blank"},
+                {"browserPageId": "ntp_1", "url": "chrome://newtab/"},
+            ])
+        )
+        self.assertEqual(
+            web_worker._pick_login_tab_id([
+                {"browserPageId": "blank_1", "url": "about:blank"},
+                {"browserPageId": "auth_1", "url": "https://accounts.google.com/v3/signin"},
+            ]),
+            "auth_1",
+        )
+
+        created_urls: list[str] = []
+        probed_pages: list[str] = []
+        oauth_closed = {"done": False}
+
+        class _FakeMgrB5R2:
+            def __init__(self, state_dir: Path) -> None:
+                self.state_dir = state_dir
+            def is_external(self, _acc: int) -> bool:
+                return False
+            def endpoint_url(self, acc: int) -> str:
+                return f"http://127.0.0.1:{19280 + acc}"
+            def account_profile_dir(self, acc: int) -> Path:
+                return self.state_dir / "chrome-profiles" / f"acct-{acc}"
+            def ensure_running(self, acc: int, **_kw: Any) -> dict[str, Any]:
+                return {"ok": True, "ws_url": f"ws://127.0.0.1:{19280 + acc}/devtools/browser/b5", "endpoint": self.endpoint_url(acc)}
+
+        def _blank_then_oauth_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "list":
+                # Keeper pre-opened ONLY about:blank!
+                return {"ok": True, "result": {"tabs": [{"browserPageId": "keeper_blank", "url": "about:blank"}]}}
+            if args[0] == "tab" and args[1] == "create":
+                url = args[args.index("--url") + 1]
+                created_urls.append(url)
+                return {"ok": True, "result": {"browserPageId": f"gem_created_{len(created_urls)}"}}
+            if args[0] == "eval":
+                pid = args[args.index("--page") + 1]
+                probed_pages.append(pid)
+                self.assertNotEqual(pid, "keeper_blank", msg="login MUST NEVER poll about:blank as login page!")
+                if pid == "gem_created_1" and not oauth_closed["done"]:
+                    oauth_closed["done"] = True
+                    # Simulate OAuth closing the tab while ONLY keeper_blank remains -> must recreate Gemini tab, NOT pick keeper_blank!
+                    raise cdp_driver.CDPError("Runtime.evaluate", {"code": -32000, "message": "Target closed"})
+                return {
+                    "ok": True,
+                    "result": {
+                        "result": json.dumps(
+                            {"href": "https://gemini.google.com/app", "readyState": "complete", "hasSignInLink": False, "hasAccountMenu": True}
+                        )
+                    },
+                }
+            return {"ok": True, "text": ""}
+
+        res = web_worker.login_account(
+            self.cfg,
+            1,
+            timeout_sec=10.0,
+            poll_sec=0.05,
+            manager=_FakeMgrB5R2(self.state_dir),  # type: ignore[arg-type]
+            runner_factory=lambda _ws: _blank_then_oauth_runner,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(created_urls, [web_worker.DEFAULT_LOGIN_URL, web_worker.DEFAULT_LOGIN_URL])
+        self.assertNotIn("keeper_blank", probed_pages)
+        self.assertIn("gem_created_2", probed_pages)
+
+    # 40. R2 B8: account=2 CDP /u/0/app/<id> dispatch->rescue round-trip & missing confirm evidence refuses approved
+    def test_r2_b8_cdp_account2_u0_dispatch_rescue_and_missing_confirm_evidence_refuses_approved(self) -> None:
+        # 1. Dispatch on account=2 (cdp) where isolated Chrome redirects to /u/0/app/<id> -> normalized & rescued cleanly!
+        j_cdp2 = web_worker.prepare_job_record(
+            {"job_id": "r2_b8_cdp2", "mode": "coding", "worktree": str(self.work_dir), "task": "fix", "account": 2},
+            self.cfg,
+        )
+
+        def _cdp2_dispatch_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            base = self._make_fake_gemini_runner()
+            if args[0] == "eval" and args[args.index("--expression") + 1] == "location.href":
+                return {"ok": True, "result": {"result": "https://gemini.google.com/u/0/app/cdp2chat99999"}}
+            return base(args, **_kw)
+
+        # Wrap stateful fake runner so task/send transitions work cleanly and location.href returns /u/0/app/...
+        d_state = {"task": False, "sent": False}
+        def _stateful_cdp2_dispatch(args: list[str], **_kw: Any) -> dict[str, Any]:
+            cmd = args[0]
+            if cmd == "tab" and args[1] == "create":
+                return {"ok": True, "result": {"browserPageId": "p_d2"}}
+            if cmd == "tab" and args[1] == "close":
+                return {"ok": True, "result": {"closed": True}}
+            if cmd == "snapshot":
+                tl = 'button "取消选择 任务" [ref=e2] [pressed=true]' if d_state["task"] else 'button "任务" [ref=e2] [pressed=false]'
+                return {"ok": True, "text": f'{tl}\nbutton "打开模式选择器，当前模式为“Neon”" [ref=e3]\ntextbox "为 Gemini 输入提示" [ref=e4]\nbutton "发送" [ref=e5]'}
+            if cmd == "click":
+                el = args[args.index("--element") + 1]
+                if el == "@e2":
+                    d_state["task"] = True
+                elif el == "@e5":
+                    d_state["sent"] = True
+                return {"ok": True, "result": {}}
+            if cmd == "fill":
+                return {"ok": True, "result": {"effects": {"page": {"lines": ['button "发送" [ref=e5]']}}}}
+            if cmd == "eval":
+                expr = args[args.index("--expression") + 1]
+                if "aria-pressed" in expr:
+                    return {"ok": True, "result": {"result": d_state["task"]}}
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": "https://gemini.google.com/u/0/app/cdp2chat99999" if d_state["sent"] else web_worker.CDP_GEMINI_BASE_URL}}
+            return {"ok": True, "result": {}}
+
+        out = web_worker.fire_account_batch(
+            2, [j_cdp2], self.cfg, driver="cdp", runner=_stateful_cdp2_dispatch, sleep_fn=lambda _s: None
+        )
+        self.assertEqual(out[0]["status"], "dispatched")
+        self.assertEqual(out[0]["chat_url"], "https://gemini.google.com/app/cdp2chat99999")
+
+        # 2. Even if an existing cdp job record on disk already saved /u/0/app/<id> on account=2, rescue normalizes & approves!
+        now = 2_800_000.0
+        rec2 = web_worker.load_job_record(self.state_dir, "r2_b8_cdp2")
+        rec2.update({"status": "running", "dispatched_at": now - 500.0, "chat_url": "https://gemini.google.com/u/0/app/cdp2chat99999"})
+        web_worker.save_job_record(self.state_dir, rec2)
+        opened: list[str] = []
+        r_cdp2 = self._make_fake_gemini_runner(
+            url_recorder=opened,
+            approval_job_id="r2_b8_cdp2",
+            approval_attempt=1,
+            actual_chat_url="https://gemini.google.com/u/0/app/cdp2chat99999",
+        )
+        res_ok = web_worker.rescue_jobs(
+            self.cfg, job_ids=["r2_b8_cdp2"], idle_sec=60.0, driver="cdp", runner=r_cdp2, sleep_fn=lambda _s: None, now_fn=lambda: now
+        )
+        self.assertEqual(opened, ["https://gemini.google.com/app/cdp2chat99999"])
+        self.assertEqual(res_ok["approved"], 1)
+
+        # Fallback from cdp /u/0/app/... to orca for account=2 MUST map to /u/2/app/... (NOT /u/0/)!
+        self.assertEqual(
+            web_worker.normalize_chat_url_for_driver(
+                "https://gemini.google.com/u/0/app/cdp2chat99999", "orca", account=2, source_driver="cdp"
+            ),
+            "https://gemini.google.com/u/2/app/cdp2chat99999",
+        )
+        # Cross-account /u/1/ on account=2 (even cdp-origin) AND /u/0/ from orca-origin account=2 MUST STILL REJECT!
+        with self.assertRaisesRegex(ValueError, r"Cross-account"):
+            web_worker.normalize_chat_url_for_driver(
+                "https://gemini.google.com/u/1/app/cdp2chat99999", "cdp", account=2, source_driver="cdp"
+            )
+        with self.assertRaisesRegex(ValueError, r"Cross-account"):
+            web_worker.normalize_chat_url_for_driver(
+                "https://gemini.google.com/u/0/app/orca0chat9999", "cdp", account=2, source_driver="orca"
+            )
+
+        # 3. Missing post-click confirmation evidence (after_dom eval raises + after_snap empty) MUST refuse approved!
+        j_noev = web_worker.prepare_job_record(
+            {"job_id": "r2_b8_noev", "mode": "coding", "worktree": str(self.work_dir), "task": "t", "account": 1},
+            self.cfg,
+        )
+        j_noev.update({"status": "running", "attempt": 1, "active_attempt": 1, "attempts": 1, "dispatched_at": now - 500.0, "chat_url": "https://gemini.google.com/app/noev123456"})
+        web_worker.save_job_record(self.state_dir, j_noev)
+        clicked_flag = {"clicked": False}
+
+        def _missing_evidence_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            cmd = args[0]
+            if cmd == "tab" and args[1] == "create":
+                return {"ok": True, "result": {"browserPageId": "p_noev"}}
+            if cmd == "tab" and args[1] == "close":
+                return {"ok": True, "result": {"closed": True}}
+            if cmd == "snapshot":
+                # Empty snapshot after click (no confirmation evidence!)
+                return {"ok": True, "text": "" if clicked_flag["clicked"] else 'button "允许" [ref=e9]\ntextbox "为 Gemini 输入提示" [ref=e4]'}
+            if cmd == "click":
+                clicked_flag["clicked"] = True
+                return {"ok": True, "result": {}}
+            if cmd == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": "https://gemini.google.com/app/noev123456"}}
+                if "data-gww-approve-target" in expr:
+                    if clicked_flag["clicked"]:
+                        # DOM eval fails after click!
+                        raise RuntimeError("page crashed during post-click eval")
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "button_count": 1,
+                                    "ambiguous": False,
+                                    "card_found": True,
+                                    "card_kind": "sensitive_review",
+                                    "card_text": "请审核你认为可能敏感的操作和信息\nJob id: r2_b8_noev\nAttempt: 1\n工具: read_files",
+                                    "button_selector": '[data-gww-approve-target="tok1"]',
+                                }
+                            )
+                        },
+                    }
+                if "platform_err_text" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"page_text": "Job id: r2_b8_noev", "platform_err_text": "", "dom_generating": False})}}
+            return {"ok": True, "result": {"result": None}}
+
+        res_noev = web_worker.rescue_jobs(
+            self.cfg, job_ids=["r2_b8_noev"], idle_sec=60.0, driver="cdp", runner=_missing_evidence_runner, sleep_fn=lambda _s: None, now_fn=lambda: now
+        )
+        self.assertEqual(res_noev["approved"], 0)
+        self.assertEqual(res_noev["actions"][0]["action"], "approval_unconfirmed")
+        self.assertFalse(res_noev["actions"][0]["dialog_cleared"])
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "r2_b8_noev").get("auto_approvals", 0), 0)
+
+    # 41. R2 B10: CDPError, failed job JSON error field, and login/doctor OAuth page URLs sanitize MOCKTOKEN & state
+    def test_r2_b10_job_error_json_cdperror_and_oauth_page_urls_zero_leak(self) -> None:
+        tok = "MOCKTOKEN_9988"
+        oauth_state = "OAUTH_STATE_SECRET_77"
+        raw_oauth_url = f"https://user:{tok}@accounts.google.com/o/oauth2/{tok}/auth?state={oauth_state}&code={tok}#{tok}"
+        raw_ext_url = f"http://u:{tok}@127.0.0.1:29999/api/{tok}/cdp?token={tok}"
+
+        # 1. CDPError sanitizes embedded URLs and extra_urls tokens
+        cdp_err = cdp_driver.CDPError(
+            "Target.createTarget",
+            {"code": -32000, "message": f"failed for {raw_ext_url} token={tok}"},
+            extra_urls=[raw_ext_url],
+        )
+        self.assertNotIn(tok, str(cdp_err))
+        self.assertNotIn(tok, json.dumps(cdp_err.error))
+
+        # 2. Failed job record saved to disk MUST redact MOCKTOKEN from error field!
+        cfg_tok = {**self.cfg, "cdp_endpoints": {"1": raw_ext_url}}
+        j_fail = web_worker.prepare_job_record(
+            {"job_id": "r2_b10_fail", "mode": "content", "task": "hello", "account": 1},
+            cfg_tok,
+        )
+        web_worker.fire_account_batch(
+            1,
+            [j_fail],
+            cfg_tok,
+            driver="cdp",
+            runner=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError(f"dial failed {raw_ext_url} {tok}")),
+            sleep_fn=lambda _s: None,
+            isolate_errors=True,
+        )
+        job_disk_text = (self.state_dir / "jobs" / "r2_b10_fail.json").read_text(encoding="utf-8")
+        self.assertNotIn(tok, job_disk_text)
+        self.assertEqual(json.loads(job_disk_text)["status"], "failed")
+
+        # 3. login_account + _cmd_login stdout + _check_cdp_accounts (doctor) MUST sanitize OAuth state/code/MOCKTOKEN from page URLs!
+        class _FakeMgrOAuth:
+            def __init__(self, state_dir: Path) -> None:
+                self.state_dir = state_dir
+            def is_external(self, _acc: int) -> bool:
+                return True
+            def endpoint_url(self, _acc: int) -> str:
+                return raw_ext_url
+            def probe_account(self, _acc: int, timeout: float = 3.0) -> dict[str, Any]:
+                del timeout
+                return {"ok": True, "endpoint": cdp_driver.sanitize_cdp_url(raw_ext_url), "ws_url": raw_ext_url, "browser_version": "Chrome/158", "open_tabs": 1, "external": True, "login_active": False, "latency_ms": 5}
+            def ensure_running(self, _acc: int, **_kw: Any) -> dict[str, Any]:
+                return {"ok": True, "ws_url": raw_ext_url, "endpoint": cdp_driver.sanitize_cdp_url(raw_ext_url)}
+
+        def _oauth_url_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "list":
+                return {"ok": True, "result": {"tabs": [{"browserPageId": "p_oa", "url": raw_oauth_url}]}}
+            if args[0] == "tab" and args[1] == "create":
+                return {"ok": True, "result": {"browserPageId": "p_oa"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {"closed": True}}
+            if args[0] == "eval":
+                return {"ok": True, "result": {"result": json.dumps({"href": raw_oauth_url, "readyState": "complete", "hasSignInLink": True, "hasAccountMenu": False})}}
+            return {"ok": True, "text": ""}
+
+        clock = {"t": 100.0}
+        mgr_oa = _FakeMgrOAuth(self.state_dir)
+        login_res = web_worker.login_account(
+            cfg_tok,
+            1,
+            timeout_sec=1.0,
+            poll_sec=0.05,
+            manager=mgr_oa,  # type: ignore[arg-type]
+            runner_factory=lambda _ws: _oauth_url_runner,
+            now_fn=lambda: clock["t"],
+            sleep_fn=lambda _s: clock.__setitem__("t", clock["t"] + 2.0),
+        )
+        self.assertNotIn(tok, json.dumps(login_res))
+        self.assertNotIn(oauth_state, json.dumps(login_res))
+        self.assertEqual(login_res["url"], "https://accounts.google.com/o/oauth2/<redacted>/auth")
+
+        buf = io.StringIO()
+        with patch.object(web_worker, "login_account", return_value=login_res), contextlib.redirect_stdout(buf):
+            l_args = web_worker.build_arg_parser().parse_args(["login", "--account", "1"])
+            web_worker._cmd_login(l_args, cfg_tok)
+        self.assertNotIn(tok, buf.getvalue())
+        self.assertNotIn(oauth_state, buf.getvalue())
+
+        doc_cdp = web_worker._check_cdp_accounts(
+            {**cfg_tok, "accounts": [1]},
+            manager=mgr_oa,  # type: ignore[arg-type]
+            runner_factory=lambda _acc: _oauth_url_runner,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertNotIn(tok, json.dumps(doc_cdp))
+        self.assertNotIn(oauth_state, json.dumps(doc_cdp))
+        self.assertEqual(doc_cdp["accounts"]["1"]["current_url"], "https://accounts.google.com/o/oauth2/<redacted>/auth")
 
 
 if __name__ == "__main__":

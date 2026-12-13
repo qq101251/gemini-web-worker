@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import concurrent.futures
+import contextlib
 import ctypes
 import inspect
 import json
@@ -23,7 +24,7 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 import urllib.error
 from urllib.parse import urlparse
 import urllib.request
@@ -34,12 +35,23 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import bridge_server  # noqa: E402
+import cdp_driver  # noqa: E402
 
 CHAT_URL_RE = re.compile(r"/app/[A-Za-z0-9]{8,}")
 REF_RE = re.compile(r"\[(?:[^\]]*?,\s*)?ref=(e\d+)\]")
 VALID_MODES = ("coding", "review", "content")
 VALID_MODELS = ("neon", "carbon")
 VALID_BACKENDS = ("bridge", "dc")
+VALID_DRIVERS = cdp_driver.VALID_BROWSER_DRIVERS
+DEFAULT_DRIVER = cdp_driver.DEFAULT_BROWSER_DRIVER
+CDP_GEMINI_BASE_URL = "https://gemini.google.com/app?pli=1"
+DEFAULT_LOGIN_URL = "https://gemini.google.com/app"
+DEFAULT_LOGIN_TIMEOUT_SEC = 300.0
+GOOGLE_LOGIN_HOST_RE = re.compile(
+    r"(?:^|\.)(?:accounts|myaccount|consent)\.google\.com$", re.IGNORECASE
+)
+SIGN_IN_BUTTON_RE = r'(?:button|link) "(?:登录|Sign in|Log in)"'
+SIGNED_IN_ACCOUNT_RE = r'(?:button|link) "(?:Google\s*(?:账号|账户|Account)|账户信息|Account)[^"]*"'
 ACTIVE_JOB_STATUSES = frozenset({"queued", "dispatched", "running"})
 POLLABLE_JOB_STATUSES = frozenset({"queued", "dispatched", "running", "uncertain"})
 TERMINAL_JOB_STATUSES = bridge_server.TERMINAL_JOB_STATUSES
@@ -62,6 +74,7 @@ DEFAULT_RESCUE_MAX_NUDGES = 3
 DEFAULT_STALE_REAP_SEC = 3600.0
 DEFAULT_RESCUE_RENDER_TIMEOUT_SEC = 8.0
 DEFAULT_RESCUE_YIELD_LOCK_TIMEOUT_SEC = 2.0
+DEFAULT_CDP_RESCUE_FAST_PROBE_SEC = 0.15
 DEFAULT_WAIT_RESCUE_MAX_JOBS = 2
 DEFAULT_WAIT_RESCUE_LOCK_TIMEOUT_SEC = 3.0
 DEFAULT_ACTIVE_CMDS_MAX_AGE_SEC = 300.0
@@ -283,6 +296,122 @@ class BrowserUILock(bridge_server.PersistentFileLock):
             timeout_sec=timeout_sec,
             poll_sec=poll_sec,
         )
+
+
+def resolve_browser_driver(
+    cfg: dict[str, Any] | None = None, *, driver_override: str | None = None
+) -> str:
+    """Resolve active browser driver (`orca` default, or `cdp`)."""
+    return cdp_driver.resolve_browser_driver(cfg, driver_override=driver_override)
+
+
+def base_url_for_account(account: int, driver: str = DEFAULT_DRIVER) -> str:
+    """Return Gemini launch URL for `account` under `driver` (`cdp` omits `/u/N`)."""
+    if str(driver or DEFAULT_DRIVER).strip().lower() == "cdp":
+        return CDP_GEMINI_BASE_URL
+    return f"https://gemini.google.com/u/{int(account)}/app?pli=1"
+
+
+def normalize_chat_url_for_driver(
+    url: str,
+    driver: str = DEFAULT_DRIVER,
+    *,
+    account: int | None = None,
+    source_driver: str | None = None,
+) -> str:
+    """Validate and normalize chat URLs for `cdp` vs `orca` while preventing cross-account routing.
+
+    Distinguishes isolated single-account `cdp` profiles (where Chrome legitimately redirects
+    `/app/<id>` to `/u/0/app/<id>` regardless of account index N) from shared multi-account `orca`
+    pools (where `/u/<N>/app/<id>` must strictly match `account == N`).
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return raw
+    eff_driver = str(driver or DEFAULT_DRIVER).strip().lower()
+    if eff_driver not in VALID_DRIVERS:
+        raise ValueError(f"Invalid browser_driver {driver!r}; expected one of {VALID_DRIVERS}")
+    src_driver = str(source_driver or "").strip().lower() or None
+    parsed = urlparse(raw)
+    if parsed.netloc.lower() != "gemini.google.com" or not parsed.path:
+        return raw
+
+    u_match = ACCOUNT_URL_SEG_RE.search(parsed.path)
+    has_acct = account is not None and not isinstance(account, bool)
+    acc_int = int(account) if has_acct else None
+
+    if eff_driver == "cdp":
+        if u_match:
+            url_acc = int(u_match.group(1))
+            # Isolated CDP profiles only sign in one Google account, so /u/0/ is valid for a cdp-origin job;
+            # any other cross-account /u/M/ (or /u/0/ from an orca-origin job on account!=0) is rejected!
+            allowed_cdp_u0 = (url_acc == 0 and src_driver == "cdp")
+            if acc_int is not None and url_acc != acc_int and not allowed_cdp_u0:
+                raise ValueError(
+                    f"Cross-account chat_url mismatch under cdp: URL targets /u/{url_acc}/ "
+                    f"but job belongs to account {acc_int}"
+                )
+            new_path = re.sub(r"^/u/\d+(?=/app(?:/|$))", "", parsed.path)
+            if new_path != parsed.path:
+                return parsed._replace(path=new_path).geturl()
+        return raw
+
+    # orca mode: strictly verify /u/<N>/ matches account; backfill/rewrite when falling back from cdp.
+    if u_match:
+        url_acc = int(u_match.group(1))
+        if url_acc == 0 and src_driver == "cdp" and acc_int is not None and acc_int != 0:
+            new_path = re.sub(r"^/u/0(?=/app(?:/|$))", f"/u/{acc_int}", parsed.path)
+            return parsed._replace(path=new_path).geturl()
+        if acc_int is not None and url_acc != acc_int:
+            raise ValueError(
+                f"Cross-account chat_url mismatch under orca: URL targets /u/{url_acc}/ "
+                f"but job belongs to account {acc_int}"
+            )
+        return raw
+    if CHAT_URL_RE.search(parsed.path):
+        if acc_int is None:
+            raise ValueError(
+                "Cannot open /app/<id> chat_url under orca driver without an explicit job account"
+            )
+        new_path = f"/u/{acc_int}" + (parsed.path if parsed.path.startswith("/") else "/" + parsed.path)
+        return parsed._replace(path=new_path).geturl()
+    return raw
+
+
+def build_ui_lock(
+    state_dir: Path | str,
+    driver: str,
+    account: int | None = None,
+    timeout_sec: float = DEFAULT_BROWSER_UI_LOCK_TIMEOUT_SEC,
+) -> bridge_server.PersistentFileLock:
+    """Return per-account AccountLock for `cdp` or global BrowserUILock for `orca`.
+
+    Strict lock hierarchy (never inverted): UI/AccountLock -> job_<id>.lock.
+    """
+    norm_driver = str(driver or DEFAULT_DRIVER).strip().lower()
+    if norm_driver == "cdp":
+        if account is None or isinstance(account, bool):
+            raise ValueError("account is required for cdp AccountLock")
+        return AccountLock(state_dir, int(account), timeout_sec=timeout_sec)
+    if norm_driver != "orca":
+        raise ValueError(f"Invalid browser_driver {driver!r}; expected one of {VALID_DRIVERS}")
+    return BrowserUILock(state_dir, timeout_sec=timeout_sec)
+
+
+@contextlib.contextmanager
+def acquire_ui_lock(
+    state_dir: Path | str,
+    driver: str,
+    account: int | None = None,
+    timeout_sec: float = DEFAULT_BROWSER_UI_LOCK_TIMEOUT_SEC,
+) -> Iterator[bridge_server.PersistentFileLock]:
+    """Context manager acquiring per-account AccountLock (`cdp`) or global BrowserUILock (`orca`)."""
+    lock = build_ui_lock(state_dir, driver, account, timeout_sec=timeout_sec)
+    lock.acquire()
+    try:
+        yield lock
+    finally:
+        lock.release()
 
 
 def claim_output_dir_exclusive(output_dir: Path, job_id: str) -> Path:
@@ -1377,11 +1506,13 @@ def _upload_attachments(
     attachments: list[str],
     sleep_fn: Callable[[float], None],
     *,
+    driver: str = DEFAULT_DRIVER,
     max_polls: int = DEFAULT_UPLOAD_READY_MAX_POLLS,
 ) -> None:
-    """Validate & upload native attachments per group via `orca upload`, verifying every group & total mount."""
+    """Validate & upload native attachments per group, verifying every group & total mount."""
     if not attachments:
         return
+    eff_driver = str(driver or DEFAULT_DRIVER).strip().lower()
     media_files: list[str] = []
     doc_files: list[str] = []
     all_validated: list[Path] = []
@@ -1404,8 +1535,18 @@ def _upload_attachments(
         if grp
     ]
     for grp_idx, (selector, group) in enumerate(non_empty_groups):
-        runner(
-            [
+        if eff_driver == "cdp":
+            upload_cmd = ["upload", "--page", page_id, "--selector", selector]
+            for file_path in group:
+                upload_cmd.extend(["--file", file_path])
+            upload_cmd.append("--json")
+        else:
+            if len(group) > 1 and any("," in file_path for file_path in group):
+                raise ValueError(
+                    f"[{job_id}] Orca upload --files cannot safely pass multiple files when a path "
+                    f"contains a comma ({group}); use --driver cdp or rename the file"
+                )
+            upload_cmd = [
                 "upload",
                 "--page",
                 page_id,
@@ -1415,7 +1556,7 @@ def _upload_attachments(
                 ",".join(group),
                 "--json",
             ]
-        )
+        runner(upload_cmd)
         grp_names = [Path(f).name for f in group]
         cumulative_names.extend(grp_names)
         _poll_upload_ready(
@@ -1523,7 +1664,9 @@ def fire_account_batch(
     jobs: list[dict[str, Any]],
     cfg: dict[str, Any],
     *,
-    runner: OrcaRunner = run_orca,
+    runner: OrcaRunner | None = None,
+    driver: str | None = None,
+    cdp_runner_factory: Callable[[int], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     now_fn: Callable[[], float] = time.time,
     lock_timeout_sec: float = DEFAULT_BROWSER_UI_LOCK_TIMEOUT_SEC,
@@ -1531,208 +1674,283 @@ def fire_account_batch(
     timeout_sec: float | None = None,
     isolate_errors: bool | None = None,
 ) -> list[dict[str, Any]]:
-    """Dispatch eligible jobs for one account, holding global browser_ui.lock per single job UI window."""
+    """Dispatch eligible jobs for one account using per-account AccountLock (cdp) or BrowserUILock (orca)."""
     if not jobs:
         return []
     state_dir = Path(cfg["state_dir"])
-    base_url = f"https://gemini.google.com/u/{account}/app?pli=1"
+    explicit_driver = resolve_browser_driver(cfg, driver_override=driver) if driver is not None else None
     results: list[dict[str, Any]] = []
     first_exc: Exception | None = None
     should_isolate = (len(jobs) > 1) if isolate_errors is None else bool(isolate_errors)
     prev_chat_url: str | None = None
+    owned_cdp_runner: Any = None
 
-    def _safe_close_tab(pid: str | None) -> None:
-        if not pid:
+    def _resolve_runner(eff_job_driver: str) -> OrcaRunner:
+        nonlocal owned_cdp_runner
+        if runner is not None:
+            return runner
+        if eff_job_driver == "cdp":
+            if owned_cdp_runner is None:
+                factory = cdp_runner_factory or (
+                    lambda acc: cdp_driver.CDPRunner.for_account(cfg, acc)
+                )
+                owned_cdp_runner = factory(int(account))
+            return owned_cdp_runner
+        return run_orca
+
+    def _safe_close_tab(active_runner: OrcaRunner | None, pid: str | None) -> None:
+        if not pid or active_runner is None:
             return
         try:
-            runner(["tab", "close", "--page", pid, "--json"])
+            active_runner(["tab", "close", "--page", pid, "--json"])
         except Exception:
             pass
 
-    for job in jobs:
-        jid = job["job_id"]
-        # Reserve attempt under job_<id>.lock BEFORE acquiring BrowserUILock (never invert lock order).
-        should_fire, latest, baseline_calls = _reserve_job_attempt(
-            state_dir,
-            jid,
-            account,
-            now_fn=now_fn,
-            deadline_at=deadline_at,
-            timeout_sec=timeout_sec,
-            expected_attempt=job.get("_retry_expected_attempt"),
-            max_retries=job.get("_retry_max_retries"),
-        )
-        if not should_fire:
-            results.append(latest)
-            continue
-
-        t0 = now_fn()
-        eff_deadline = deadline_at if deadline_at is not None else latest.get("deadline_at")
-        eff_lock_timeout = float(lock_timeout_sec)
-        if eff_deadline is not None:
-            rem_lock = float(eff_deadline) - t0
-            if rem_lock <= 0:
-                with bridge_server.job_lock(state_dir, jid):
-                    cur_rec = load_job_record(state_dir, jid)
-                    if str(cur_rec.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
-                        cur_rec["status"] = "timeout"
-                        cur_rec["finished_at"] = round(t0, 3)
-                        save_job_record(state_dir, cur_rec)
-                    results.append(cur_rec)
+    try:
+        for job in jobs:
+            jid = job["job_id"]
+            # Reserve attempt under job_<id>.lock BEFORE acquiring UI/AccountLock (never invert lock order).
+            should_fire, latest, baseline_calls = _reserve_job_attempt(
+                state_dir,
+                jid,
+                account,
+                now_fn=now_fn,
+                deadline_at=deadline_at,
+                timeout_sec=timeout_sec,
+                expected_attempt=job.get("_retry_expected_attempt"),
+                max_retries=job.get("_retry_max_retries"),
+            )
+            if not should_fire:
+                results.append(latest)
                 continue
-            eff_lock_timeout = min(eff_lock_timeout, max(0.05, rem_lock))
 
-        send_clicked = False
-        try:
-            with BrowserUILock(state_dir, timeout_sec=eff_lock_timeout) as ui_lock:
-                ui_lock.touch()
-                # Re-verify terminal state & deadline after acquiring BrowserUILock, before opening a tab.
-                now_locked = now_fn()
-                with bridge_server.job_lock(state_dir, jid):
-                    pre_rec = load_job_record(state_dir, jid)
-                    if str(pre_rec.get("status") or "").lower() in TERMINAL_JOB_STATUSES:
-                        results.append(pre_rec)
-                        continue
-                    if (timeout_sec is not None and float(timeout_sec) <= 0) or (
-                        eff_deadline is not None and now_locked >= float(eff_deadline)
-                    ):
-                        pre_rec["status"] = "timeout"
-                        pre_rec["finished_at"] = round(now_locked, 3)
-                        save_job_record(state_dir, pre_rec)
-                        results.append(pre_rec)
-                        continue
+            job_driver = (
+                explicit_driver
+                if explicit_driver is not None
+                else resolve_browser_driver(
+                    cfg,
+                    driver_override=latest.get("browser_driver") or job.get("browser_driver"),
+                )
+            )
+            base_url = base_url_for_account(account, job_driver)
 
-                page_id: str | None = None
-                try:
-                    tab = runner(["tab", "create", "--url", base_url, "--json"])
-                    page_id = tab["result"]["browserPageId"]
-
-                    target_model = str(latest.get("model") or cfg.get("default_model") or "neon")
-                    snap = _activate_task_mode(runner, page_id, jid, sleep_fn)
-                    _ensure_model_selected(runner, page_id, jid, snap, target_model, sleep_fn)
-                    # Single latest snapshot must simultaneously confirm Task mode + target model.
-                    _, box_ref = _verify_ready_before_send(
-                        runner, page_id, jid, target_model, sleep_fn=sleep_fn
-                    )
-
-                    attachments = list(latest.get("attachments") or [])
-                    if attachments:
-                        _upload_attachments(runner, page_id, jid, attachments, sleep_fn)
-                        # Re-verify Task mode + target model + fresh textbox after upload (guards UI reset).
-                        _, box_ref = _verify_ready_before_send(
-                            runner, page_id, jid, target_model, sleep_fn=sleep_fn
-                        )
-
-                    dc_spec_file: Path | None = None
-                    if str(latest.get("backend") or "bridge").lower() == "dc":
-                        out_dir = Path(latest["output_dir"])
-                        out_dir.mkdir(parents=True, exist_ok=True)
-                        dc_spec_file = out_dir / "TASK_PROMPT.md"
-                        bridge_server.atomic_write_text(
-                            dc_spec_file, str(latest.get("task_prompt") or "") + "\n"
-                        )
-
-                    prompt = build_dispatch_prompt(latest, cfg, dc_task_spec_file=dc_spec_file)
-
-                    fill_res = runner(
-                        ["fill", "--page", page_id, "--element", box_ref, "--value-stdin", "--json"],
-                        stdin_text=prompt,
-                    )
-                    lines = _effects_lines(fill_res)
-                    send_ref = find_ref(lines, SEND_BUTTON_RE)
-                    if not send_ref:
-                        snap_send = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
-                        send_ref = find_ref(snap_send, SEND_BUTTON_RE)
-                    if not send_ref:
-                        raise RuntimeError(f"[{jid}] missing 发送/Send button on page {page_id}")
-
-                    # Final pre-send deadline & terminal-state check right before clicking Send.
-                    now_before_send = now_fn()
+            t0 = now_fn()
+            eff_deadline = deadline_at if deadline_at is not None else latest.get("deadline_at")
+            eff_lock_timeout = float(lock_timeout_sec)
+            if eff_deadline is not None:
+                rem_lock = float(eff_deadline) - t0
+                if rem_lock <= 0:
                     with bridge_server.job_lock(state_dir, jid):
                         cur_rec = load_job_record(state_dir, jid)
-                        if str(cur_rec.get("status") or "").lower() in TERMINAL_JOB_STATUSES:
-                            results.append(cur_rec)
+                        if str(cur_rec.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
+                            cur_rec["status"] = "timeout"
+                            cur_rec["finished_at"] = round(t0, 3)
+                            save_job_record(state_dir, cur_rec)
+                        results.append(cur_rec)
+                    continue
+                eff_lock_timeout = min(eff_lock_timeout, max(0.05, rem_lock))
+
+            send_clicked = False
+            try:
+                with acquire_ui_lock(state_dir, job_driver, account, timeout_sec=eff_lock_timeout) as ui_lock:
+                    ui_lock.touch()
+                    if job_driver == "cdp" and cdp_driver.is_login_active(state_dir, account):
+                        raise RuntimeError(
+                            f"[{jid}] Account {account} has active interactive login; refusing to dispatch"
+                        )
+                    # Re-verify terminal state & deadline after acquiring UI/AccountLock, before opening a tab.
+                    now_locked = now_fn()
+                    with bridge_server.job_lock(state_dir, jid):
+                        pre_rec = load_job_record(state_dir, jid)
+                        if str(pre_rec.get("status") or "").lower() in TERMINAL_JOB_STATUSES:
+                            results.append(pre_rec)
                             continue
                         if (timeout_sec is not None and float(timeout_sec) <= 0) or (
-                            eff_deadline is not None and now_before_send >= float(eff_deadline)
+                            eff_deadline is not None and now_locked >= float(eff_deadline)
                         ):
-                            cur_rec["status"] = "timeout"
-                            cur_rec["finished_at"] = round(now_before_send, 3)
-                            save_job_record(state_dir, cur_rec)
-                            results.append(cur_rec)
+                            pre_rec["status"] = "timeout"
+                            pre_rec["finished_at"] = round(now_locked, 3)
+                            save_job_record(state_dir, pre_rec)
+                            results.append(pre_rec)
                             continue
 
-                    send_clicked = True
-                    runner(["click", "--page", page_id, "--element", send_ref, "--json"])
+                    active_runner: OrcaRunner | None = None
+                    page_id: str | None = None
+                    try:
+                        active_runner = _resolve_runner(job_driver)
+                        tab = active_runner(["tab", "create", "--url", base_url, "--json"])
+                        page_id = tab["result"]["browserPageId"]
 
-                    chat_url: str | None = None
-                    for _ in range(30):
-                        cur = str(
-                            runner(
-                                ["eval", "--page", page_id, "--expression", "location.href", "--json"]
+                        target_model = str(latest.get("model") or cfg.get("default_model") or "neon")
+                        snap = _activate_task_mode(active_runner, page_id, jid, sleep_fn)
+                        _ensure_model_selected(active_runner, page_id, jid, snap, target_model, sleep_fn)
+                        # Single latest snapshot must simultaneously confirm Task mode + target model.
+                        _, box_ref = _verify_ready_before_send(
+                            active_runner, page_id, jid, target_model, sleep_fn=sleep_fn
+                        )
+
+                        attachments = list(latest.get("attachments") or [])
+                        if attachments:
+                            _upload_attachments(
+                                active_runner,
+                                page_id,
+                                jid,
+                                attachments,
+                                sleep_fn,
+                                driver=job_driver,
                             )
-                            .get("result", {})
-                            .get("result", "")
-                        )
-                        if cur and CHAT_URL_RE.search(cur) and cur != prev_chat_url:
-                            chat_url = cur
-                            break
-                        sleep_fn(0.4)
+                            # Re-verify Task mode + target model + fresh textbox after upload (guards UI reset).
+                            _, box_ref = _verify_ready_before_send(
+                                active_runner, page_id, jid, target_model, sleep_fn=sleep_fn
+                            )
 
-                    now_sent = now_fn()
-                    fire_sec = round(max(0.0, now_sent - t0), 2)
-                    with bridge_server.job_lock(state_dir, jid):
-                        updated = load_job_record(state_dir, jid)
-                        cur_after = str(updated.get("status") or "").lower()
-                        if cur_after not in TERMINAL_JOB_STATUSES:
-                            if chat_url is not None:
-                                updated["status"] = "dispatched"
-                                updated["send_uncertain"] = False
-                            else:
-                                updated["status"] = "uncertain"
-                                updated["send_uncertain"] = True
-                        updated.update(
-                            {
-                                "account": account,
-                                "chat_url": chat_url,
-                                "fire_sec": fire_sec,
-                                "dispatched_at": round(now_sent, 3),
-                                "baseline_calls": baseline_calls,
-                            }
+                        dc_spec_file: Path | None = None
+                        if str(latest.get("backend") or "bridge").lower() == "dc":
+                            out_dir = Path(latest["output_dir"])
+                            out_dir.mkdir(parents=True, exist_ok=True)
+                            dc_spec_file = out_dir / "TASK_PROMPT.md"
+                            bridge_server.atomic_write_text(
+                                dc_spec_file, str(latest.get("task_prompt") or "") + "\n"
+                            )
+
+                        prompt = build_dispatch_prompt(latest, cfg, dc_task_spec_file=dc_spec_file)
+
+                        fill_res = active_runner(
+                            ["fill", "--page", page_id, "--element", box_ref, "--value-stdin", "--json"],
+                            stdin_text=prompt,
                         )
-                        save_job_record(state_dir, updated)
-                    prev_chat_url = chat_url or prev_chat_url
-                    results.append(updated)
-                finally:
-                    # Always close this job's tab BEFORE releasing BrowserUILock.
-                    _safe_close_tab(page_id)
-        except Exception as exc:
-            now_err = now_fn()
-            if isinstance(exc, TimeoutError) and eff_deadline is not None and now_err >= float(eff_deadline):
+                        lines = _effects_lines(fill_res)
+                        send_ref = find_ref(lines, SEND_BUTTON_RE)
+                        if not send_ref:
+                            snap_send = active_runner(["snapshot", "--page", page_id, "--interactive"])["text"]
+                            send_ref = find_ref(snap_send, SEND_BUTTON_RE)
+                        if not send_ref:
+                            raise RuntimeError(f"[{jid}] missing 发送/Send button on page {page_id}")
+
+                        # Final pre-send deadline & terminal-state check right before clicking Send.
+                        now_before_send = now_fn()
+                        with bridge_server.job_lock(state_dir, jid):
+                            cur_rec = load_job_record(state_dir, jid)
+                            if str(cur_rec.get("status") or "").lower() in TERMINAL_JOB_STATUSES:
+                                results.append(cur_rec)
+                                continue
+                            if (timeout_sec is not None and float(timeout_sec) <= 0) or (
+                                eff_deadline is not None and now_before_send >= float(eff_deadline)
+                            ):
+                                cur_rec["status"] = "timeout"
+                                cur_rec["finished_at"] = round(now_before_send, 3)
+                                save_job_record(state_dir, cur_rec)
+                                results.append(cur_rec)
+                                continue
+
+                        send_clicked = True
+                        active_runner(["click", "--page", page_id, "--element", send_ref, "--json"])
+
+                        chat_url: str | None = None
+                        for _ in range(30):
+                            cur = str(
+                                active_runner(
+                                    ["eval", "--page", page_id, "--expression", "location.href", "--json"]
+                                )
+                                .get("result", {})
+                                .get("result", "")
+                            )
+                            if cur and CHAT_URL_RE.search(cur):
+                                norm_cur = (
+                                    normalize_chat_url_for_driver(
+                                        cur,
+                                        "cdp",
+                                        account=account,
+                                        source_driver="cdp",
+                                    )
+                                    if job_driver == "cdp"
+                                    else cur
+                                )
+                                if norm_cur != prev_chat_url and cur != prev_chat_url:
+                                    chat_url = norm_cur
+                                    break
+                            sleep_fn(0.4)
+
+                        now_sent = now_fn()
+                        fire_sec = round(max(0.0, now_sent - t0), 2)
+                        with bridge_server.job_lock(state_dir, jid):
+                            updated = load_job_record(state_dir, jid)
+                            cur_after = str(updated.get("status") or "").lower()
+                            if cur_after not in TERMINAL_JOB_STATUSES:
+                                if chat_url is not None:
+                                    updated["status"] = "dispatched"
+                                    updated["send_uncertain"] = False
+                                else:
+                                    updated["status"] = "uncertain"
+                                    updated["send_uncertain"] = True
+                            updated.update(
+                                {
+                                    "account": account,
+                                    "browser_driver": job_driver,
+                                    "chat_url": chat_url,
+                                    "fire_sec": fire_sec,
+                                    "dispatched_at": round(now_sent, 3),
+                                    "baseline_calls": baseline_calls,
+                                }
+                            )
+                            save_job_record(state_dir, updated)
+                        prev_chat_url = chat_url or prev_chat_url
+                        results.append(updated)
+                    finally:
+                        # Always close this job's tab BEFORE releasing UI/AccountLock.
+                        _safe_close_tab(active_runner, page_id)
+            except Exception as exc:
+                now_err = now_fn()
+                if isinstance(exc, TimeoutError) and eff_deadline is not None and now_err >= float(eff_deadline):
+                    with bridge_server.job_lock(state_dir, jid):
+                        cur_rec = load_job_record(state_dir, jid)
+                        if str(cur_rec.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
+                            cur_rec["status"] = "timeout"
+                            cur_rec["finished_at"] = round(now_err, 3)
+                            save_job_record(state_dir, cur_rec)
+                        results.append(cur_rec)
+                    continue
+                extra_urls: list[str] = []
+                try:
+                    ext_ep = cdp_driver.get_cdp_endpoints(cfg).get(int(account))
+                    if ext_ep:
+                        extra_urls.append(ext_ep)
+                except Exception:
+                    pass
+                safe_err = cdp_driver.redact_urls_in_text(
+                    bridge_server.redact_output_secrets(
+                        str(exc), secret_path=str(cfg.get("secret_path") or "")
+                    ),
+                    extra_urls=extra_urls,
+                )
+                if first_exc is None:
+                    if safe_err != str(exc):
+                        clean_exc = type(exc)(safe_err)
+                        clean_exc.__cause__ = None
+                        clean_exc.__context__ = None
+                        first_exc = clean_exc
+                    else:
+                        first_exc = exc
                 with bridge_server.job_lock(state_dir, jid):
                     cur_rec = load_job_record(state_dir, jid)
                     if str(cur_rec.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
-                        cur_rec["status"] = "timeout"
-                        cur_rec["finished_at"] = round(now_err, 3)
+                        if send_clicked:
+                            cur_rec["status"] = "uncertain"
+                            cur_rec["send_uncertain"] = True
+                            cur_rec["error"] = safe_err
+                            cur_rec["dispatched_at"] = round(now_err, 3)
+                        else:
+                            cur_rec["status"] = "failed"
+                            cur_rec["error"] = safe_err
+                            cur_rec["finished_at"] = round(now_err, 3)
                         save_job_record(state_dir, cur_rec)
                     results.append(cur_rec)
-                continue
-            if first_exc is None:
-                first_exc = exc
-            with bridge_server.job_lock(state_dir, jid):
-                cur_rec = load_job_record(state_dir, jid)
-                if str(cur_rec.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
-                    if send_clicked:
-                        cur_rec["status"] = "uncertain"
-                        cur_rec["send_uncertain"] = True
-                        cur_rec["error"] = str(exc)
-                        cur_rec["dispatched_at"] = round(now_err, 3)
-                    else:
-                        cur_rec["status"] = "failed"
-                        cur_rec["error"] = str(exc)
-                        cur_rec["finished_at"] = round(now_err, 3)
-                    save_job_record(state_dir, cur_rec)
-                results.append(cur_rec)
+    finally:
+        if owned_cdp_runner is not None and hasattr(owned_cdp_runner, "close"):
+            try:
+                owned_cdp_runner.close()
+            except Exception:
+                pass
 
     if first_exc is not None and not should_isolate:
         raise first_exc
@@ -1743,35 +1961,44 @@ def dispatch_jobs(
     jobs: list[dict[str, Any]],
     cfg: dict[str, Any],
     *,
-    runner: OrcaRunner = run_orca,
+    runner: OrcaRunner | None = None,
+    driver: str | None = None,
+    cdp_runner_factory: Callable[[int], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     now_fn: Callable[[], float] = time.time,
     deadline_at: float | None = None,
     timeout_sec: float | None = None,
     isolate_errors: bool | None = None,
 ) -> list[dict[str, Any]]:
-    """Dispatch jobs across accounts concurrently (one thread per distinct account)."""
+    """Dispatch jobs across accounts concurrently (honoring per-job `browser_driver` when `driver` is None)."""
     if not jobs:
         return []
     eff_isolate = (len(jobs) > 1) if isolate_errors is None else bool(isolate_errors)
-    grouped: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    explicit_driver = resolve_browser_driver(cfg, driver_override=driver) if driver is not None else None
+    grouped: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
     order_index = {job["job_id"]: idx for idx, job in enumerate(jobs)}
     for job in jobs:
-        grouped[int(job["account"])].append(job)
+        job_driver = (
+            explicit_driver
+            if explicit_driver is not None
+            else resolve_browser_driver(cfg, driver_override=job.get("browser_driver"))
+        )
+        grouped[(job_driver, int(job["account"]))].append(job)
+
+    base_fire_kwargs: dict[str, Any] = {
+        "runner": runner,
+        "sleep_fn": sleep_fn,
+        "now_fn": now_fn,
+        "deadline_at": deadline_at,
+        "timeout_sec": timeout_sec,
+        "isolate_errors": eff_isolate,
+    }
+    if cdp_runner_factory is not None:
+        base_fire_kwargs["cdp_runner_factory"] = cdp_runner_factory
 
     if len(grouped) == 1:
-        acc, acc_jobs = next(iter(grouped.items()))
-        dispatched = fire_account_batch(
-            acc,
-            acc_jobs,
-            cfg,
-            runner=runner,
-            sleep_fn=sleep_fn,
-            now_fn=now_fn,
-            deadline_at=deadline_at,
-            timeout_sec=timeout_sec,
-            isolate_errors=eff_isolate,
-        )
+        (grp_driver, acc), acc_jobs = next(iter(grouped.items()))
+        dispatched = fire_account_batch(acc, acc_jobs, cfg, driver=grp_driver, **base_fire_kwargs)
     else:
         dispatched = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(grouped)) as pool:
@@ -1781,14 +2008,10 @@ def dispatch_jobs(
                     acc,
                     acc_jobs,
                     cfg,
-                    runner=runner,
-                    sleep_fn=sleep_fn,
-                    now_fn=now_fn,
-                    deadline_at=deadline_at,
-                    timeout_sec=timeout_sec,
-                    isolate_errors=eff_isolate,
+                    driver=grp_driver,
+                    **base_fire_kwargs,
                 )
-                for acc, acc_jobs in grouped.items()
+                for (grp_driver, acc), acc_jobs in grouped.items()
             ]
             for fut in futures:
                 dispatched.extend(fut.result())
@@ -2279,10 +2502,17 @@ def _extract_declared_tools(text: str) -> list[str]:
     return [m.strip() for m in matches if m.strip()]
 
 
-def _chat_urls_match(expected_url: str, actual_url: str | None) -> bool:
-    """Verify the current browser tab URL matches the job's exact chat_url."""
+def _chat_urls_match(
+    expected_url: str,
+    actual_url: str | None,
+    *,
+    driver: str | None = None,
+    account: int | None = None,
+) -> bool:
+    """Verify the current browser tab URL matches the job's exact chat_url & account isolation."""
     if not expected_url or not actual_url:
         return False
+    eff_driver = str(driver or "").strip().lower()
     exp_parsed = urlparse(expected_url.strip())
     act_parsed = urlparse(actual_url.strip())
     if exp_parsed.netloc and act_parsed.netloc and exp_parsed.netloc.lower() != act_parsed.netloc.lower():
@@ -2296,6 +2526,16 @@ def _chat_urls_match(expected_url: str, actual_url: str | None) -> bool:
         u_act = ACCOUNT_URL_SEG_RE.search(act_parsed.path or "")
         if u_exp and u_act and u_exp.group(1) != u_act.group(1):
             return False
+        # In orca (or non-cdp when expecting explicit /u/N/ with N!=0), missing /u/ in actual_url routes to /u/0!
+        if u_exp and not u_act:
+            if eff_driver == "orca" or (eff_driver != "cdp" and u_exp.group(1) != "0"):
+                return False
+        # In isolated cdp Chrome, /app/<id> may redirect to /u/0/app/<id> (single signed-in user),
+        # never to an unrelated /u/M/ index!
+        if eff_driver == "cdp" and not u_exp and u_act:
+            act_u = int(u_act.group(1))
+            if act_u != 0 and (account is None or act_u != int(account)):
+                return False
         return True
     return (exp_parsed.netloc.lower(), exp_parsed.path.rstrip("/")) == (
         act_parsed.netloc.lower(),
@@ -2742,17 +2982,20 @@ def _inspect_and_rescue_one_locked(
     max_nudges: int,
     stale_reap_sec: float,
     render_timeout_sec: float,
-    runner: OrcaRunner,
+    runner: OrcaRunner | None = None,
+    runner_provider: Callable[[int], OrcaRunner] | None = None,
+    driver: str = DEFAULT_DRIVER,
     sleep_fn: Callable[[float], None],
     now_fn: Callable[[], float],
     lock_timeout_sec: float = DEFAULT_BROWSER_UI_LOCK_TIMEOUT_SEC,
     skip_on_lock_busy: bool = False,
 ) -> dict[str, Any]:
-    """Inspect one idle running job's chat_url in a fresh tab, holding BrowserUILock only for UI work."""
+    """Inspect one idle running job's chat_url in a fresh tab, holding AccountLock (cdp) or BrowserUILock (orca)."""
     jid = job["job_id"]
     now = now_fn()
+    eff_driver = str(driver or DEFAULT_DRIVER).strip().lower()
 
-    # Pre-check fresh state & active commands BEFORE acquiring BrowserUILock (never hold job_lock here).
+    # Pre-check fresh state & active commands BEFORE acquiring UI/AccountLock (never hold job_lock here).
     fresh = load_job_record(state_dir, jid)
     eligible_status, approval_only = _is_rescue_eligible_status(fresh, state_dir)
     if not eligible_status:
@@ -2789,15 +3032,27 @@ def _inspect_and_rescue_one_locked(
     if not chat_url:
         return {"job_id": jid, "action": "skipped_no_chat_url", "status": fresh_status}
 
-    ui_lock = BrowserUILock(state_dir, timeout_sec=lock_timeout_sec)
+    account_raw = fresh.get("account")
+    if eff_driver == "cdp" and (not isinstance(account_raw, int) or isinstance(account_raw, bool)):
+        return {"job_id": jid, "action": "skipped_no_account", "status": fresh_status}
+    account_int = int(account_raw) if isinstance(account_raw, int) and not isinstance(account_raw, bool) else None
+
+    ui_lock = build_ui_lock(state_dir, eff_driver, account_int, timeout_sec=lock_timeout_sec)
     try:
         ui_lock.acquire()
     except TimeoutError:
         if skip_on_lock_busy:
-            return {"job_id": jid, "action": "skipped_ui_busy", "status": fresh_status}
+            res_busy: dict[str, Any] = {
+                "job_id": jid,
+                "action": "skipped_ui_busy",
+                "status": fresh_status,
+            }
+            if account_int is not None:
+                res_busy["account"] = account_int
+            return res_busy
         raise
     try:
-        # Re-verify state & active commands after acquiring BrowserUILock, before opening any tab.
+        # Re-verify state & active commands after acquiring UI/AccountLock, before opening any tab.
         now = now_fn()
         fresh = load_job_record(state_dir, jid)
         eligible_status, approval_only = _is_rescue_eligible_status(fresh, state_dir)
@@ -2832,8 +3087,44 @@ def _inspect_and_rescue_one_locked(
         if not chat_url:
             return {"job_id": jid, "action": "skipped_no_chat_url", "status": fresh_status}
 
+        if eff_driver == "cdp" and account_int is not None and cdp_driver.is_login_active(state_dir, account_int):
+            return {
+                "job_id": jid,
+                "action": "skipped_login_active",
+                "account": account_int,
+                "status": fresh_status,
+            }
+
+        try:
+            target_chat_url = normalize_chat_url_for_driver(
+                chat_url,
+                eff_driver,
+                account=account_int,
+                source_driver=fresh.get("browser_driver"),
+            )
+        except ValueError as exc:
+            with bridge_server.job_lock(state_dir, jid):
+                cur = load_job_record(state_dir, jid)
+                cur["last_rescue_check_at"] = round(now, 3)
+                cur["last_rescue_reason"] = "url_mismatch"
+                save_job_record(state_dir, cur)
+            return {
+                "job_id": jid,
+                "action": "url_mismatch",
+                "reason": str(exc),
+                "expected_account": account_int,
+                "chat_url": chat_url,
+                "status": fresh_status,
+            }
+        if runner is not None:
+            active_runner = runner
+        elif runner_provider is not None and account_int is not None:
+            active_runner = runner_provider(account_int)
+        else:
+            active_runner = run_orca
+
         expected_attempt = int(fresh.get("active_attempt", fresh.get("attempt", 1)) or 1)
-        tab = runner(["tab", "create", "--url", chat_url, "--json"])
+        tab = active_runner(["tab", "create", "--url", target_chat_url, "--json"])
         page_id = tab["result"]["browserPageId"]
         try:
             interactive_snap = ""
@@ -2843,9 +3134,9 @@ def _inspect_and_rescue_one_locked(
             poll_step = 0.5
             max_polls = max(1, int(round(float(render_timeout_sec) / poll_step)))
             for idx in range(max_polls):
-                interactive_snap = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
+                interactive_snap = active_runner(["snapshot", "--page", page_id, "--interactive"])["text"]
                 page_text, platform_err_text, dom_generating_polled = _poll_rescue_page_state(
-                    runner, page_id, interactive_snap
+                    active_runner, page_id, interactive_snap
                 )
                 has_signal = bool(
                     _find_enabled_allow_refs(interactive_snap)
@@ -2879,8 +3170,8 @@ def _inspect_and_rescue_one_locked(
                 return {"job_id": jid, "action": "already_done", "status": "done"}
 
             # Guard: verify active browser tab URL matches this job's exact chat_url before any action.
-            actual_url = _eval_string_or_none(runner, page_id, "location.href")
-            if not _chat_urls_match(chat_url, actual_url):
+            actual_url = _eval_string_or_none(active_runner, page_id, "location.href")
+            if not _chat_urls_match(target_chat_url, actual_url, driver=eff_driver, account=account_int):
                 with bridge_server.job_lock(state_dir, jid):
                     cur = load_job_record(state_dir, jid)
                     cur["last_rescue_check_at"] = round(now, 3)
@@ -2889,7 +3180,7 @@ def _inspect_and_rescue_one_locked(
                 return {
                     "job_id": jid,
                     "action": "url_mismatch",
-                    "expected_url": chat_url,
+                    "expected_url": target_chat_url,
                     "actual_url": actual_url,
                     "status": fresh_status,
                 }
@@ -2898,7 +3189,7 @@ def _inspect_and_rescue_one_locked(
             allow_refs = _find_enabled_allow_refs(interactive_snap)
             always_allow_refs, allow_once_refs = _find_enabled_tool_perm_refs(interactive_snap)
             has_tool_perm_snap = bool(always_allow_refs or allow_once_refs)
-            dom_card = _inspect_approval_card_dom(runner, page_id)
+            dom_card = _inspect_approval_card_dom(active_runner, page_id)
             dom_btn_count = (
                 int(dom_card.get("button_count") or 0)
                 if isinstance(dom_card, dict) and not isinstance(dom_card.get("button_count"), bool)
@@ -2976,23 +3267,53 @@ def _inspect_and_rescue_one_locked(
                 if abort_res is not None:
                     return abort_res
 
-                runner(["click", "--page", page_id, "--selector", button_selector, "--json"])
+                active_runner(["click", "--page", page_id, "--selector", button_selector, "--json"])
                 sleep_fn(3.0)
-                after_dom = _inspect_approval_card_dom(runner, page_id)
-                after_snap = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
+                after_dom = _inspect_approval_card_dom(active_runner, page_id)
+                after_snap = ""
+                try:
+                    after_snap = str(
+                        active_runner(["snapshot", "--page", page_id, "--interactive"]).get("text") or ""
+                    )
+                except Exception:
+                    after_snap = ""
                 after_always, after_once = _find_enabled_tool_perm_refs(after_snap)
-                dialog_cleared = bool(
-                    (
-                        isinstance(after_dom, dict)
-                        and not after_dom.get("card_found")
-                        and int(after_dom.get("button_count") or 0) == 0
-                    )
-                    or (
-                        not _find_enabled_allow_refs(after_snap)
-                        and not after_always
-                        and not after_once
-                    )
+                dom_still_present = isinstance(after_dom, dict) and (
+                    bool(after_dom.get("card_found"))
+                    or int(after_dom.get("button_count") or 0) > 0
+                    or bool(after_dom.get("ambiguous"))
                 )
+                snap_still_present = bool(
+                    _find_enabled_allow_refs(after_snap) or after_always or after_once
+                )
+                dom_explicitly_clear = (
+                    isinstance(after_dom, dict)
+                    and not after_dom.get("card_found")
+                    and int(after_dom.get("button_count") or 0) == 0
+                    and not after_dom.get("ambiguous")
+                )
+                # Fail-closed: MUST have positive DOM confirmation that the card cleared AND zero allow refs in snapshot.
+                dialog_cleared = (
+                    dom_explicitly_clear
+                    and (not dom_still_present)
+                    and (not snap_still_present)
+                )
+                if not dialog_cleared:
+                    with bridge_server.job_lock(state_dir, jid):
+                        cur = load_job_record(state_dir, jid)
+                        cur["last_rescue_check_at"] = round(now, 3)
+                        cur["last_rescue_reason"] = f"approval_unconfirmed:{matched_tool}"
+                        save_job_record(state_dir, cur)
+                    return {
+                        "job_id": jid,
+                        "action": "approval_unconfirmed",
+                        "card_kind": card_kind,
+                        "tool": matched_tool,
+                        "dialog_cleared": False,
+                        "reason": "approval_dialog_not_cleared_after_click",
+                        "auto_approvals": int(cur.get("auto_approvals", 0) or 0),
+                        "status": fresh_status,
+                    }
                 reason_tag = (
                     f"auto_approved_tool_permission:{matched_tool}"
                     if card_kind == "tool_permission"
@@ -3010,7 +3331,7 @@ def _inspect_and_rescue_one_locked(
                     "action": "approved",
                     "card_kind": card_kind,
                     "tool": matched_tool,
-                    "dialog_cleared": dialog_cleared,
+                    "dialog_cleared": True,
                     "auto_approvals": int(cur["auto_approvals"]),
                     "status": fresh_status,
                 }
@@ -3030,7 +3351,7 @@ def _inspect_and_rescue_one_locked(
                 }
 
             # Inspect last assistant turn state via DOM (preferred) with fallback to page_text.
-            last_turn_dom = _inspect_last_assistant_turn_dom(runner, page_id)
+            last_turn_dom = _inspect_last_assistant_turn_dom(active_runner, page_id)
             dom_turn_found = bool(isinstance(last_turn_dom, dict) and last_turn_dom.get("found"))
             dom_turn_busy = bool(dom_turn_found and last_turn_dom.get("busy"))
             last_turn_text = (
@@ -3051,7 +3372,7 @@ def _inspect_and_rescue_one_locked(
             if dom_generating_polled is not None:
                 dom_generating = dom_generating_polled
             else:
-                dom_generating = _eval_bool_or_none(runner, page_id, GENERATING_STATE_DOM_EXPR) is True
+                dom_generating = _eval_bool_or_none(active_runner, page_id, GENERATING_STATE_DOM_EXPR) is True
             has_thinking_text = bool(THINKING_TEXT_RE.search(last_turn_tail))
             if stop_ref or dom_generating or dom_turn_busy or (
                 has_thinking_text and not has_human_confirm_signal
@@ -3113,14 +3434,14 @@ def _inspect_and_rescue_one_locked(
                     f"请继续完成剩余步骤；长命令请先 write_file 写脚本再运行，"
                     f"全部验收通过后请立即调用 submit_done（job_id={jid}, attempt={expected_attempt}）正式交卷。"
                 )
-                fill_res = runner(
+                fill_res = active_runner(
                     ["fill", "--page", page_id, "--element", box_ref, "--value-stdin", "--json"],
                     stdin_text=nudge_text,
                 )
                 lines = _effects_lines(fill_res)
                 send_ref = find_ref(lines, SEND_BUTTON_RE)
                 if not send_ref:
-                    snap_send = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
+                    snap_send = active_runner(["snapshot", "--page", page_id, "--interactive"])["text"]
                     send_ref = find_ref(snap_send, SEND_BUTTON_RE)
                 if send_ref:
                     # Final fresh recheck right before clicking Send.
@@ -3129,7 +3450,7 @@ def _inspect_and_rescue_one_locked(
                     )
                     if abort_send is not None:
                         return abort_send
-                    runner(["click", "--page", page_id, "--element", send_ref, "--json"])
+                    active_runner(["click", "--page", page_id, "--element", send_ref, "--json"])
                     sleep_fn(1.0)
                     with bridge_server.job_lock(state_dir, jid):
                         cur = load_job_record(state_dir, jid)
@@ -3184,7 +3505,7 @@ def _inspect_and_rescue_one_locked(
             return {"job_id": jid, "action": "noop", "reason": noop_reason, "status": "running"}
         finally:
             try:
-                runner(["tab", "close", "--page", page_id, "--json"])
+                active_runner(["tab", "close", "--page", page_id, "--json"])
             except Exception:
                 pass
     finally:
@@ -3199,15 +3520,23 @@ def rescue_jobs(
     max_nudges: int = DEFAULT_RESCUE_MAX_NUDGES,
     stale_reap_sec: float = DEFAULT_STALE_REAP_SEC,
     render_timeout_sec: float = DEFAULT_RESCUE_RENDER_TIMEOUT_SEC,
-    runner: OrcaRunner = run_orca,
+    runner: OrcaRunner | None = None,
+    driver: str | None = None,
+    cdp_runner_factory: Callable[[int], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     now_fn: Callable[[], float] = time.time,
     lock_timeout_sec: float | None = None,
     max_jobs: int | None = None,
     skip_on_lock_busy: bool = False,
 ) -> dict[str, Any]:
-    """Run 4-branch anti-hang rescue across idle running/dispatched bridge jobs (per-job BrowserUILock)."""
+    """Run 4-branch anti-hang rescue across idle running/dispatched bridge jobs.
+
+    In `cdp` mode, uses per-account AccountLock (skipping busy account A immediately
+    continues to scan and rescue account B) and reuses one hot CDPRunner per account,
+    closing all connections cleanly in `finally`.
+    """
     state_dir = Path(cfg["state_dir"])
+    eff_driver = resolve_browser_driver(cfg, driver_override=driver)
     now = now_fn()
     eff_lock_timeout = (
         float(lock_timeout_sec)
@@ -3284,47 +3613,144 @@ def rescue_jobs(
         eligible.append((idle_age, job))
 
     eligible.sort(key=lambda pair: _rescue_priority_key(pair[0], pair[1]))
-    if max_jobs is not None:
+    if eff_driver != "cdp" and max_jobs is not None:
         eligible = eligible[: max(0, int(max_jobs))]
 
-    for _idle_age, job in eligible:
+    cdp_runners: dict[int, Any] = {}
+
+    def _get_cdp_runner(acc: int) -> OrcaRunner:
+        if acc not in cdp_runners:
+            factory = cdp_runner_factory or (
+                lambda a: cdp_driver.CDPRunner.for_account(cfg, a)
+            )
+            cdp_runners[acc] = factory(acc)
+        return cdp_runners[acc]
+
+    busy_accounts: set[int] = set()
+    login_active_accounts: set[int] = set()
+    deferred_busy: list[dict[str, Any]] = []
+    inspected_count = 0
+    max_jobs_limit = max(0, int(max_jobs)) if max_jobs is not None else None
+
+    def _run_one(job_rec: dict[str, Any], *, timeout_arg: float, skip_busy_arg: bool) -> dict[str, Any]:
         try:
-            res = _inspect_and_rescue_one_locked(
+            return _inspect_and_rescue_one_locked(
                 state_dir,
-                job,
+                job_rec,
                 idle_sec=idle_sec,
                 max_nudges=max_nudges,
                 stale_reap_sec=stale_reap_sec,
                 render_timeout_sec=render_timeout_sec,
                 runner=runner,
+                runner_provider=_get_cdp_runner if (runner is None and eff_driver == "cdp") else None,
+                driver=eff_driver,
                 sleep_fn=sleep_fn,
                 now_fn=now_fn,
-                lock_timeout_sec=eff_lock_timeout,
-                skip_on_lock_busy=skip_on_lock_busy,
+                lock_timeout_sec=timeout_arg,
+                skip_on_lock_busy=skip_busy_arg,
             )
         except Exception as exc:
-            err_msg = str(exc)
-            is_ui_lock_timeout = isinstance(exc, TimeoutError) and "browser_ui.lock" in err_msg
+            err_msg = cdp_driver.redact_urls_in_text(str(exc))
+            is_ui_lock_timeout = isinstance(exc, TimeoutError) and (
+                "browser_ui.lock" in err_msg or "account_" in err_msg
+            )
             if not is_ui_lock_timeout:
                 err_now = now_fn()
                 try:
-                    with bridge_server.job_lock(state_dir, job["job_id"]):
-                        cur = load_job_record(state_dir, job["job_id"])
+                    with bridge_server.job_lock(state_dir, job_rec["job_id"]):
+                        cur = load_job_record(state_dir, job_rec["job_id"])
                         if str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
                             cur["last_rescue_check_at"] = round(err_now, 3)
                             cur["last_rescue_reason"] = f"error:{err_msg[:160]}"
                             save_job_record(state_dir, cur)
                 except Exception:
                     pass
-            res = {
-                "job_id": job["job_id"],
+            return {
+                "job_id": job_rec["job_id"],
                 "action": "error",
                 "error": err_msg,
-                "status": job.get("status"),
+                "status": job_rec.get("status"),
             }
-        actions.append(res)
-        if skip_on_lock_busy and res.get("action") == "skipped_ui_busy":
-            break
+
+    try:
+        if eff_driver == "cdp":
+            # Pass 1: fast non-blocking probe across ALL eligible accounts so free account B is rescued
+            # immediately without waiting 600s behind busy account A, and busy accounts never burn max_jobs.
+            fast_probe_timeout = min(eff_lock_timeout, DEFAULT_CDP_RESCUE_FAST_PROBE_SEC)
+            for _idle_age, job in eligible:
+                if max_jobs_limit is not None and inspected_count >= max_jobs_limit:
+                    break
+                acc = int(job["account"])
+                if acc in login_active_accounts:
+                    actions.append(
+                        {
+                            "job_id": job["job_id"],
+                            "action": "skipped_login_active",
+                            "account": acc,
+                            "status": job.get("status"),
+                        }
+                    )
+                    continue
+                if acc in busy_accounts:
+                    if skip_on_lock_busy:
+                        actions.append(
+                            {
+                                "job_id": job["job_id"],
+                                "action": "skipped_ui_busy",
+                                "account": acc,
+                                "status": job.get("status"),
+                            }
+                        )
+                    else:
+                        deferred_busy.append(job)
+                    continue
+
+                res = _run_one(job, timeout_arg=fast_probe_timeout, skip_busy_arg=True)
+                if res.get("action") == "skipped_ui_busy":
+                    busy_accounts.add(acc)
+                    if skip_on_lock_busy:
+                        actions.append(res)
+                    else:
+                        deferred_busy.append(job)
+                    continue
+                if res.get("action") == "skipped_login_active":
+                    login_active_accounts.add(acc)
+                    actions.append(res)
+                    continue
+                actions.append(res)
+                inspected_count += 1
+
+            # Pass 2: only after free accounts are rescued, wait on deferred busy accounts if quota remains.
+            if not skip_on_lock_busy and deferred_busy:
+                for job in deferred_busy:
+                    if max_jobs_limit is not None and inspected_count >= max_jobs_limit:
+                        actions.append(
+                            {
+                                "job_id": job["job_id"],
+                                "action": "skipped_ui_busy",
+                                "account": int(job["account"]),
+                                "status": job.get("status"),
+                            }
+                        )
+                        continue
+                    res = _run_one(job, timeout_arg=eff_lock_timeout, skip_busy_arg=False)
+                    actions.append(res)
+                    inspected_count += 1
+        else:
+            # Orca mode: preserve original global-lock rescue semantics 100% unchanged.
+            for _idle_age, job in eligible:
+                res = _run_one(job, timeout_arg=eff_lock_timeout, skip_busy_arg=skip_on_lock_busy)
+                actions.append(res)
+                if skip_on_lock_busy and res.get("action") == "skipped_ui_busy":
+                    break
+                inspected_count += 1
+    finally:
+        for r_obj in cdp_runners.values():
+            if hasattr(r_obj, "close"):
+                try:
+                    r_obj.close()
+                except Exception:
+                    pass
 
     return {
         "ok": True,
@@ -3351,7 +3777,8 @@ def wait_for_jobs(
     rescue_idle_sec: float = DEFAULT_RESCUE_IDLE_SEC,
     rescue_max_nudges: int = DEFAULT_RESCUE_MAX_NUDGES,
     stale_reap_sec: float = DEFAULT_STALE_REAP_SEC,
-    runner: OrcaRunner = run_orca,
+    runner: OrcaRunner | None = None,
+    cdp_runner_factory: Callable[[int], Any] | None = None,
     dispatch_fn: Callable[..., list[dict[str, Any]]] = dispatch_jobs,
     rescue_fn: Callable[..., dict[str, Any]] | None = None,
     now_fn: Callable[[], float] = time.time,
@@ -3467,39 +3894,53 @@ def wait_for_jobs(
             break
 
         if to_retry and now < deadline and float(timeout_sec) > 0:
-            retried = dispatch_fn(
+            retry_kw: dict[str, Any] = {
+                "runner": runner,
+                "sleep_fn": sleep_fn,
+                "now_fn": now_fn,
+                "deadline_at": deadline,
+                "timeout_sec": max(0.0, deadline - now),
+            }
+            if cdp_runner_factory is not None:
+                retry_kw["cdp_runner_factory"] = cdp_runner_factory
+            retried = _call_with_supported_kwargs(
+                dispatch_fn,
                 to_retry,
                 cfg,
-                runner=runner,
-                sleep_fn=sleep_fn,
-                now_fn=now_fn,
-                deadline_at=deadline,
-                timeout_sec=max(0.0, deadline - now),
+                **retry_kw,
             )
             for updated in retried:
                 jobs_map[updated["job_id"]] = updated
 
         if to_rescue_candidates and now < deadline and float(timeout_sec) > 0:
             to_rescue_candidates.sort(key=lambda pair: _rescue_priority_key(pair[0], pair[1]))
-            to_rescue_ids = [j["job_id"] for _, j in to_rescue_candidates]
             eff_rescue = rescue_fn or rescue_jobs
-            try:
-                _call_with_supported_kwargs(
-                    eff_rescue,
-                    cfg,
-                    job_ids=to_rescue_ids,
-                    idle_sec=rescue_idle_sec,
-                    max_nudges=rescue_max_nudges,
-                    stale_reap_sec=stale_reap_sec,
-                    max_jobs=DEFAULT_WAIT_RESCUE_MAX_JOBS,
-                    lock_timeout_sec=DEFAULT_WAIT_RESCUE_LOCK_TIMEOUT_SEC,
-                    skip_on_lock_busy=True,
-                    runner=runner,
-                    sleep_fn=sleep_fn,
-                    now_fn=now_fn,
+            by_driver: dict[str, list[str]] = defaultdict(list)
+            for _, cand_job in to_rescue_candidates:
+                cand_driver = resolve_browser_driver(
+                    cfg, driver_override=cand_job.get("browser_driver")
                 )
-            except Exception:
-                pass
+                by_driver[cand_driver].append(cand_job["job_id"])
+            for grp_driver, grp_ids in by_driver.items():
+                try:
+                    rescue_kw: dict[str, Any] = {
+                        "job_ids": grp_ids,
+                        "driver": grp_driver,
+                        "idle_sec": rescue_idle_sec,
+                        "max_nudges": rescue_max_nudges,
+                        "stale_reap_sec": stale_reap_sec,
+                        "max_jobs": DEFAULT_WAIT_RESCUE_MAX_JOBS,
+                        "lock_timeout_sec": DEFAULT_WAIT_RESCUE_LOCK_TIMEOUT_SEC,
+                        "skip_on_lock_busy": True,
+                        "runner": runner,
+                        "sleep_fn": sleep_fn,
+                        "now_fn": now_fn,
+                    }
+                    if cdp_runner_factory is not None:
+                        rescue_kw["cdp_runner_factory"] = cdp_runner_factory
+                    _call_with_supported_kwargs(eff_rescue, cfg, **rescue_kw)
+                except Exception:
+                    pass
 
         if not pending_ids:
             break
@@ -3621,6 +4062,7 @@ def _summarize_job(
         "mode": job.get("mode"),
         "model": job.get("model"),
         "backend": job.get("backend"),
+        "browser_driver": job.get("browser_driver") or DEFAULT_DRIVER,
         "readonly": bool(job.get("readonly", False)),
         "account": job.get("account"),
         "root_dir": job.get("root_dir"),
@@ -3656,6 +4098,7 @@ def prepare_job_record(
     *,
     default_model: str | None = None,
     default_backend: str | None = None,
+    cli_driver_override: str | None = None,
 ) -> dict[str, Any]:
     """Validate and exclusively create a job record in <state_dir>/jobs/<job_id>.json."""
     state_dir = Path(cfg["state_dir"])
@@ -3758,11 +4201,44 @@ def prepare_job_record(
             p = validate_attachment_file(item, job_id=job_id)
             attachments.append(str(p))
 
+    def _parse_spec_driver(field_name: str, raw_val: Any) -> str | None:
+        if raw_val is None:
+            return None
+        if isinstance(raw_val, bool) or not isinstance(raw_val, str):
+            raise ValueError(
+                f"Job {job_id}: invalid {field_name} {raw_val!r}; expected one of {VALID_DRIVERS}"
+            )
+        norm = raw_val.strip().lower()
+        if not norm:
+            return None
+        if norm not in VALID_DRIVERS:
+            raise ValueError(
+                f"Job {job_id}: invalid {field_name} {raw_val!r}; expected one of {VALID_DRIVERS}"
+            )
+        return norm
+
+    spec_bd = _parse_spec_driver("browser_driver", spec.get("browser_driver"))
+    spec_dr = _parse_spec_driver("driver", spec.get("driver"))
+    if spec_bd is not None and spec_dr is not None and spec_bd != spec_dr:
+        raise ValueError(
+            f"Job {job_id}: conflicting 'driver' ({spec_dr!r}) and 'browser_driver' ({spec_bd!r})"
+        )
+    item_driver = spec_bd if spec_bd is not None else spec_dr
+    cli_driver_norm = _parse_spec_driver("--driver", cli_driver_override)
+    if item_driver is not None and cli_driver_norm is not None and item_driver != cli_driver_norm:
+        raise ValueError(
+            f"Job {job_id}: manifest driver {item_driver!r} conflicts with CLI --driver {cli_driver_norm!r}"
+        )
+    browser_driver = resolve_browser_driver(
+        cfg, driver_override=item_driver if item_driver is not None else cli_driver_norm
+    )
+
     record = {
         "job_id": job_id,
         "mode": mode,
         "model": model,
         "backend": backend,
+        "browser_driver": browser_driver,
         "readonly": readonly,
         "allow_git_push": bool(spec.get("allow_git_push", False)),
         "allow_commands": bool(spec.get("allow_commands", True)),
@@ -3967,12 +4443,548 @@ def _check_dc_remote_process() -> dict[str, Any]:
         return {"running": False, "pids": [], "error": str(exc)}
 
 
+GEMINI_LOGIN_DOM_EXPR = (
+    "(() => {"
+    " const href = String(location.href || '');"
+    " const readyState = String(document.readyState || '');"
+    " const title = String(document.title || '');"
+    " const isVis = (el) => {"
+    "   if (!el) return false;"
+    "   const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;"
+    "   if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0)) return false;"
+    "   const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};"
+    "   return r.width > 0 && r.height > 0;"
+    " };"
+    " const hasSignInLink = Boolean("
+    "   [...document.querySelectorAll('a[href*=\"accounts.google.com/ServiceLogin\"], a[href*=\"accounts.google.com/v3/signin\"], a[href*=\"accounts.google.com/AccountChooser\"]')].some(isVis)"
+    "   || [...document.querySelectorAll('a, button')].some(el => {"
+    "     if (!isVis(el)) return false;"
+    "     const t = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();"
+    "     return /^(登录|Sign in|Log in)$/i.test(t);"
+    "   })"
+    " );"
+    " const hasAccountMenu = Boolean("
+    "   [...document.querySelectorAll('a[aria-label*=\"Google 账号\"], button[aria-label*=\"Google 账号\"], a[aria-label*=\"Google 账户\"], button[aria-label*=\"Google 账户\"], a[aria-label*=\"Google Account\"], button[aria-label*=\"Google Account\"], a[href*=\"accounts.google.com/SignOutOptions\"]')].some(isVis)"
+    " );"
+    " const hasPrompt = Boolean("
+    "   document.querySelector('rich-textarea [contenteditable=\"true\"], [role=\"textbox\"][contenteditable=\"true\"], textarea[aria-label*=\"Gemini\"]')"
+    " );"
+    " const hasTaskBtn = [...document.querySelectorAll('button')].some("
+    "   b => isVis(b) && /^(任务|Tasks?)$/i.test((b.innerText || b.getAttribute('aria-label') || '').trim())"
+    " );"
+    " return JSON.stringify({href, readyState, title, hasSignInLink, hasAccountMenu, hasPrompt, hasTaskBtn});"
+    "})()"
+)
+
+
+def classify_gemini_login_state(
+    url: str,
+    dom_info: dict[str, Any] | None = None,
+    snapshot_text: str = "",
+) -> tuple[bool, str]:
+    """Classify whether a Gemini tab is genuinely logged in vs logged-out/ambiguous.
+
+    Fail-closed rules:
+      - Signed-out Gemini pages can still render both prompt textbox and `任务`/Tasks button,
+        so prompt/task presence alone NEVER proves login.
+      - Any sign-in button/link or accounts.google.com URL ALWAYS fails closed (`login_required`),
+        even if other controls are also present.
+      - `logged_in` requires BOTH zero sign-in conflict AND positive authenticated account evidence
+        (Google account button/avatar/SignOutOptions).
+    """
+    raw_url = str(url or (dom_info or {}).get("href") or "").strip()
+    if not raw_url or raw_url == "about:blank":
+        return False, "loading"
+    parsed = urlparse(raw_url)
+    host = (parsed.hostname or "").lower()
+    path_low = (parsed.path or "").lower()
+    if (
+        GOOGLE_LOGIN_HOST_RE.search(host)
+        or "/servicelogin" in path_low
+        or "/v3/signin" in path_low
+        or "/accountchooser" in path_low
+    ):
+        return False, "login_required"
+    if host != "gemini.google.com":
+        return False, "not_on_gemini"
+
+    info = dom_info if isinstance(dom_info, dict) else {}
+    ready_state = str(info.get("readyState") or "").lower()
+    ready = ready_state in ("interactive", "complete") or bool(snapshot_text.strip())
+    has_signin = bool(info.get("hasSignInLink")) or bool(find_ref(snapshot_text, SIGN_IN_BUTTON_RE))
+    has_acct = bool(info.get("hasAccountMenu")) or bool(find_ref(snapshot_text, SIGNED_IN_ACCOUNT_RE))
+
+    if has_signin:
+        return False, "login_required"
+    if ready and has_acct:
+        return True, "logged_in"
+    return False, "loading"
+
+
+def _probe_page_login_state(
+    runner: OrcaRunner,
+    page_id: str,
+    *,
+    raise_on_error: bool = False,
+) -> tuple[bool, str, str]:
+    """Evaluate URL, DOM markers, and interactive snapshot on `page_id` to classify login state."""
+    dom_info: dict[str, Any] = {}
+    eval_exc: Exception | None = None
+    if raise_on_error:
+        try:
+            res = runner(["eval", "--page", page_id, "--expression", GEMINI_LOGIN_DOM_EXPR, "--json"])
+            inner = res.get("result") if isinstance(res, dict) else None
+            raw_dom = inner.get("result") if isinstance(inner, dict) else None
+        except Exception as exc:
+            raw_dom = None
+            eval_exc = exc
+    else:
+        raw_dom = _eval_raw_or_none(runner, page_id, GEMINI_LOGIN_DOM_EXPR)
+
+    if isinstance(raw_dom, dict):
+        dom_info = raw_dom
+    elif isinstance(raw_dom, str) and raw_dom.strip().startswith("{"):
+        try:
+            parsed = json.loads(raw_dom)
+            if isinstance(parsed, dict):
+                dom_info = parsed
+        except ValueError:
+            dom_info = {}
+
+    url = str(dom_info.get("href") or "").strip()
+    if not url:
+        if raise_on_error:
+            if eval_exc is not None:
+                raise eval_exc
+            href_res = runner(["eval", "--page", page_id, "--expression", "location.href", "--json"])
+            href_inner = href_res.get("result") if isinstance(href_res, dict) else None
+            url = str((href_inner or {}).get("result") or "").strip()
+        else:
+            url = str(_eval_string_or_none(runner, page_id, "location.href") or "").strip()
+
+    if url:
+        logged_fast, state_fast = classify_gemini_login_state(url, dom_info, "")
+        if state_fast in ("login_required", "not_on_gemini") or logged_fast:
+            return logged_fast, state_fast, url
+
+    snap = ""
+    try:
+        snap = str(runner(["snapshot", "--page", page_id, "--interactive"]).get("text") or "")
+    except Exception:
+        if raise_on_error and not url:
+            raise
+        snap = ""
+    logged, state = classify_gemini_login_state(url, dom_info, snap)
+    return logged, state, url
+
+
+def register_account_in_config(config_path: Path | str, account: int) -> bool:
+    """Atomically and concurrently safely add/enable `account` in external config.json's `accounts`."""
+    if isinstance(account, bool) or int(account) < 0:
+        raise ValueError(f"Invalid account index: {account!r}")
+    acc = int(account)
+    path = Path(config_path).expanduser()
+    lock_path = path.parent / "config.lock"
+
+    with bridge_server.PersistentFileLock(lock_path, timeout_sec=30.0, poll_sec=0.02):
+        if not path.is_file():
+            raise FileNotFoundError(f"Config file not found for --register: {path}")
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Config file must contain a JSON object: {path}")
+
+        accounts_raw = raw.get("accounts")
+        if accounts_raw is None or (isinstance(accounts_raw, list) and len(accounts_raw) == 0):
+            # Match bridge_server.normalize_accounts(): both missing and [] implicitly default to [1].
+            implicit_defaults = [e["index"] for e in bridge_server.normalize_accounts(None)]
+            merged = list(implicit_defaults)
+            if acc not in merged:
+                merged.append(acc)
+            raw["accounts"] = merged
+            bridge_server.atomic_write_json(path, raw)
+            return True
+        if not isinstance(accounts_raw, list):
+            raise ValueError(f"Config 'accounts' must be a list: {path}")
+
+        uses_dicts = any(isinstance(item, dict) for item in accounts_raw)
+        changed = False
+        found = False
+        new_list: list[Any] = []
+        for item in accounts_raw:
+            if isinstance(item, int) and not isinstance(item, bool) and item == acc:
+                found = True
+                new_list.append(item)
+            elif isinstance(item, dict) and not isinstance(item.get("index"), bool) and item.get("index") == acc:
+                found = True
+                updated = dict(item)
+                if updated.get("enabled") is False:
+                    updated["enabled"] = True
+                    changed = True
+                new_list.append(updated)
+            else:
+                new_list.append(item)
+
+        if not found:
+            if uses_dicts:
+                new_list.append({"index": acc, "label": f"u/{acc}", "enabled": True})
+            else:
+                new_list.append(acc)
+            changed = True
+
+        if changed:
+            raw["accounts"] = new_list
+            bridge_server.atomic_write_json(path, raw)
+        return changed
+
+
+def _classify_login_tab_url(url: str) -> str | None:
+    """Return `'gemini'` or `'google_auth'` ONLY for real login-relevant HTTP(S) URLs (never `about:blank`)."""
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    parsed = urlparse(raw)
+    if (parsed.scheme or "").lower() not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").lower()
+    if host == "gemini.google.com":
+        return "gemini"
+    if GOOGLE_LOGIN_HOST_RE.search(host):
+        return "google_auth"
+    return None
+
+
+def _pick_login_tab_id(
+    tabs: Any,
+    *,
+    exclude_page_id: str | None = None,
+) -> str | None:
+    """Pick ONLY an existing real Gemini or Google Auth tab; NEVER select `about:blank` or unrelated pages."""
+    if not isinstance(tabs, list):
+        return None
+    gemini_id: str | None = None
+    google_id: str | None = None
+    for t in tabs:
+        if not isinstance(t, dict):
+            continue
+        tid = str(t.get("browserPageId") or "").strip()
+        if not tid or tid == exclude_page_id:
+            continue
+        kind = _classify_login_tab_url(str(t.get("url") or ""))
+        if kind == "gemini" and gemini_id is None:
+            gemini_id = tid
+        elif kind == "google_auth" and google_id is None:
+            google_id = tid
+    return gemini_id or google_id
+
+
+def login_account(
+    cfg: dict[str, Any],
+    account: int,
+    *,
+    timeout_sec: float = DEFAULT_LOGIN_TIMEOUT_SEC,
+    register: bool = False,
+    start_url: str = DEFAULT_LOGIN_URL,
+    poll_sec: float = 1.0,
+    manager: cdp_driver.ChromeAccountManager | None = None,
+    runner_factory: Callable[[str], Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    now_fn: Callable[[], float] = time.time,
+) -> dict[str, Any]:
+    """Open visible official Chrome for `acct-<account>`, wait until Gemini login is verified, and clean marker."""
+    if isinstance(account, bool) or int(account) < 0:
+        raise ValueError(f"Invalid account index: {account!r}")
+    acc = int(account)
+    state_dir = Path(cfg["state_dir"])
+    state_dir.mkdir(parents=True, exist_ok=True)
+    mgr = manager or cdp_driver.ChromeAccountManager(cfg)
+
+    t0 = now_fn()
+    deadline = t0 + max(1.0, float(timeout_sec))
+    marker_token: str | None = None
+    cdp_runner: Any = None
+    sanitized_err: tuple[type[Exception], str] | None = None
+    try:
+        # Coordinate exclusive marker acquisition & browser startup/foreground handoff under AccountLock(acc).
+        handoff_lock_timeout = min(30.0, max(1.0, float(timeout_sec)))
+        with AccountLock(state_dir, acc, timeout_sec=handoff_lock_timeout):
+            try:
+                _marker_path, marker_token = cdp_driver.acquire_login_marker(
+                    state_dir, acc, exclusive=True
+                )
+            except FileExistsError as exc:
+                safe_ep = cdp_driver.sanitize_cdp_url(str(mgr.endpoint_url(acc)))
+                return {
+                    "ok": False,
+                    "account": acc,
+                    "logged_in": False,
+                    "login_state": "login_already_in_progress",
+                    "error": str(exc),
+                    "url": "",
+                    "endpoint": safe_ep,
+                    "profile_dir": None if mgr.is_external(acc) else str(mgr.account_profile_dir(acc)),
+                    "external": bool(mgr.is_external(acc)),
+                    "registered": False,
+                    "elapsed_sec": round(max(0.0, now_fn() - t0), 2),
+                }
+            launch_info = _call_with_supported_kwargs(
+                mgr.ensure_running,
+                acc,
+                visible_interactive=True,
+                start_url=start_url,
+                bind_job_object=False,
+            )
+
+        ws_url = str(launch_info.get("ws_url") or "")
+        if not ws_url:
+            raise RuntimeError(f"Account {acc} Chrome started without webSocketDebuggerUrl")
+
+        if runner_factory is not None:
+            cdp_runner = runner_factory(ws_url)
+        else:
+            cdp_runner = cdp_driver.CDPRunner(
+                ws_url,
+                manager=mgr,
+                account=acc,
+                bring_to_front_on_create=True,
+                allow_during_login=True,
+            )
+
+        # Reuse ONLY an existing real Gemini/Google login tab; NEVER reuse `about:blank` (open start_url instead!).
+        page_id: str | None = None
+        try:
+            tabs = cdp_runner(["tab", "list", "--json"]).get("result", {}).get("tabs", [])
+        except Exception:
+            tabs = []
+        page_id = _pick_login_tab_id(tabs)
+        if not page_id:
+            created = cdp_runner(["tab", "create", "--url", start_url, "--json"])
+            page_id = str(created["result"]["browserPageId"])
+
+        logged_in = False
+        login_state = "loading"
+        last_url = start_url
+        while True:
+            need_rediscover = False
+            try:
+                logged_in, login_state, cur_url = _probe_page_login_state(
+                    cdp_runner, page_id, raise_on_error=True
+                )
+                if cur_url:
+                    last_url = cur_url
+                else:
+                    need_rediscover = True
+            except Exception:
+                need_rediscover = True
+
+            if need_rediscover:
+                # Target may have closed or swapped during OAuth redirect; re-discover ONLY real Gemini/Google tabs.
+                try:
+                    tabs_now = cdp_runner(["tab", "list", "--json"]).get("result", {}).get("tabs", [])
+                    replacement = _pick_login_tab_id(tabs_now, exclude_page_id=page_id) or _pick_login_tab_id(tabs_now)
+                    if replacement:
+                        page_id = replacement
+                    else:
+                        recreated = cdp_runner(["tab", "create", "--url", start_url, "--json"])
+                        new_pid = str((recreated.get("result") or {}).get("browserPageId") or "")
+                        if new_pid:
+                            page_id = new_pid
+                except Exception:
+                    pass
+
+            if logged_in and login_state == "logged_in":
+                break
+            if now_fn() >= deadline:
+                break
+            sleep_fn(max(0.05, float(poll_sec)))
+
+        registered = False
+        if logged_in and login_state == "logged_in" and register:
+            registered = register_account_in_config(cfg["config_path"], acc)
+
+        safe_ep = cdp_driver.sanitize_cdp_url(str(launch_info.get("endpoint") or mgr.endpoint_url(acc)))
+        safe_url = cdp_driver.sanitize_page_url(last_url)
+        return {
+            "ok": bool(logged_in and login_state == "logged_in"),
+            "account": acc,
+            "logged_in": bool(logged_in and login_state == "logged_in"),
+            "login_state": login_state,
+            "url": safe_url,
+            "endpoint": safe_ep,
+            "profile_dir": launch_info.get("profile_dir") or (
+                None if mgr.is_external(acc) else str(mgr.account_profile_dir(acc))
+            ),
+            "external": bool(mgr.is_external(acc)),
+            "registered": registered,
+            "elapsed_sec": round(max(0.0, now_fn() - t0), 2),
+        }
+    except Exception as exc:
+        raw_ep = mgr.endpoint_url(acc)
+        redacted_msg = cdp_driver.redact_urls_in_text(str(exc), extra_urls=[raw_ep])
+        sanitized_err = (type(exc), redacted_msg)
+    finally:
+        if cdp_runner is not None and hasattr(cdp_runner, "close"):
+            try:
+                cdp_runner.close()
+            except Exception:
+                pass
+        if marker_token is not None:
+            cdp_driver.clear_login_marker(state_dir, acc, token=marker_token)
+    assert sanitized_err is not None
+    raise sanitized_err[0](sanitized_err[1])
+
+
+def _check_cdp_accounts(
+    cfg: dict[str, Any],
+    *,
+    manager: cdp_driver.ChromeAccountManager | None = None,
+    runner_factory: Callable[[int], Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Probe each configured account's CDP endpoint & Gemini login state without disturbing running jobs."""
+    state_dir = Path(cfg["state_dir"])
+    mgr = manager or cdp_driver.ChromeAccountManager(cfg)
+    accounts = bridge_server.account_indices(cfg)
+    results: dict[str, dict[str, Any]] = {}
+
+    for acc in accounts:
+        t0 = time.monotonic()
+        raw_ep = mgr.endpoint_url(acc)
+        probe = mgr.probe_account(acc, timeout=3.0)
+        safe_ep = cdp_driver.sanitize_cdp_url(str(probe.get("endpoint") or raw_ep))
+        entry: dict[str, Any] = {
+            "account": acc,
+            "endpoint": safe_ep,
+            "external": bool(probe.get("external", mgr.is_external(acc))),
+            "reachable": bool(probe.get("ok")),
+            "browser_version": str(probe.get("browser_version") or ""),
+            "open_tabs": int(probe.get("open_tabs") or 0),
+            "login_active": bool(probe.get("login_active", False)),
+            "logged_in": None,
+            "login_state": "unreachable",
+            "current_url": None,
+            "ok": False,
+            "latency_ms": int(probe.get("latency_ms") or 0),
+        }
+        login_hint = f"python -B tools/web_worker.py login --account {acc}"
+
+        if entry["login_active"]:
+            entry["login_state"] = "login_in_progress"
+            entry["ok"] = True
+            results[str(acc)] = entry
+            continue
+
+        if not entry["reachable"]:
+            entry["error"] = cdp_driver.redact_urls_in_text(
+                str(probe.get("error") or "CDP endpoint unreachable"),
+                extra_urls=[raw_ep],
+            )
+            entry["hint"] = login_hint
+            results[str(acc)] = entry
+            continue
+
+        # Acquire per-account lock briefly so doctor NEVER interferes with an active dispatch/rescue.
+        acct_lock = AccountLock(state_dir, acc, timeout_sec=0.5, poll_sec=0.05)
+        try:
+            acct_lock.acquire()
+        except TimeoutError:
+            entry["login_state"] = "lock_busy_skipped"
+            entry["ok"] = True
+            entry["latency_ms"] = int((time.monotonic() - t0) * 1000)
+            results[str(acc)] = entry
+            continue
+
+        probe_runner: Any = None
+        probe_page_id: str | None = None
+        try:
+            if cdp_driver.is_login_active(state_dir, acc):
+                entry["login_active"] = True
+                entry["login_state"] = "login_in_progress"
+                entry["ok"] = True
+                results[str(acc)] = entry
+                continue
+            if not entry["external"]:
+                verify_fn = getattr(mgr, "verify_local_endpoint_ownership", None)
+                if callable(verify_fn):
+                    owned_ok, _owned_pid, owned_reason = verify_fn(acc, probe, verify_ws=True)
+                    if not owned_ok:
+                        entry["login_state"] = "ownership_mismatch"
+                        entry["error"] = cdp_driver.redact_urls_in_text(
+                            f"Local CDP endpoint failed ownership verification: {owned_reason}",
+                            extra_urls=[raw_ep],
+                        )
+                        entry["ok"] = False
+                        entry["hint"] = login_hint
+                        results[str(acc)] = entry
+                        continue
+            if runner_factory is not None:
+                probe_runner = runner_factory(acc)
+            else:
+                probe_runner = cdp_driver.CDPRunner(
+                    str(probe["ws_url"]),
+                    manager=mgr,
+                    account=acc,
+                    bring_to_front_on_create=False,
+                )
+            tab = probe_runner(["tab", "create", "--url", DEFAULT_LOGIN_URL, "--json"], timeout=15)
+            probe_page_id = str(tab["result"]["browserPageId"])
+
+            logged_in = False
+            login_state = "loading"
+            cur_url = DEFAULT_LOGIN_URL
+            for idx in range(12):
+                logged_in, login_state, seen_url = _probe_page_login_state(probe_runner, probe_page_id)
+                if seen_url:
+                    cur_url = seen_url
+                if logged_in or login_state in ("login_required", "not_on_gemini"):
+                    break
+                if idx < 11:
+                    sleep_fn(0.4)
+
+            entry["current_url"] = cdp_driver.sanitize_page_url(cur_url)
+            entry["login_state"] = login_state
+            entry["logged_in"] = bool(logged_in)
+            entry["ok"] = bool(logged_in)
+            if not logged_in:
+                entry["hint"] = login_hint
+        except Exception as exc:
+            entry["login_state"] = "error"
+            entry["error"] = cdp_driver.redact_urls_in_text(str(exc), extra_urls=[raw_ep])
+            entry["ok"] = False
+            entry["hint"] = login_hint
+        finally:
+            if probe_page_id and probe_runner is not None:
+                try:
+                    probe_runner(["tab", "close", "--page", probe_page_id, "--json"], timeout=5)
+                except Exception:
+                    pass
+            if probe_runner is not None and hasattr(probe_runner, "close"):
+                try:
+                    probe_runner.close()
+                except Exception:
+                    pass
+            acct_lock.release()
+            entry["latency_ms"] = int((time.monotonic() - t0) * 1000)
+
+        results[str(acc)] = entry
+
+    all_ok = bool(results) and all(item["ok"] for item in results.values())
+    return {
+        "ok": all_ok,
+        "driver": "cdp",
+        "accounts": results,
+    }
+
+
 def run_doctor(
     cfg: dict[str, Any],
     *,
-    runner: OrcaRunner = run_orca,
+    runner: OrcaRunner | None = None,
+    driver: str | None = None,
     dc_checker: Callable[[], dict[str, Any]] = _check_dc_remote_process,
+    cdp_manager: cdp_driver.ChromeAccountManager | None = None,
+    cdp_runner_factory: Callable[[int], Any] | None = None,
 ) -> dict[str, Any]:
+    eff_driver = resolve_browser_driver(cfg, driver_override=driver)
     secret_valid = False
     secret_error: str | None = None
     try:
@@ -3984,7 +4996,6 @@ def run_doctor(
     config_ok = bool(cfg.get("config_exists")) and secret_valid
     healthz = _check_http_healthz(cfg["local_host"], int(cfg["local_port"]))
     public = _check_public_mcp_ping(cfg.get("public_url", ""))
-    orca = _check_orca(runner=runner)
     dc_remote = dc_checker()
 
     keeper_path = Path(cfg["state_dir"]) / "keeper-status.json"
@@ -3995,7 +5006,6 @@ def run_doctor(
         except (OSError, json.JSONDecodeError) as exc:
             keeper = {"present": True, "error": str(exc)}
 
-    overall_ok = bool(config_ok and healthz["ok"] and public["ok"] and orca["ok"])
     config_check: dict[str, Any] = {
         "ok": config_ok,
         "path": cfg["config_path"],
@@ -4008,6 +5018,29 @@ def run_doctor(
     if secret_error:
         config_check["secret_error"] = secret_error
 
+    if eff_driver == "cdp":
+        config_check["browser_driver"] = "cdp"
+        cdp_check = _check_cdp_accounts(
+            cfg,
+            manager=cdp_manager,
+            runner_factory=cdp_runner_factory,
+        )
+        overall_ok = bool(config_ok and healthz["ok"] and public["ok"] and cdp_check["ok"])
+        return {
+            "ok": overall_ok,
+            "checks": {
+                "config": config_check,
+                "local_healthz": healthz,
+                "public_url": public,
+                "cdp": cdp_check,
+                "orca": {"ok": True, "skipped": True, "reason": "browser_driver=cdp"},
+                "dc_remote": dc_remote,
+                "keeper": keeper,
+            },
+        }
+
+    orca = _check_orca(runner=runner or run_orca)
+    overall_ok = bool(config_ok and healthz["ok"] and public["ok"] and orca["ok"])
     return {
         "ok": overall_ok,
         "checks": {
@@ -4098,6 +5131,7 @@ def prepare_batch_records(
     *,
     default_model: str | None = None,
     default_backend: str | None = None,
+    cli_driver_override: str | None = None,
 ) -> tuple[list[tuple[int, dict[str, Any]]], list[tuple[int, dict[str, Any]]]]:
     """Prepare manifest jobs while isolating per-item validation/attachment failures."""
     prepared: list[tuple[int, dict[str, Any]]] = []
@@ -4131,6 +5165,7 @@ def prepare_batch_records(
                 cfg,
                 default_model=default_model,
                 default_backend=default_backend,
+                cli_driver_override=cli_driver_override,
             )
             prepared.append((idx, rec))
         except Exception as exc:
@@ -4164,19 +5199,25 @@ def execute_batch_items(
     *,
     default_model: str | None = None,
     default_backend: str | None = None,
+    cli_driver_override: str | None = None,
     async_mode: bool = False,
     timeout_sec: float = DEFAULT_TIMEOUT_SEC,
     retries: int = DEFAULT_RETRIES,
     watchdog_sec: float = DEFAULT_WATCHDOG_SEC,
     auto_rescue: bool = True,
-    runner: OrcaRunner = run_orca,
+    runner: OrcaRunner | None = None,
+    cdp_runner_factory: Callable[[int], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     now_fn: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
     """Prepare, dispatch, and optionally wait on batch manifest items with per-item failure isolation."""
     state_dir = Path(cfg["state_dir"])
     prepared_indexed, prep_failed_indexed = prepare_batch_records(
-        items, cfg, default_model=default_model, default_backend=default_backend
+        items,
+        cfg,
+        default_model=default_model,
+        default_backend=default_backend,
+        cli_driver_override=cli_driver_override,
     )
     prepared_records = [rec for _, rec in prepared_indexed]
     idx_by_jid = {rec["job_id"]: idx for idx, rec in prepared_indexed}
@@ -4187,16 +5228,17 @@ def execute_batch_items(
 
     dispatched: list[dict[str, Any]] = []
     if prepared_records:
-        dispatched = dispatch_jobs(
-            prepared_records,
-            cfg,
-            runner=runner,
-            sleep_fn=sleep_fn,
-            now_fn=now_fn,
-            deadline_at=deadline_at,
-            timeout_sec=timeout_opt,
-            isolate_errors=True,
-        )
+        dispatch_kw: dict[str, Any] = {
+            "runner": runner,
+            "sleep_fn": sleep_fn,
+            "now_fn": now_fn,
+            "deadline_at": deadline_at,
+            "timeout_sec": timeout_opt,
+            "isolate_errors": True,
+        }
+        if cdp_runner_factory is not None:
+            dispatch_kw["cdp_runner_factory"] = cdp_runner_factory
+        dispatched = dispatch_jobs(prepared_records, cfg, **dispatch_kw)
 
     if async_mode:
         combined_indexed: list[tuple[int, dict[str, Any]]] = [
@@ -4216,16 +5258,21 @@ def execute_batch_items(
 
     if dispatched:
         remaining = max(0.0, (deadline_at - now_fn())) if deadline_at is not None else float(timeout_sec)
+        wait_kw: dict[str, Any] = {
+            "timeout_sec": remaining,
+            "retries": retries,
+            "watchdog_sec": watchdog_sec,
+            "auto_rescue": auto_rescue,
+            "runner": runner,
+            "sleep_fn": sleep_fn,
+            "now_fn": now_fn,
+        }
+        if cdp_runner_factory is not None:
+            wait_kw["cdp_runner_factory"] = cdp_runner_factory
         wait_res = wait_for_jobs(
             [j["job_id"] for j in dispatched],
             cfg,
-            timeout_sec=remaining,
-            retries=retries,
-            watchdog_sec=watchdog_sec,
-            auto_rescue=auto_rescue,
-            runner=runner,
-            sleep_fn=sleep_fn,
-            now_fn=now_fn,
+            **wait_kw,
         )
         wait_summaries = [(idx_by_jid[j["job_id"]], j) for j in wait_res["jobs"]]
         done_count = int(wait_res["done_count"])
@@ -4269,6 +5316,7 @@ def _cmd_batch(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         cfg,
         default_model=args.model,
         default_backend=args.backend,
+        cli_driver_override=getattr(args, "driver", None),
         async_mode=bool(args.async_mode),
         timeout_sec=float(args.timeout),
         retries=args.retries,
@@ -4411,11 +5459,52 @@ def _cmd_doctor(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         f"  config       : {'OK' if c['config']['ok'] else 'FAIL'} ({c['config']['path']}, accounts={c['config']['accounts']})",
         f"  local_healthz: {'OK' if c['local_healthz']['ok'] else 'FAIL'} ({c['local_healthz'].get('status_code', c['local_healthz'].get('error'))})",
         f"  public_url   : {'OK' if c['public_url']['ok'] else 'FAIL'} ({c['public_url'].get('endpoint', '')} [{c['public_url'].get('method', 'POST ping')}] -> {c['public_url'].get('status_code', c['public_url'].get('error'))})",
-        f"  orca         : {'OK' if c['orca']['ok'] else 'FAIL'} (tabs={c['orca'].get('open_tabs', c['orca'].get('error'))})",
-        f"  dc_remote    : {'RUNNING' if c['dc_remote'].get('running') else 'STOPPED'} (fallback backend)",
     ]
+    if "cdp" in c:
+        cdp = c["cdp"]
+        lines.append(f"  cdp          : {'OK' if cdp['ok'] else 'FAIL'} (driver=cdp)")
+        for acc_key, info in (cdp.get("accounts") or {}).items():
+            ver = info.get("browser_version") or "n/a"
+            tabs = info.get("open_tabs", 0)
+            state = info.get("login_state", "unknown")
+            status_tag = "OK" if info.get("ok") else "FAIL"
+            line = (
+                f"    - acct-{acc_key}: {status_tag} "
+                f"endpoint={cdp_driver.sanitize_cdp_url(str(info.get('endpoint') or ''))} "
+                f"version={ver} tabs={tabs} login={state}"
+            )
+            if info.get("hint"):
+                line += f" | hint: {info['hint']}"
+            lines.append(line)
+    else:
+        lines.append(
+            f"  orca         : {'OK' if c['orca']['ok'] else 'FAIL'} (tabs={c['orca'].get('open_tabs', c['orca'].get('error'))})"
+        )
+    lines.append(
+        f"  dc_remote    : {'RUNNING' if c['dc_remote'].get('running') else 'STOPPED'} (fallback backend)"
+    )
     _emit(report, args.json, lines)
     return 0 if report["ok"] else 1
+
+
+def _cmd_login(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    result = login_account(
+        cfg,
+        int(args.account),
+        timeout_sec=float(args.timeout),
+        register=bool(args.register),
+        start_url=str(args.url or DEFAULT_LOGIN_URL),
+    )
+    lines = [
+        f"LOGIN acct-{result['account']}: {'READY' if result['ok'] else 'TIMEOUT/PENDING'} "
+        f"(state={result['login_state']}, elapsed={result['elapsed_sec']}s)",
+        f"  endpoint   : {cdp_driver.sanitize_cdp_url(str(result.get('endpoint') or ''))}",
+        f"  profile_dir: {result['profile_dir'] or '(external)'}",
+        f"  url        : {cdp_driver.sanitize_page_url(str(result.get('url') or ''))}",
+        f"  registered : {result['registered']}",
+    ]
+    _emit(result, args.json, lines)
+    return 0 if result["ok"] else 1
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -4424,6 +5513,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--config",
         default=argparse.SUPPRESS,
         help="Path to external config.json (overrides GWW_CONFIG).",
+    )
+    common_cfg.add_argument(
+        "--driver",
+        choices=VALID_DRIVERS,
+        default=argparse.SUPPRESS,
+        help="Browser driver override: 'orca' (default fallback) or 'cdp' (per-account Chrome).",
     )
 
     parser = argparse.ArgumentParser(
@@ -4503,13 +5598,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_rescue.add_argument(
         "--skip-on-lock-busy",
         action="store_true",
-        help="Yield immediately if BrowserUILock is busy instead of waiting (defaults --lock-timeout to 2.0s).",
+        help="Yield immediately if UI/AccountLock is busy instead of waiting (defaults --lock-timeout to 2.0s).",
     )
     p_rescue.add_argument(
         "--lock-timeout",
         type=float,
         default=None,
-        help="Max seconds to wait for BrowserUILock (default: 2.0 with --skip-on-lock-busy, else 600.0).",
+        help="Max seconds to wait for UI/AccountLock (default: 2.0 with --skip-on-lock-busy, else 600.0).",
     )
     p_rescue.add_argument("--json", action="store_true", help="Emit JSON output.")
 
@@ -4518,8 +5613,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--active-only", action="store_true", help="Show only unfinished active jobs.")
     p_status.add_argument("--json", action="store_true", help="Emit JSON output.")
 
-    p_doctor = sub.add_parser("doctor", parents=[common_cfg], help="Check bridge, public MCP ping, Orca, and DC fallback.")
+    p_doctor = sub.add_parser("doctor", parents=[common_cfg], help="Check bridge, public MCP ping, browser driver (Orca/CDP), and DC fallback.")
     p_doctor.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_login = sub.add_parser(
+        "login",
+        parents=[common_cfg],
+        help="Open visible official Chrome for acct-<N> to complete Gemini login interactively.",
+    )
+    p_login.add_argument("--account", type=int, required=True, help="Account index N (profile acct-<N>).")
+    p_login.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_LOGIN_TIMEOUT_SEC,
+        help="Max seconds to wait for Gemini login completion (default: 300).",
+    )
+    p_login.add_argument(
+        "--register",
+        action="store_true",
+        help="Automatically add/enable this account in config.json's accounts list after login succeeds.",
+    )
+    p_login.add_argument(
+        "--url",
+        default=DEFAULT_LOGIN_URL,
+        help="Initial Gemini URL to open (default: https://gemini.google.com/app).",
+    )
+    p_login.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     return parser
 
@@ -4528,6 +5647,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     cfg = bridge_server.load_config(getattr(args, "config", None))
+    cdp_driver.enrich_config(cfg, driver_override=getattr(args, "driver", None))
 
     if args.command == "run":
         return _cmd_run(args, cfg)
@@ -4541,6 +5661,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_status(args, cfg)
     if args.command == "doctor":
         return _cmd_doctor(args, cfg)
+    if args.command == "login":
+        return _cmd_login(args, cfg)
     parser.error(f"Unknown command: {args.command}")
     return 2
 
