@@ -6054,5 +6054,2544 @@ process.stdout.write(JSON.stringify({ result }));
             self.assertIsNone(self.service._watchdog_thread)
 
 
+class HotfixConcurrencyAttachRegressionTests(unittest.TestCase):
+    """Regression suite for live-production concurrency, attachment, UI lock yield, merged DOM eval, model prefix, and Card B tool re-authorization hotfixes."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.base = Path(self._tmp.name)
+        self.state_dir = self.base / "state"
+        self.work_dir = self.base / "work"
+        self.work_dir.mkdir(parents=True)
+        self.cfg_path = self.base / "config.json"
+        self.cfg_data = {
+            "local_host": "127.0.0.1",
+            "local_port": 18791,
+            "remote_ssh_host": "example-host",
+            "remote_port": 18791,
+            "secret_path": VALID_TEST_SECRET,
+            "public_url": f"https://example.invalid{VALID_TEST_SECRET}",
+            "bridge_app_name": "Orca Local Worktree Bridge",
+            "dc_app_name": "Desktop Commander Remote Mcp",
+            "state_dir": str(self.state_dir),
+            "default_backend": "bridge",
+            "default_model": "neon",
+            "accounts": [1, 2],
+        }
+        self.cfg_path.write_text(json.dumps(self.cfg_data), encoding="utf-8")
+        self.cfg = bridge_server.load_config(self.cfg_path)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _seed_idle_job(
+        self,
+        jid: str,
+        *,
+        idle_age: float,
+        base_now: float = 50000.0,
+        account: int = 1,
+        last_check_age: float | None = None,
+    ) -> dict[str, Any]:
+        j = web_worker.prepare_job_record(
+            {"job_id": jid, "mode": "coding", "worktree": str(self.work_dir), "task": "x", "account": account},
+            self.cfg,
+        )
+        call_ts = base_now - idle_age
+        j["status"] = "running"
+        j["attempt"] = 1
+        j["active_attempt"] = 1
+        j["attempts"] = 1
+        j["created_at"] = call_ts - 20.0
+        j["dispatched_at"] = call_ts - 10.0
+        j["chat_url"] = f"https://gemini.google.com/u/{account}/app/hf{jid}"
+        if last_check_age is not None:
+            j["last_rescue_check_at"] = base_now - last_check_age
+        web_worker.save_job_record(self.state_dir, j)
+        cpath = bridge_server.call_log_path(self.state_dir, jid)
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        cpath.write_text(
+            json.dumps({"job_id": jid, "attempt": 1, "tool": "read_files", "epoch": call_ts}) + "\n",
+            encoding="utf-8",
+        )
+        return j
+
+    def _eval_dom_in_node(self, dom_spec: dict[str, Any], js_expr: str) -> Any:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed on host")
+        harness = r"""
+const fs = require('fs');
+const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
+
+class El {
+  constructor(spec, parent = null) {
+    this.tagName = String(spec.tag || 'div').toUpperCase();
+    this.className = String(spec.className || '');
+    this.attrs = Object.assign({}, spec.attrs || {});
+    this.disabled = Boolean(spec.disabled);
+    this.rect = spec.rect || { width: 100, height: 32 };
+    this.style = Object.assign({ display: 'block', visibility: 'visible', opacity: '1' }, spec.style || {});
+    this.files = Array.isArray(spec.files) ? spec.files : null;
+    this.parentElement = parent;
+    this._ownText = spec.text || '';
+    this.children = (spec.children || []).map(c => new El(c, this));
+  }
+  get textContent() {
+    const parts = [];
+    if (this._ownText) parts.push(this._ownText);
+    for (const c of this.children) {
+      const ct = c.textContent;
+      if (ct) parts.push(ct);
+    }
+    return parts.join('\n');
+  }
+  get innerText() { return this.textContent; }
+  getAttribute(name) {
+    if (name === 'class') return this.className;
+    return Object.prototype.hasOwnProperty.call(this.attrs, name) ? String(this.attrs[name]) : null;
+  }
+  setAttribute(name, val) { this.attrs[name] = String(val); }
+  removeAttribute(name) { delete this.attrs[name]; }
+  getBoundingClientRect() { return this.rect; }
+  contains(other) {
+    let cur = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  _root() {
+    let cur = this;
+    while (cur.parentElement) cur = cur.parentElement;
+    return cur;
+  }
+  compareDocumentPosition(other) {
+    if (!other || this === other) return 0;
+    if (this.contains(other)) return 16 | 4; // CONTAINED_BY | FOLLOWING
+    if (other.contains(this)) return 8 | 2;  // CONTAINS | PRECEDING
+    const root = this._root();
+    if (other._root() !== root) return 1; // DISCONNECTED
+    const order = [];
+    const walk = (n) => {
+      order.push(n);
+      for (const c of n.children) walk(c);
+    };
+    walk(root);
+    const ia = order.indexOf(this);
+    const ib = order.indexOf(other);
+    if (ia === -1 || ib === -1) return 1;
+    return ib > ia ? 4 : 2;
+  }
+  _matchesSingle(sel) {
+    sel = sel.trim();
+    if (!sel) return false;
+    if (sel === '*') return true;
+    let rest = sel;
+    const tagM = rest.match(/^[a-zA-Z0-9-]+/);
+    if (tagM) {
+      if (this.tagName !== tagM[0].toUpperCase()) return false;
+      rest = rest.slice(tagM[0].length);
+    }
+    const clsMatches = [...rest.matchAll(/\.([a-zA-Z0-9_-]+)/g)];
+    const classes = this.className.split(/\s+/).filter(Boolean);
+    for (const m of clsMatches) {
+      if (!classes.includes(m[1])) return false;
+    }
+    rest = rest.replace(/\.[a-zA-Z0-9_-]+/g, '');
+    const attrMatches = [...rest.matchAll(/\[([a-zA-Z0-9_-]+)(?:([*^]?=)"([^"]*)")?\]/g)];
+    for (const m of attrMatches) {
+      const k = m[1], op = m[2], v = m[3];
+      const actual = this.getAttribute(k);
+      if (!op) {
+        if (actual === null) return false;
+      } else if (op === '=') {
+        if (actual !== v) return false;
+      } else if (op === '*=') {
+        if (actual === null || !actual.includes(v)) return false;
+      } else if (op === '^=') {
+        if (actual === null || !actual.startsWith(v)) return false;
+      }
+    }
+    return true;
+  }
+  matches(selectorList) {
+    return String(selectorList).split(',').some(s => this._matchesSingle(s));
+  }
+  closest(selectorList) {
+    let cur = this;
+    while (cur) {
+      if (cur.matches(selectorList)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  querySelectorAll(selectorList) {
+    const out = [];
+    const visit = (node) => {
+      for (const c of node.children) {
+        if (c.matches(selectorList)) out.push(c);
+        visit(c);
+      }
+    };
+    visit(this);
+    return out;
+  }
+  querySelector(selectorList) {
+    const all = this.querySelectorAll(selectorList);
+    return all.length ? all[0] : null;
+  }
+}
+
+const docEl = new El({ tag: 'html', children: [ { tag: 'body', children: payload.bodyChildren || [] } ] });
+const bodyEl = docEl.children[0];
+global.document = {
+  documentElement: docEl,
+  body: bodyEl,
+  querySelectorAll: (s) => bodyEl.querySelectorAll(s),
+  querySelector: (s) => bodyEl.querySelector(s),
+};
+global.window = {
+  getComputedStyle: (el) => (el && el.style) ? el.style : { display: 'block', visibility: 'visible', opacity: '1' },
+};
+
+const result = eval(payload.expr);
+process.stdout.write(JSON.stringify({ result }));
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            input=json.dumps({"bodyChildren": dom_spec["bodyChildren"], "expr": js_expr}),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"Node eval failed: {proc.stderr}\n{proc.stdout}")
+        out = json.loads(proc.stdout)["result"]
+        return json.loads(out) if isinstance(out, str) else out
+
+    # --- Fix 1: UPLOAD_READY_DOM_EXPR ignores 0x0 / sidebar spinner and detects real upload progress ---
+    def test_hotfix1_upload_ready_dom_expr_via_node(self) -> None:
+        mounted_uploader = {
+            "tag": "uploader",
+            "children": [
+                {"tag": "uploader-file-preview", "text": "spec.pdf"},
+                {
+                    "tag": "input",
+                    "className": "hidden-file-input",
+                    "attrs": {"type": "file", "accept": ".pdf,.txt"},
+                    "files": [{"name": "spec.pdf"}],
+                },
+            ],
+        }
+
+        # Case A (production 100% repro): 0x0 sidebar MAT-PROGRESS-SPINNER + 1 mounted attachment -> ready=True!
+        dom_sidebar_hidden = {
+            "bodyChildren": [
+                {
+                    "tag": "bard-sidenav",
+                    "className": "sidenav-container",
+                    "children": [
+                        {
+                            "tag": "mat-progress-spinner",
+                            "attrs": {
+                                "role": "progressbar",
+                                "aria-label": "正在加载 Gem 和近期对话",
+                            },
+                            "rect": {"width": 0, "height": 0},
+                        }
+                    ],
+                },
+                mounted_uploader,
+            ]
+        }
+        res_a = self._eval_dom_in_node(dom_sidebar_hidden, web_worker.UPLOAD_READY_DOM_EXPR)
+        self.assertFalse(res_a["busy"], msg=f"0x0 sidebar spinner must not set busy: {res_a}")
+        self.assertEqual(res_a["mounted_count"], 1)
+        self.assertTrue(res_a["ready"], msg=f"Mounted attachment should be ready: {res_a}")
+
+        # Case B: Even an expanded/visible 24x24 sidebar spinner must be excluded!
+        dom_sidebar_visible = {
+            "bodyChildren": [
+                {
+                    "tag": "bard-sidenav",
+                    "className": "side-navigation",
+                    "children": [
+                        {
+                            "tag": "mat-progress-spinner",
+                            "attrs": {
+                                "role": "progressbar",
+                                "aria-label": "正在加载 Gem 和近期对话",
+                            },
+                            "rect": {"width": 24, "height": 24},
+                        }
+                    ],
+                },
+                mounted_uploader,
+            ]
+        }
+        res_b = self._eval_dom_in_node(dom_sidebar_visible, web_worker.UPLOAD_READY_DOM_EXPR)
+        self.assertFalse(res_b["busy"], msg=f"Visible sidebar spinner must be excluded: {res_b}")
+        self.assertTrue(res_b["ready"])
+
+        # Case C: Invisible (opacity: 0 / display: none) spinner inside uploader -> busy=False, ready=True
+        dom_hidden_in_uploader = {
+            "bodyChildren": [
+                {
+                    "tag": "uploader",
+                    "children": [
+                        {
+                            "tag": "mat-progress-spinner",
+                            "attrs": {"role": "progressbar"},
+                            "rect": {"width": 24, "height": 24},
+                            "style": {"display": "block", "visibility": "visible", "opacity": "0"},
+                        },
+                        {"tag": "uploader-file-preview", "text": "spec.pdf"},
+                    ],
+                }
+            ]
+        }
+        res_c = self._eval_dom_in_node(dom_hidden_in_uploader, web_worker.UPLOAD_READY_DOM_EXPR)
+        self.assertFalse(res_c["busy"])
+        self.assertTrue(res_c["ready"])
+
+        # Case D: Visible 24x24 progress bar inside upload area wrapped by Angular Material bard-sidenav-container/content -> busy=True!
+        dom_active_upload = {
+            "bodyChildren": [
+                {
+                    "tag": "bard-sidenav-container",
+                    "className": "bard-sidenav-container mat-drawer-container",
+                    "children": [
+                        {
+                            "tag": "bard-sidenav",
+                            "className": "sidenav",
+                            "children": [
+                                {
+                                    "tag": "mat-progress-spinner",
+                                    "attrs": {"role": "progressbar", "aria-label": "正在加载 Gem 和近期对话"},
+                                    "rect": {"width": 0, "height": 0},
+                                }
+                            ],
+                        },
+                        {
+                            "tag": "bard-sidenav-content",
+                            "className": "mat-sidenav-content",
+                            "children": [
+                                {
+                                    "tag": "div",
+                                    "className": "input-area-container",
+                                    "children": [
+                                        {
+                                            "tag": "uploader",
+                                            "children": [
+                                                {
+                                                    "tag": "mat-progress-spinner",
+                                                    "attrs": {"role": "progressbar"},
+                                                    "rect": {"width": 24, "height": 24},
+                                                },
+                                                {"tag": "uploader-file-preview", "text": "spec.pdf"},
+                                            ],
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                    ],
+                }
+            ]
+        }
+        res_d = self._eval_dom_in_node(dom_active_upload, web_worker.UPLOAD_READY_DOM_EXPR)
+        self.assertTrue(res_d["busy"], msg=f"Visible uploader 24x24 spinner inside sidenav-content must set busy: {res_d}")
+        self.assertFalse(res_d["ready"])
+
+        # Case E: Visible 24x24 progress bar outside uploadCtxSel with explicit upload semantics -> busy=True
+        dom_semantic_upload = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "className": "overlay-portal",
+                    "children": [
+                        {
+                            "tag": "mat-progress-bar",
+                            "attrs": {"role": "progressbar", "aria-label": "正在上传附件"},
+                            "rect": {"width": 120, "height": 4},
+                        }
+                    ],
+                },
+                mounted_uploader,
+            ]
+        }
+        res_e = self._eval_dom_in_node(dom_semantic_upload, web_worker.UPLOAD_READY_DOM_EXPR)
+        self.assertTrue(res_e["busy"])
+        self.assertFalse(res_e["ready"])
+
+        # Case F: Unrelated visible 24x24 spinner outside upload area with no upload semantics -> busy=False
+        dom_unrelated_spinner = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "className": "other-widget",
+                    "children": [
+                        {
+                            "tag": "mat-progress-spinner",
+                            "attrs": {"role": "progressbar", "aria-label": "Loading suggestions"},
+                            "rect": {"width": 24, "height": 24},
+                        }
+                    ],
+                },
+                mounted_uploader,
+            ]
+        }
+        res_f = self._eval_dom_in_node(dom_unrelated_spinner, web_worker.UPLOAD_READY_DOM_EXPR)
+        self.assertFalse(res_f["busy"])
+        self.assertTrue(res_f["ready"])
+
+    # --- Fix 2: BridgeHTTPServer request_queue_size >= 128 ---
+    def test_hotfix2_bridge_http_server_request_queue_size_at_least_128(self) -> None:
+        self.assertGreaterEqual(bridge_server.BridgeHTTPServer.request_queue_size, 128)
+        self.assertTrue(bridge_server.BridgeHTTPServer.allow_reuse_address)
+        self.assertTrue(bridge_server.BridgeHTTPServer.daemon_threads)
+        svc = bridge_server.BridgeService(self.state_dir, secret_path=VALID_TEST_SECRET)
+        srv = bridge_server.BridgeHTTPServer(("127.0.0.1", 0), svc)
+        try:
+            self.assertGreaterEqual(srv.request_queue_size, 128)
+        finally:
+            srv.server_close()
+            svc.shutdown()
+
+    # --- Fix 3: rescue_jobs yields on busy BrowserUILock, caps max_jobs oldest-first, keeper & wait yield ---
+    def test_hotfix3_rescue_lock_yield_max_jobs_cooldown_keeper_and_wait(self) -> None:
+        base_now = 50000.0
+        for idx, age in enumerate((180.0, 700.0, 350.0, 950.0, 260.0), start=1):
+            self._seed_idle_job(f"hf3_j{idx}", idle_age=age, base_now=base_now, account=(1 if idx % 2 else 2))
+
+        # 3a: BrowserUILock held by real dispatch -> skip_on_lock_busy=True yields in <0.5s & aborts rest!
+        def forbid_orca(args: list[str], **_kw) -> dict:
+            raise AssertionError(f"Must NOT invoke orca when yielding on busy UI lock: {args}")
+
+        yield_holder: dict[str, Any] = {}
+        with web_worker.BrowserUILock(self.state_dir, timeout_sec=1.0):
+            t0 = time.monotonic()
+
+            def _call_rescue() -> None:
+                yield_holder["res"] = web_worker.rescue_jobs(
+                    self.cfg,
+                    idle_sec=120.0,
+                    lock_timeout_sec=0.1,
+                    skip_on_lock_busy=True,
+                    runner=forbid_orca,
+                    sleep_fn=lambda _s: None,
+                    now_fn=lambda: base_now,
+                )
+
+            th = threading.Thread(target=_call_rescue)
+            th.start()
+            th.join(timeout=2.0)
+            elapsed = time.monotonic() - t0
+
+        self.assertLess(elapsed, 0.5, msg=f"Yielding rescue took too long: {elapsed:.3f}s")
+        yres = yield_holder["res"]
+        self.assertTrue(yres["ok"])
+        self.assertEqual(yres["skipped_ui_busy"], 1)
+        self.assertEqual(len(yres["actions"]), 1)
+        self.assertEqual(yres["actions"][0]["action"], "skipped_ui_busy")
+        self.assertEqual(yres["actions"][0]["status"], "running")
+        self.assertEqual(yres["actions"][0]["job_id"], "hf3_j4")  # oldest idle (950s) tried first, then aborted!
+
+        # 3b: max_jobs=2 inspects strictly the 2 oldest idle jobs out of 5 (hf3_j4=950s, hf3_j2=700s)!
+        inspected_urls: list[str] = []
+
+        def track_orca(args: list[str], **_kw) -> dict:
+            if args[0] == "tab" and args[1] == "create":
+                url = args[args.index("--url") + 1]
+                inspected_urls.append(url)
+                return {"ok": True, "result": {"browserPageId": f"p_{len(inspected_urls)}"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {"ok": True, "text": 'button "停止回答" [ref=e70]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": inspected_urls[-1]}}
+                if "data-gww-approve-target" in expr:
+                    return {
+                        "ok": True,
+                        "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})},
+                    }
+                return {
+                    "ok": True,
+                    "result": {
+                        "result": json.dumps(
+                            {"page_text": "正在思考...", "platform_err_text": "", "dom_generating": True}
+                        )
+                    },
+                }
+            return {"ok": True, "result": {}}
+
+        mres = web_worker.rescue_jobs(
+            self.cfg,
+            idle_sec=120.0,
+            max_jobs=2,
+            runner=track_orca,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: base_now,
+        )
+        self.assertEqual([a["job_id"] for a in mres["actions"]], ["hf3_j4", "hf3_j2"])
+        self.assertEqual(len(inspected_urls), 2)
+
+        # 3c: find_rescue_candidates cooldown = min(120.0, max(15.0, idle_sec * 0.6))
+        self._seed_idle_job("hf3_cool", idle_age=300.0, base_now=base_now, last_check_age=50.0)
+        cands_50 = web_worker.find_rescue_candidates(
+            self.state_dir, job_ids=["hf3_cool"], idle_sec=180.0, respect_cooldown=True, now_fn=lambda: base_now
+        )
+        self.assertEqual(cands_50, [])  # 50s < 108s cooldown
+        cands_109 = web_worker.find_rescue_candidates(
+            self.state_dir,
+            job_ids=["hf3_cool"],
+            idle_sec=180.0,
+            respect_cooldown=True,
+            now_fn=lambda: base_now + 59.0,
+        )
+        self.assertEqual([c["job_id"] for c in cands_109], ["hf3_cool"])  # 109s >= 108s
+
+        # 3d: service_keeper defaults & background patrol passes yielding kwargs and increments scans/skipped_ui_busy
+        self.assertEqual(service_keeper.DEFAULT_RESCUE_IDLE_SEC, 180.0)
+        self.assertEqual(service_keeper.DEFAULT_RESCUE_INTERVAL_SEC, 60.0)
+        self.assertEqual(service_keeper.DEFAULT_RESCUE_MAX_JOBS, 2)
+        self.assertEqual(service_keeper.DEFAULT_RESCUE_LOCK_TIMEOUT_SEC, 2.0)
+
+        # Ensure an idle job exists relative to wall-clock time.time() for keeper patrol
+        wall_now = time.time()
+        self._seed_idle_job("hf3_keeper_job", idle_age=400.0, base_now=wall_now)
+        captured_kw: list[dict[str, Any]] = []
+        patrol_evt = threading.Event()
+
+        def spy_keeper_rescue(_cfg: dict, **kw: Any) -> dict:
+            captured_kw.append(dict(kw))
+            patrol_evt.set()
+            return {
+                "ok": True,
+                "approved": 0,
+                "nudged": 0,
+                "reaped": 0,
+                "skipped_ui_busy": 1,
+                "actions": [{"job_id": "hf3_keeper_job", "action": "skipped_ui_busy", "status": "running"}],
+            }
+
+        class DummyProc:
+            pid = 98881
+            returncode = None
+            def poll(self): return self.returncode
+            def terminate(self): self.returncode = 0
+            def wait(self, timeout=None): return 0
+
+        with patch.object(
+            bridge_server, "terminate_process_tree", side_effect=lambda p, **_kw: (p.terminate() or True, None)
+        ):
+            rc = service_keeper.run_keeper(
+                {**self.cfg, "remote_ssh_host": ""},
+                no_tunnel=True,
+                enable_rescue=True,
+                rescue_interval_sec=0.05,
+                rescue_idle_sec=180.0,
+                status_interval_sec=0.5,
+                poll_interval_sec=0.05,
+                max_loops=6,
+                rescue_fn=spy_keeper_rescue,
+                popen_fn=lambda _c: DummyProc(),
+                healthz_fn=lambda _h, _p: True,
+                sleep_fn=lambda s: time.sleep(min(s, 0.05)),
+            )
+        self.assertEqual(rc, 0)
+        self.assertTrue(patrol_evt.is_set())
+        self.assertEqual(captured_kw[0]["max_jobs"], 2)
+        self.assertEqual(captured_kw[0]["lock_timeout_sec"], 2.0)
+        self.assertTrue(captured_kw[0]["skip_on_lock_busy"])
+        self.assertEqual(captured_kw[0]["render_timeout_sec"], 8.0)
+        k_st = json.loads((self.state_dir / "keeper-status.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(k_st["rescue"]["scans"], 1)
+        self.assertGreaterEqual(k_st["rescue"]["skipped_ui_busy"], 1)
+        self.assertIsNone(k_st["rescue"]["last_error"])
+
+        # Live keeper patrol with real web_worker.rescue_jobs while BrowserUILock is held -> yields cleanly & scans advance!
+        with web_worker.BrowserUILock(self.state_dir, timeout_sec=1.0), patch.object(
+            bridge_server, "terminate_process_tree", side_effect=lambda p, **_kw: (p.terminate() or True, None)
+        ):
+            rc_live = service_keeper.run_keeper(
+                {**self.cfg, "remote_ssh_host": ""},
+                no_tunnel=True,
+                enable_rescue=True,
+                rescue_interval_sec=0.05,
+                rescue_idle_sec=180.0,
+                rescue_lock_timeout_sec=0.08,
+                status_interval_sec=0.5,
+                poll_interval_sec=0.05,
+                max_loops=6,
+                popen_fn=lambda _c: DummyProc(),
+                healthz_fn=lambda _h, _p: True,
+                sleep_fn=lambda s: time.sleep(min(s, 0.05)),
+            )
+        self.assertEqual(rc_live, 0)
+        k_live = json.loads((self.state_dir / "keeper-status.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(k_live["rescue"]["scans"], 1)
+        self.assertGreaterEqual(k_live["rescue"]["skipped_ui_busy"], 1)
+        self.assertIsNone(k_live["rescue"]["last_error"])
+
+        # 3e: wait_for_jobs passes yielding kwargs to **kw spy AND stays compatible with narrow-signature stubs!
+        j_w1 = self._seed_idle_job("hf3_wait_spy", idle_age=150.0, base_now=base_now)
+        wait_spy_kw: list[dict[str, Any]] = []
+
+        def spy_wait_rescue(_cfg: dict, **kw: Any) -> dict:
+            wait_spy_kw.append(dict(kw))
+            Path(j_w1["done_file"]).write_text(
+                json.dumps({"job_id": "hf3_wait_spy", "attempt": 1, "status": "done"}), encoding="utf-8"
+            )
+            return {"ok": True}
+
+        w_clk = {"t": base_now}
+        w_res = web_worker.wait_for_jobs(
+            ["hf3_wait_spy"],
+            self.cfg,
+            timeout_sec=30,
+            poll_sec=1,
+            auto_rescue=True,
+            rescue_fn=spy_wait_rescue,
+            now_fn=lambda: w_clk["t"],
+            sleep_fn=lambda s: w_clk.__setitem__("t", w_clk["t"] + s),
+        )
+        self.assertTrue(w_res["ok"])
+        self.assertEqual(len(wait_spy_kw), 1)
+        self.assertEqual(wait_spy_kw[0]["max_jobs"], 2)
+        self.assertEqual(wait_spy_kw[0]["lock_timeout_sec"], 3.0)
+        self.assertTrue(wait_spy_kw[0]["skip_on_lock_busy"])
+
+        j_w2 = self._seed_idle_job("hf3_wait_narrow", idle_age=150.0, base_now=base_now)
+        narrow_seen: list[list[str]] = []
+
+        def narrow_stub(_cfg: dict, *, job_ids: list[str] | None = None) -> dict:
+            narrow_seen.append(list(job_ids or []))
+            Path(j_w2["done_file"]).write_text(
+                json.dumps({"job_id": "hf3_wait_narrow", "attempt": 1, "status": "done"}), encoding="utf-8"
+            )
+            return {"ok": True}
+
+        w_clk2 = {"t": base_now}
+        w_res2 = web_worker.wait_for_jobs(
+            ["hf3_wait_narrow"],
+            self.cfg,
+            timeout_sec=30,
+            poll_sec=1,
+            auto_rescue=True,
+            rescue_fn=narrow_stub,
+            now_fn=lambda: w_clk2["t"],
+            sleep_fn=lambda s: w_clk2.__setitem__("t", w_clk2["t"] + s),
+        )
+        self.assertTrue(w_res2["ok"])
+        self.assertEqual(narrow_seen, [["hf3_wait_narrow"]])
+
+    # --- Fix 4: RESCUE_POLL_STATE_DOM_EXPR single-eval consolidation & 8.0s render timeout ---
+    def test_hotfix4_merged_rescue_poll_state_eval_and_timeout(self) -> None:
+        self.assertEqual(web_worker.DEFAULT_RESCUE_RENDER_TIMEOUT_SEC, 8.0)
+        self.assertTrue(web_worker.PAGE_BODY_TEXT_DOM_EXPR)
+        self.assertTrue(web_worker.PLATFORM_ERROR_DOM_EXPR)
+        self.assertTrue(web_worker.GENERATING_STATE_DOM_EXPR)
+
+        # Node.js verification of RESCUE_POLL_STATE_DOM_EXPR: ignores 0x0 sidebar spinner, catches real error & thinking!
+        dom_idle_with_sidebar = {
+            "bodyChildren": [
+                {
+                    "tag": "bard-sidenav",
+                    "children": [
+                        {
+                            "tag": "mat-progress-spinner",
+                            "attrs": {"role": "progressbar", "aria-label": "正在加载 Gem 和近期对话"},
+                            "rect": {"width": 0, "height": 0},
+                        }
+                    ],
+                },
+                {"tag": "div", "className": "rate-limit-banner", "text": "You reached your rate limit", "rect": {"width": 300, "height": 40}},
+                {"tag": "model-response", "text": "步骤 1\n完成"},
+            ]
+        }
+        polled_a = self._eval_dom_in_node(dom_idle_with_sidebar, web_worker.RESCUE_POLL_STATE_DOM_EXPR)
+        self.assertIn("完成", polled_a["page_text"])
+        self.assertIn("rate limit", polled_a["platform_err_text"])
+        self.assertFalse(polled_a["dom_generating"])
+
+        dom_thinking = {
+            "bodyChildren": [
+                {
+                    "tag": "bard-sidenav-container",
+                    "className": "bard-sidenav-container",
+                    "children": [
+                        {
+                            "tag": "bard-sidenav-content",
+                            "className": "mat-sidenav-content",
+                            "children": [
+                                {
+                                    "tag": "div",
+                                    "className": "chat-history",
+                                    "children": [
+                                        {"tag": "div", "className": "thinking-spinner", "rect": {"width": 20, "height": 20}},
+                                        {"tag": "model-response", "text": "正在思考..."},
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+        polled_b = self._eval_dom_in_node(dom_thinking, web_worker.RESCUE_POLL_STATE_DOM_EXPR)
+        self.assertTrue(polled_b["dom_generating"])
+
+        # Python eval call count check: combined JSON eliminates separate PAGE_BODY / PLATFORM_ERROR / GENERATING calls!
+        base_now = 51000.0
+        j_rl = self._seed_idle_job("hf4_merged_rl", idle_age=200.0, base_now=base_now)
+        eval_exprs: list[str] = []
+
+        def merged_orca(args: list[str], **_kw) -> dict:
+            if args[0] == "tab" and args[1] == "create":
+                return {"ok": True, "result": {"browserPageId": "p_hf4"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {"ok": True, "text": 'textbox "为 Gemini 输入提示" [ref=e40]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                eval_exprs.append(expr)
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j_rl["chat_url"]}}
+                if expr == web_worker.RESCUE_POLL_STATE_DOM_EXPR:
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "page_text": "历史对话内容",
+                                    "platform_err_text": "您已达到当前模型的使用上限",
+                                    "dom_generating": False,
+                                }
+                            )
+                        },
+                    }
+                if "data-gww-approve-target" in expr:
+                    return {
+                        "ok": True,
+                        "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})},
+                    }
+                if "data-message-author-role" in expr:
+                    return {
+                        "ok": True,
+                        "result": {"result": json.dumps({"found": False, "turn_count": 0, "busy": False, "text": ""})},
+                    }
+                raise AssertionError(f"Legacy single-purpose eval should NOT be called when combined JSON succeeded: {expr[:80]}")
+            return {"ok": True, "result": {}}
+
+        res_m = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["hf4_merged_rl"],
+            idle_sec=90.0,
+            runner=merged_orca,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: base_now,
+        )
+        self.assertEqual(res_m["reaped"], 1)
+        self.assertEqual(eval_exprs.count(web_worker.RESCUE_POLL_STATE_DOM_EXPR), 1)
+        self.assertNotIn(web_worker.PAGE_BODY_TEXT_DOM_EXPR, eval_exprs)
+        self.assertNotIn(web_worker.PLATFORM_ERROR_DOM_EXPR, eval_exprs)
+        self.assertNotIn(web_worker.GENERATING_STATE_DOM_EXPR, eval_exprs)
+
+    # --- Fix 5: _is_model_selected Chinese Gemini/4 prefix & _find_model_option variants ---
+    def test_hotfix5_chinese_gemini_prefix_model_selector_and_dropdown_options(self) -> None:
+        # Exact live u/2 snapshot variants
+        for snap_line, want in (
+            ('button "打开模式选择器，当前模式为“Gemini Neon”" [ref=e3]', "Neon"),
+            ('button "打开模式选择器，当前模式为“Gemini Carbon”" [ref=e3]', "Carbon"),
+            ('button "打开模式选择器，当前模式为“Gemini 4 Neon”" [ref=e3]', "Neon"),
+            ('button "打开模式选择器，当前模式为“Gemini 4 Carbon”" [ref=e3]', "Carbon"),
+            ('button "打开模式选择器，当前模式为“4 Neon”" [ref=e3]', "Neon"),
+            ('button "打开模式选择器，当前模式为“4 Carbon”" [ref=e3]', "Carbon"),
+            ('button "打开模式选择器，当前模式为“Neon”" [ref=e3]', "Neon"),
+            ('button "打开模式选择器，当前模式为“Carbon”" [ref=e3]', "Carbon"),
+            ('button "打开模式选择器，当前模式为"Gemini Neon"" [ref=e3]', "Neon"),
+            ('button "打开模式选择器，当前模式为「Gemini Carbon」" [ref=e3]', "Carbon"),
+            ("button '打开模式选择器，当前模式为「Gemini Carbon」' [ref=e3]", "Carbon"),
+            ('button "Open mode selector, current mode is Gemini Neon" [ref=e77]', "Neon"),
+            ('button "Open mode selector, current mode is Gemini 4 Carbon" [ref=e77]', "Carbon"),
+        ):
+            self.assertTrue(
+                web_worker._is_model_selected(snap_line, want),
+                msg=f"Should detect {want} selected in: {snap_line}",
+            )
+
+        # Strict current-mode-only guard: never match trailing "切换为 Gemini Neon" or English "switch to Neon"!
+        zh_switch = 'button "打开模式选择器，当前模式为“Gemini Carbon”，切换为 Gemini Neon" [ref=e3]'
+        self.assertFalse(web_worker._is_model_selected(zh_switch, "Neon"))
+        self.assertTrue(web_worker._is_model_selected(zh_switch, "Carbon"))
+
+        en_switch = 'button "Open mode selector, current mode is Carbon, switch to Neon" [ref=e77]'
+        self.assertFalse(web_worker._is_model_selected(en_switch, "Neon"))
+        self.assertTrue(web_worker._is_model_selected(en_switch, "Carbon"))
+
+        self.assertFalse(
+            web_worker._is_model_selected('button "打开模式选择器，当前模式为“Gemini Carbon”" [ref=e3]', "Neon")
+        )
+        self.assertFalse(
+            web_worker._is_model_selected('button "打开模式选择器，当前模式为“Gemini NeonPro”" [ref=e3]', "Neon")
+        )
+
+        # Dropdown menuitemradio matching for Gemini Neon / Gemini Carbon / 4 Neon / Neon / descriptions
+        self.assertEqual(web_worker._find_model_option('- menuitemradio "Gemini Neon" [ref=e11]', "Neon"), "@e11")
+        self.assertEqual(web_worker._find_model_option('- menuitemradio "Gemini Carbon" [ref=e12]', "Carbon"), "@e12")
+        self.assertEqual(web_worker._find_model_option('- menuitemradio "4 Neon" [ref=e13]', "Neon"), "@e13")
+        self.assertEqual(web_worker._find_model_option('- menuitemradio "Neon" [ref=e14]', "Neon"), "@e14")
+        self.assertEqual(
+            web_worker._find_model_option('- menuitemradio "Gemini Neon 快速回答日常问题" [ref=e15]', "Neon"),
+            "@e15",
+        )
+        mixed_menu = (
+            '- menuitemradio "Gemini Carbon 深度推理，区别于 Neon" [ref=e16]\n'
+            '- menuitemradio "Gemini Neon 快速响应" [ref=e17]'
+        )
+        self.assertEqual(web_worker._find_model_option(mixed_menu, "Neon"), "@e17")
+        self.assertEqual(web_worker._find_model_option(mixed_menu, "Carbon"), "@e16")
+
+        # End-to-end _ensure_model_selected returns immediately with 0 clicks when "Gemini Neon" is already active!
+        clicks: list[Any] = []
+
+        def no_click_orca(args: list[str], **_kw) -> dict:
+            clicks.append(args)
+            raise AssertionError(f"Should not click selector when Gemini Neon is already selected: {args}")
+
+        live_snap = 'button "打开模式选择器，当前模式为“Gemini Neon”" [ref=e3]'
+        out_snap = web_worker._ensure_model_selected(
+            no_click_orca, "p_u2", "hf5_job", live_snap, "neon", lambda _s: None
+        )
+        self.assertEqual(out_snap, live_snap)
+        self.assertEqual(clicks, [])
+
+    # --- Fix 6: Card B bridge tool-permission re-auth ([始终允许]/[允许一次]) with strict connector + tool guards ---
+    def test_hotfix6_tool_permission_card_always_allow_and_strict_guards(self) -> None:
+        # 6a. Exact live screenshot DOM inside model-response (sibling user-query mentions claim_job!) -> approves 始终允许!
+        dom_live_card_b = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "className": "conversation-container",
+                    "children": [
+                        {
+                            "tag": "user-query",
+                            "text": '请调用 @Orca Local Worktree Bridge 的 claim_job(job_id="hf6_ok", attempt=1)',
+                        },
+                        {
+                            "tag": "model-response",
+                            "children": [
+                                {
+                                    "tag": "div",
+                                    "className": "permission-card",
+                                    "children": [
+                                        {"tag": "div", "text": "Orca Local Worktree Bridge"},
+                                        {"tag": "div", "text": "要允许 Gemini 使用“run command”吗？ ∨"},
+                                        {"tag": "div", "text": "选择允许 Gemini 在此应用上执行操作，无需再询问。查看权限"},
+                                        {
+                                            "tag": "div",
+                                            "children": [
+                                                {"tag": "button", "text": "不允许"},
+                                                {"tag": "button", "text": "允许一次"},
+                                                {"tag": "button", "text": "始终允许"},
+                                            ],
+                                        },
+                                    ],
+                                }
+                            ],
+                        },
+                    ],
+                }
+            ]
+        }
+        res_pos = self._eval_dom_in_node(dom_live_card_b, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertTrue(res_pos["card_found"], msg=f"Live Card B must be detected: {res_pos}")
+        self.assertEqual(res_pos["card_kind"], "tool_permission")
+        self.assertEqual(res_pos["button_label"], "始终允许")
+        self.assertEqual(res_pos["tool"], "run_command")
+        self.assertFalse(res_pos["ambiguous"])
+        self.assertEqual(res_pos["button_count"], 1)
+        self.assertIn("data-gww-approve-target", res_pos["button_selector"])
+
+        # Nested plain-div layout (header sibling above body, no explicitCardSel class) + Allow once fallback + EN Always allow
+        dom_plain_nested = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "children": [
+                        {"tag": "div", "text": "Orca Local Worktree Bridge"},
+                        {
+                            "tag": "div",
+                            "children": [
+                                {"tag": "div", "text": "要允许 Gemini 使用“read files”吗？"},
+                                {
+                                    "tag": "div",
+                                    "children": [
+                                        {"tag": "button", "text": "不允许"},
+                                        {"tag": "button", "text": "允许一次"},
+                                    ],
+                                },
+                            ],
+                        },
+                    ],
+                }
+            ]
+        }
+        res_once = self._eval_dom_in_node(dom_plain_nested, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertTrue(res_once["card_found"], msg=res_once)
+        self.assertEqual(res_once["card_kind"], "tool_permission")
+        self.assertEqual(res_once["button_label"], "允许一次")
+        self.assertEqual(res_once["tool"], "read_files")
+
+        dom_en = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "className": "confirmation-card",
+                    "children": [
+                        {"tag": "div", "text": "Orca Local Worktree Bridge"},
+                        {"tag": "div", "text": 'Allow Gemini to use "edit file"?'},
+                        {"tag": "div", "text": "Choose to allow Gemini to perform actions in this app without asking again."},
+                        {"tag": "button", "text": "Deny"},
+                        {"tag": "button", "text": "Allow once"},
+                        {"tag": "button", "text": "Always allow"},
+                    ],
+                }
+            ]
+        }
+        res_en = self._eval_dom_in_node(dom_en, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertTrue(res_en["card_found"], msg=res_en)
+        self.assertEqual(res_en["card_kind"], "tool_permission")
+        self.assertEqual(res_en["button_label"], "Always allow")
+        self.assertEqual(res_en["tool"], "edit_file")
+
+        # 6b. Negative 1: Foreign connector (GitHub / Gmail) even next to a sibling turn mentioning our bridge -> BLOCKED!
+        for foreign_app in ("GitHub", "Gmail"):
+            dom_foreign = {
+                "bodyChildren": [
+                    {
+                        "tag": "div",
+                        "children": [
+                            {"tag": "div", "text": "请调用 @Orca Local Worktree Bridge 的 claim_job"},
+                            {
+                                "tag": "div",
+                                "children": [
+                                    {"tag": "div", "text": foreign_app},
+                                    {"tag": "div", "text": "要允许 Gemini 使用“run command”吗？"},
+                                    {
+                                        "tag": "div",
+                                        "children": [
+                                            {"tag": "button", "text": "不允许"},
+                                            {"tag": "button", "text": "允许一次"},
+                                            {"tag": "button", "text": "始终允许"},
+                                        ],
+                                    },
+                                ],
+                            },
+                        ],
+                    }
+                ]
+            }
+            res_f = self._eval_dom_in_node(dom_foreign, web_worker.APPROVAL_CARD_DOM_EXPR)
+            self.assertFalse(res_f["card_found"], msg=f"{foreign_app} must be rejected: {res_f}")
+            self.assertEqual(res_f.get("reject_reason"), "connector_mismatch", msg=res_f)
+
+            ok_py, rsn_py, tool_py = web_worker.verify_tool_permission_dialog(
+                f"{foreign_app}\n要允许 Gemini 使用“run command”吗？\n选择允许 Gemini 在此应用上执行操作"
+            )
+            self.assertFalse(ok_py, msg=foreign_app)
+            self.assertEqual(rsn_py, "connector_mismatch")
+            self.assertIsNone(tool_py)
+
+        # 6c. Negative 2: Non-whitelisted tool (delete_database) or multiple tools -> BLOCKED in BOTH JS & Python!
+        dom_bad_tool = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "className": "permission-card",
+                    "children": [
+                        {"tag": "div", "text": "Orca Local Worktree Bridge"},
+                        {"tag": "div", "text": "要允许 Gemini 使用“delete_database”吗？"},
+                        {"tag": "button", "text": "不允许"},
+                        {"tag": "button", "text": "始终允许"},
+                    ],
+                }
+            ]
+        }
+        res_bt = self._eval_dom_in_node(dom_bad_tool, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertFalse(res_bt["card_found"], msg=res_bt)
+        self.assertTrue(str(res_bt.get("reject_reason", "")).startswith("tool_not_whitelisted"), msg=res_bt)
+
+        ok_bt, rsn_bt, _ = web_worker.verify_tool_permission_dialog(
+            "Orca Local Worktree Bridge\n要允许 Gemini 使用“delete_database”吗？\n(run command)"
+        )
+        self.assertFalse(ok_bt)
+        self.assertTrue(rsn_bt.startswith("tool_not_whitelisted"), msg=rsn_bt)
+
+        dom_two_tools = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "className": "permission-card",
+                    "children": [
+                        {"tag": "div", "text": "Orca Local Worktree Bridge"},
+                        {"tag": "div", "text": "要允许 Gemini 使用“run command”和“write file”吗？"},
+                        {"tag": "button", "text": "不允许"},
+                        {"tag": "button", "text": "始终允许"},
+                    ],
+                }
+            ]
+        }
+        res_tt = self._eval_dom_in_node(dom_two_tools, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertFalse(res_tt["card_found"], msg=res_tt)
+        self.assertEqual(res_tt.get("reject_reason"), "invalid_tool_question_format", msg=res_tt)
+
+        ok_tt, rsn_tt, _ = web_worker.verify_tool_permission_dialog(
+            "Orca Local Worktree Bridge\n要允许 Gemini 使用“run command”和“write file”吗？"
+        )
+        self.assertFalse(ok_tt)
+        self.assertEqual(rsn_tt, "invalid_tool_question_format", msg=rsn_tt)
+
+        # 6d. Negative 3: Mixed Card A + Card B OR split [允许一次]/[始终允许] across two cards -> ambiguous!
+        dom_mixed_ab = {
+            "bodyChildren": [
+                {"tag": "div", "className": "permission-card", "children": [{"tag": "button", "text": "允许"}]},
+                {"tag": "div", "className": "permission-card", "children": [{"tag": "button", "text": "始终允许"}]},
+            ]
+        }
+        res_mix = self._eval_dom_in_node(dom_mixed_ab, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertTrue(res_mix["ambiguous"], msg=res_mix)
+        self.assertFalse(res_mix["card_found"])
+
+        dom_split_b = {
+            "bodyChildren": [
+                {"tag": "div", "className": "permission-card", "children": [{"tag": "button", "text": "允许一次"}]},
+                {
+                    "tag": "div",
+                    "className": "permission-card",
+                    "children": [
+                        {"tag": "div", "text": "Orca Local Worktree Bridge"},
+                        {"tag": "div", "text": "要允许 Gemini 使用“run command”吗？"},
+                        {"tag": "button", "text": "始终允许"},
+                    ],
+                },
+            ]
+        }
+        res_split = self._eval_dom_in_node(dom_split_b, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertTrue(res_split["ambiguous"], msg=res_split)
+        self.assertFalse(res_split["card_found"])
+
+        # 6e. End-to-end rescue_jobs: positive Card B clicks 始终允许 & logs auto_approved_tool_permission:run_command;
+        #     negative Card B (GitHub / delete_database / two tools) returns approval_blocked with 0 clicks!
+        base_now = 52000.0
+        j_ok = self._seed_idle_job("hf6_ok", idle_age=200.0, base_now=base_now)
+        ok_clicks: list[str] = []
+
+        def ok_card_b_orca(args: list[str], **_kw) -> dict:
+            if args[0] == "tab" and args[1] == "create":
+                return {"ok": True, "result": {"browserPageId": "p_hf6_ok"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                if ok_clicks:
+                    return {"ok": True, "text": 'textbox "为 Gemini 输入提示" [ref=e40]'}
+                return {
+                    "ok": True,
+                    "text": (
+                        '- button "不允许" [ref=e60]\n'
+                        '- button "允许一次" [ref=e61]\n'
+                        '- button "始终允许" [ref=e62]'
+                    ),
+                }
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j_ok["chat_url"]}}
+                if "data-gww-approve-target" in expr:
+                    if ok_clicks:
+                        return {
+                            "ok": True,
+                            "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})},
+                        }
+                    return {"ok": True, "result": {"result": json.dumps(res_pos)}}
+                return {
+                    "ok": True,
+                    "result": {
+                        "result": json.dumps(
+                            {"page_text": res_pos["card_text"], "platform_err_text": "", "dom_generating": False}
+                        )
+                    },
+                }
+            if args[0] == "click":
+                ok_clicks.append(args[args.index("--selector") + 1])
+                return {"ok": True, "result": {}}
+            return {"ok": True, "result": {}}
+
+        r_ok = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["hf6_ok"],
+            idle_sec=90.0,
+            runner=ok_card_b_orca,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: base_now,
+        )
+        self.assertEqual(r_ok["approved"], 1, msg=r_ok)
+        self.assertEqual(r_ok["actions"][0]["card_kind"], "tool_permission")
+        self.assertEqual(r_ok["actions"][0]["tool"], "run_command")
+        self.assertTrue(r_ok["actions"][0]["dialog_cleared"])
+        self.assertEqual(ok_clicks, [res_pos["button_selector"]])
+        rec_ok = web_worker.load_job_record(self.state_dir, "hf6_ok")
+        self.assertEqual(rec_ok["last_rescue_reason"], "auto_approved_tool_permission:run_command")
+        self.assertEqual(rec_ok["auto_approvals"], 1)
+
+        # End-to-end negative cases (both JS-rejected AND even if a stub forged card_found=True -> Python blocks too!)
+        for neg_jid, dom_resp, exp_reason_prefix in (
+            (
+                "hf6_neg_gh_js",
+                {"button_count": 1, "ambiguous": False, "card_found": False, "card_kind": "tool_permission", "reject_reason": "connector_mismatch"},
+                "connector_mismatch",
+            ),
+            (
+                "hf6_neg_gmail_py",
+                {
+                    "button_count": 1,
+                    "ambiguous": False,
+                    "card_found": True,
+                    "card_kind": "tool_permission",
+                    "card_text": "Gmail\n要允许 Gemini 使用“run command”吗？\n选择允许 Gemini 在此应用上执行操作",
+                    "button_selector": '[data-gww-approve-target="forged"]',
+                },
+                "connector_mismatch",
+            ),
+            (
+                "hf6_neg_badtool_py",
+                {
+                    "button_count": 1,
+                    "ambiguous": False,
+                    "card_found": True,
+                    "card_kind": "tool_permission",
+                    "card_text": "Orca Local Worktree Bridge\n要允许 Gemini 使用“delete_database”吗？",
+                    "button_selector": '[data-gww-approve-target="forged2"]',
+                },
+                "tool_not_whitelisted",
+            ),
+            (
+                "hf6_neg_twotools_py",
+                {
+                    "button_count": 1,
+                    "ambiguous": False,
+                    "card_found": True,
+                    "card_kind": "tool_permission",
+                    "card_text": "Orca Local Worktree Bridge\n要允许 Gemini 使用“run command”吗？\n顺便说明：也涉及 write file",
+                    "button_selector": '[data-gww-approve-target="forged3"]',
+                },
+                "multiple_tools_in_card",
+            ),
+        ):
+            j_neg = self._seed_idle_job(neg_jid, idle_age=200.0, base_now=base_now)
+            neg_clicks: list[Any] = []
+
+            def neg_card_b_orca(
+                args: list[str],
+                _url: str = j_neg["chat_url"],
+                _resp: dict = dom_resp,
+                _cl: list = neg_clicks,
+                **_kw,
+            ) -> dict:
+                if args[0] == "tab" and args[1] == "create":
+                    return {"ok": True, "result": {"browserPageId": f"p_{neg_jid}"}}
+                if args[0] == "tab" and args[1] == "close":
+                    return {"ok": True, "result": {}}
+                if args[0] == "snapshot":
+                    return {
+                        "ok": True,
+                        "text": '- button "不允许" [ref=e60]\n- button "允许一次" [ref=e61]\n- button "始终允许" [ref=e62]',
+                    }
+                if args[0] == "eval":
+                    expr = args[args.index("--expression") + 1]
+                    if expr == "location.href":
+                        return {"ok": True, "result": {"result": _url}}
+                    if "data-gww-approve-target" in expr:
+                        return {"ok": True, "result": {"result": json.dumps(_resp)}}
+                    return {
+                        "ok": True,
+                        "result": {"result": json.dumps({"page_text": "", "platform_err_text": "", "dom_generating": False})},
+                    }
+                if args[0] == "click":
+                    _cl.append(args)
+                return {"ok": True, "result": {}}
+
+            r_neg = web_worker.rescue_jobs(
+                self.cfg,
+                job_ids=[neg_jid],
+                idle_sec=90.0,
+                runner=neg_card_b_orca,
+                sleep_fn=lambda _s: None,
+                now_fn=lambda: base_now,
+            )
+            self.assertEqual(r_neg["approved"], 0, msg=f"{neg_jid}: {r_neg}")
+            self.assertEqual(r_neg["blocked"], 1, msg=f"{neg_jid}: {r_neg}")
+            self.assertEqual(r_neg["actions"][0]["action"], "approval_blocked", msg=neg_jid)
+            self.assertTrue(
+                str(r_neg["actions"][0]["reason"]).startswith(exp_reason_prefix),
+                msg=f"{neg_jid}: expected {exp_reason_prefix}, got {r_neg['actions'][0]['reason']}",
+            )
+            self.assertEqual(neg_clicks, [], msg=f"MUST NOT click for {neg_jid}")
+
+    # --- R1 B1: Card B requires exact standalone first non-empty line connector title ---
+    def test_r1_b1_card_b_exact_first_line_connector_title(self) -> None:
+        base_now = 53000.0
+        for case_name, first_line, extra_body in (
+            ("staging_suffix", "Orca Local Worktree Bridge - Staging", ""),
+            ("github_with_bridge_in_body", "GitHub", "说明：此操作关联 Orca Local Worktree Bridge 同步"),
+            ("prefixed_title", "External Orca Local Worktree Bridge", ""),
+        ):
+            dom_bad = {
+                "bodyChildren": [
+                    {
+                        "tag": "div",
+                        "className": "permission-card",
+                        "children": [
+                            {"tag": "div", "text": first_line},
+                            {"tag": "div", "text": "要允许 Gemini 使用“run command”吗？ ∨"},
+                            {"tag": "div", "text": extra_body or "选择允许 Gemini 在此应用上执行操作，无需再询问。"},
+                            {"tag": "button", "text": "不允许"},
+                            {"tag": "button", "text": "允许一次"},
+                            {"tag": "button", "text": "始终允许"},
+                        ],
+                    }
+                ]
+            }
+            res_js = self._eval_dom_in_node(dom_bad, web_worker.APPROVAL_CARD_DOM_EXPR)
+            self.assertFalse(res_js["card_found"], msg=f"{case_name} JS must reject: {res_js}")
+            self.assertEqual(res_js.get("reject_reason"), "connector_mismatch", msg=f"{case_name}: {res_js}")
+
+            card_txt = "\n".join(
+                p
+                for p in (
+                    first_line,
+                    "要允许 Gemini 使用“run command”吗？ ∨",
+                    extra_body or "选择允许 Gemini 在此应用上执行操作，无需再询问。",
+                )
+                if p
+            )
+            ok_py, rsn_py, tool_py = web_worker.verify_tool_permission_dialog(card_txt)
+            self.assertFalse(ok_py, msg=f"{case_name} Python must reject")
+            self.assertEqual(rsn_py, "connector_mismatch", msg=case_name)
+            self.assertIsNone(tool_py)
+
+            # End-to-end rescue_jobs blocks even if DOM stub forged card_found=True
+            jid = f"r1b1_{case_name}"
+            j = self._seed_idle_job(jid, idle_age=200.0, base_now=base_now)
+            clicks: list[Any] = []
+
+            def forged_orca(args: list[str], _url: str = j["chat_url"], _txt: str = card_txt, _cl: list = clicks, **_kw) -> dict:
+                if args[0] == "tab" and args[1] == "create":
+                    return {"ok": True, "result": {"browserPageId": f"p_{jid}"}}
+                if args[0] == "tab" and args[1] == "close":
+                    return {"ok": True, "result": {}}
+                if args[0] == "snapshot":
+                    return {"ok": True, "text": '- button "不允许" [ref=e1]\n- button "始终允许" [ref=e2]'}
+                if args[0] == "eval":
+                    expr = args[args.index("--expression") + 1]
+                    if expr == "location.href":
+                        return {"ok": True, "result": {"result": _url}}
+                    if "data-gww-approve-target" in expr:
+                        return {
+                            "ok": True,
+                            "result": {
+                                "result": json.dumps(
+                                    {
+                                        "button_count": 1,
+                                        "ambiguous": False,
+                                        "card_found": True,
+                                        "card_kind": "tool_permission",
+                                        "card_text": _txt,
+                                        "button_selector": '[data-gww-approve-target="b1"]',
+                                    }
+                                )
+                            },
+                        }
+                    return {"ok": True, "result": {"result": json.dumps({"page_text": "", "platform_err_text": "", "dom_generating": False})}}
+                if args[0] == "click":
+                    _cl.append(args)
+                return {"ok": True, "result": {}}
+
+            out = web_worker.rescue_jobs(
+                self.cfg,
+                job_ids=[jid],
+                idle_sec=90.0,
+                runner=forged_orca,
+                sleep_fn=lambda _s: None,
+                now_fn=lambda: base_now,
+            )
+            self.assertEqual(out["approved"], 0, msg=case_name)
+            self.assertEqual(out["blocked"], 1, msg=case_name)
+            self.assertEqual(out["actions"][0]["reason"], "connector_mismatch", msg=case_name)
+            self.assertEqual(clicks, [], msg=case_name)
+
+        # Positive control: exact standalone first non-empty line passes
+        ok_pos, rsn_pos, tool_pos = web_worker.verify_tool_permission_dialog(
+            "\n  Orca Local Worktree Bridge  \n要允许 Gemini 使用“run command”吗？ ∨\n选择允许 Gemini 在此应用上执行操作"
+        )
+        self.assertTrue(ok_pos, msg=rsn_pos)
+        self.assertEqual(tool_pos, "run_command")
+
+    # --- R1 B2: Prevent cross-turn card splicing and stale historical turn approvals ---
+    def test_r1_b2_card_b_cross_turn_splice_and_stale_turn_guard(self) -> None:
+        # Counterexample 2A: outer div contains historical <model-response> with bridge name + untitled <article> with question & 3 buttons
+        dom_2a = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "children": [
+                        {"tag": "model-response", "text": "Orca Local Worktree Bridge"},
+                        {
+                            "tag": "article",
+                            "children": [
+                                {"tag": "div", "text": "要允许 Gemini 使用“run command”吗？"},
+                                {
+                                    "tag": "div",
+                                    "children": [
+                                        {"tag": "button", "text": "不允许"},
+                                        {"tag": "button", "text": "允许一次"},
+                                        {"tag": "button", "text": "始终允许"},
+                                    ],
+                                },
+                            ],
+                        },
+                    ],
+                }
+            ]
+        }
+        res_2a = self._eval_dom_in_node(dom_2a, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertFalse(res_2a["card_found"], msg=f"Counterexample 2A must be rejected: {res_2a}")
+
+        # Counterexample 2B: outer div contains <model-response> mentioning bridge + <article> with GitHub & question + sibling <div> with 3 buttons
+        dom_2b = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "children": [
+                        {"tag": "model-response", "text": "刚才调用了 Orca Local Worktree Bridge"},
+                        {
+                            "tag": "article",
+                            "children": [
+                                {"tag": "div", "text": "GitHub"},
+                                {"tag": "div", "text": "要允许 Gemini 使用“run command”吗？"},
+                            ],
+                        },
+                        {
+                            "tag": "div",
+                            "children": [
+                                {"tag": "button", "text": "不允许"},
+                                {"tag": "button", "text": "允许一次"},
+                                {"tag": "button", "text": "始终允许"},
+                            ],
+                        },
+                    ],
+                }
+            ]
+        }
+        res_2b = self._eval_dom_in_node(dom_2b, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertFalse(res_2b["card_found"], msg=f"Counterexample 2B must be rejected: {res_2b}")
+
+        # Counterexample 2B-bis: explicit card wrapper around <article> + sibling buttons must also be rejected
+        dom_2b_explicit = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "className": "permission-card",
+                    "children": [
+                        {"tag": "div", "text": "Orca Local Worktree Bridge"},
+                        {"tag": "article", "text": "要允许 Gemini 使用“run command”吗？"},
+                        {"tag": "button", "text": "不允许"},
+                        {"tag": "button", "text": "始终允许"},
+                    ],
+                }
+            ]
+        }
+        res_2b_exp = self._eval_dom_in_node(dom_2b_explicit, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertFalse(res_2b_exp["card_found"], msg=f"Explicit wrapper with sibling article must be rejected: {res_2b_exp}")
+
+        # Counterexample 2B-ter: <model-response> prose "Orca Local Worktree Bridge" above untitled child div must not be promoted as card header
+        dom_2b_parent_turn = {
+            "bodyChildren": [
+                {
+                    "tag": "model-response",
+                    "children": [
+                        {"tag": "div", "text": "Orca Local Worktree Bridge"},
+                        {
+                            "tag": "div",
+                            "children": [
+                                {"tag": "div", "text": "要允许 Gemini 使用“run command”吗？"},
+                                {
+                                    "tag": "div",
+                                    "children": [
+                                        {"tag": "button", "text": "不允许"},
+                                        {"tag": "button", "text": "允许一次"},
+                                        {"tag": "button", "text": "始终允许"},
+                                    ],
+                                },
+                            ],
+                        },
+                    ],
+                }
+            ]
+        }
+        res_2b_pt = self._eval_dom_in_node(dom_2b_parent_turn, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertFalse(res_2b_pt["card_found"], msg=f"Must not steal model-response sibling as card header: {res_2b_pt}")
+
+        # Counterexample 2C: complete valid Card B in Turn 1 followed by newer Turn 2 (<user-query> + <model-response>) -> stale_card!
+        valid_card_b = {
+            "tag": "div",
+            "className": "permission-card",
+            "children": [
+                {"tag": "div", "text": "Orca Local Worktree Bridge"},
+                {"tag": "div", "text": "要允许 Gemini 使用“run command”吗？ ∨"},
+                {"tag": "div", "text": "选择允许 Gemini 在此应用上执行操作，无需再询问。"},
+                {"tag": "button", "text": "不允许"},
+                {"tag": "button", "text": "允许一次"},
+                {"tag": "button", "text": "始终允许"},
+            ],
+        }
+        dom_2c_stale = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "className": "conversation-container",
+                    "children": [
+                        {"tag": "user-query", "text": "Turn 1 prompt"},
+                        {"tag": "model-response", "children": [valid_card_b]},
+                        {"tag": "user-query", "text": "Turn 2 follow-up"},
+                        {"tag": "model-response", "text": "Turn 2 response"},
+                    ],
+                }
+            ]
+        }
+        res_2c = self._eval_dom_in_node(dom_2c_stale, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertFalse(res_2c["card_found"], msg=f"Stale Card B must be rejected: {res_2c}")
+        self.assertTrue(res_2c.get("stale_card"), msg=res_2c)
+        self.assertEqual(res_2c.get("reject_reason"), "stale_card", msg=res_2c)
+
+        # Counterexample 2C-bis: stale Card A in Turn 1 followed by newer <user-query> -> stale_card!
+        dom_2c_stale_a = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "className": "conversation-container",
+                    "children": [
+                        {"tag": "user-query", "text": "Turn 1"},
+                        {
+                            "tag": "model-response",
+                            "children": [
+                                {
+                                    "tag": "div",
+                                    "className": "confirmation-card",
+                                    "children": [
+                                        {
+                                            "tag": "div",
+                                            "text": (
+                                                "请审核你认为可能敏感的操作和信息\n"
+                                                "要允许 Gemini 共享信息来完成任务吗？\n"
+                                                "Orca Local Worktree Bridge\nread files\nJob id: j1\nAttempt: 1"
+                                            ),
+                                        },
+                                        {"tag": "button", "text": "拒绝"},
+                                        {"tag": "button", "text": "允许"},
+                                    ],
+                                }
+                            ],
+                        },
+                        {"tag": "user-query", "text": "Turn 2 newer"},
+                    ],
+                }
+            ]
+        }
+        res_2c_a = self._eval_dom_in_node(dom_2c_stale_a, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertFalse(res_2c_a["card_found"], msg=f"Stale Card A must be rejected: {res_2c_a}")
+        self.assertTrue(res_2c_a.get("stale_card"), msg=res_2c_a)
+
+        # Counterexample 2C-ter (R2 B2): two article[data-turn-id] turns where Card B is in the older turn -> stale_card!
+        dom_2c_data_turn_stale = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "className": "conversation-container",
+                    "children": [
+                        {"tag": "article", "attrs": {"data-turn-id": "turn-1"}, "children": [valid_card_b]},
+                        {"tag": "article", "attrs": {"data-turn-id": "turn-2"}, "text": "Newer turn reply"},
+                    ],
+                }
+            ]
+        }
+        res_2c_dt = self._eval_dom_in_node(dom_2c_data_turn_stale, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertFalse(res_2c_dt["card_found"], msg=f"Stale article[data-turn-id] card must be rejected: {res_2c_dt}")
+        self.assertTrue(res_2c_dt.get("stale_card"), msg=res_2c_dt)
+        self.assertEqual(res_2c_dt.get("reject_reason"), "stale_card", msg=res_2c_dt)
+
+        dom_2c_data_turn_latest = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "className": "conversation-container",
+                    "children": [
+                        {"tag": "article", "attrs": {"data-turn-id": "turn-1"}, "text": "Older turn"},
+                        {"tag": "article", "attrs": {"data-turn-id": "turn-2"}, "children": [valid_card_b]},
+                    ],
+                }
+            ]
+        }
+        res_2c_dt_ok = self._eval_dom_in_node(dom_2c_data_turn_latest, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertTrue(res_2c_dt_ok["card_found"], msg=f"Latest article[data-turn-id] card must pass: {res_2c_dt_ok}")
+
+        # Positive control: valid Card B inside the LAST <model-response> (after Turn 1) -> card_found=True!
+        dom_2c_latest = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "className": "conversation-container",
+                    "children": [
+                        {"tag": "user-query", "text": "Turn 1"},
+                        {"tag": "model-response", "text": "Turn 1 reply"},
+                        {"tag": "user-query", "text": "Turn 2"},
+                        {"tag": "model-response", "children": [valid_card_b]},
+                    ],
+                }
+            ]
+        }
+        res_2c_ok = self._eval_dom_in_node(dom_2c_latest, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertTrue(res_2c_ok["card_found"], msg=f"Latest-turn Card B must pass: {res_2c_ok}")
+        self.assertEqual(res_2c_ok["card_kind"], "tool_permission")
+        self.assertEqual(res_2c_ok["tool"], "run_command")
+
+        # End-to-end rescue_jobs refuses stale_card with 0 clicks
+        base_now = 53100.0
+        j_stale = self._seed_idle_job("r1b2_stale", idle_age=200.0, base_now=base_now)
+        stale_clicks: list[Any] = []
+
+        def stale_orca(args: list[str], **_kw) -> dict:
+            if args[0] == "tab" and args[1] == "create":
+                return {"ok": True, "result": {"browserPageId": "p_stale"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {"ok": True, "text": '- button "不允许" [ref=e1]\n- button "始终允许" [ref=e2]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j_stale["chat_url"]}}
+                if "data-gww-approve-target" in expr:
+                    return {"ok": True, "result": {"result": json.dumps(res_2c)}}
+                return {"ok": True, "result": {"result": json.dumps({"page_text": "", "platform_err_text": "", "dom_generating": False})}}
+            if args[0] == "click":
+                stale_clicks.append(args)
+            return {"ok": True, "result": {}}
+
+        out_stale = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["r1b2_stale"],
+            idle_sec=90.0,
+            runner=stale_orca,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: base_now,
+        )
+        self.assertEqual(out_stale["approved"], 0)
+        self.assertEqual(out_stale["blocked"], 1)
+        self.assertEqual(out_stale["actions"][0]["reason"], "stale_card")
+        self.assertEqual(stale_clicks, [])
+
+    # --- R1 B3: Strict single-tool question template & forbid Card A -> Card B downgrade ---
+    def test_r1_b3_card_b_strict_single_tool_question_and_no_card_a_downgrade(self) -> None:
+        # 3a. Compound ZH & EN questions with second tool ("和" / "and") -> rejected in BOTH JS and Python
+        for label, q_line in (
+            ("zh_compound", "要允许 Gemini 使用“run command”和“delete_database”吗？"),
+            ("en_compound", 'Allow Gemini to use "run command" and "delete_database"?'),
+        ):
+            dom_comp = {
+                "bodyChildren": [
+                    {
+                        "tag": "div",
+                        "className": "permission-card",
+                        "children": [
+                            {"tag": "div", "text": "Orca Local Worktree Bridge"},
+                            {"tag": "div", "text": q_line},
+                            {"tag": "button", "text": "不允许"},
+                            {"tag": "button", "text": "始终允许"},
+                        ],
+                    }
+                ]
+            }
+            res_js = self._eval_dom_in_node(dom_comp, web_worker.APPROVAL_CARD_DOM_EXPR)
+            self.assertFalse(res_js["card_found"], msg=f"{label} JS must reject: {res_js}")
+            self.assertEqual(res_js.get("reject_reason"), "invalid_tool_question_format", msg=f"{label}: {res_js}")
+
+            ok_py, rsn_py, tool_py = web_worker.verify_tool_permission_dialog(
+                f"Orca Local Worktree Bridge\n{q_line}"
+            )
+            self.assertFalse(ok_py, msg=label)
+            self.assertEqual(rsn_py, "invalid_tool_question_format", msg=label)
+            self.assertIsNone(tool_py)
+
+        # 3b. Valid single question + extra quoted non-whitelisted tool OR extra whitelisted tool in body -> rejected!
+        dom_extra_quoted = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "className": "permission-card",
+                    "children": [
+                        {"tag": "div", "text": "Orca Local Worktree Bridge"},
+                        {"tag": "div", "text": "要允许 Gemini 使用“run command”吗？"},
+                        {"tag": "div", "text": "附带调用“delete_database”"},
+                        {"tag": "button", "text": "不允许"},
+                        {"tag": "button", "text": "始终允许"},
+                    ],
+                }
+            ]
+        }
+        res_eq = self._eval_dom_in_node(dom_extra_quoted, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertFalse(res_eq["card_found"], msg=res_eq)
+        self.assertTrue(str(res_eq.get("reject_reason", "")).startswith("tool_not_whitelisted"), msg=res_eq)
+
+        ok_eq, rsn_eq, _ = web_worker.verify_tool_permission_dialog(
+            "Orca Local Worktree Bridge\n要允许 Gemini 使用“run command”吗？\n附带调用“delete_database”"
+        )
+        self.assertFalse(ok_eq)
+        self.assertTrue(rsn_eq.startswith("tool_not_whitelisted"), msg=rsn_eq)
+
+        dom_extra_wl = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "className": "permission-card",
+                    "children": [
+                        {"tag": "div", "text": "Orca Local Worktree Bridge"},
+                        {"tag": "div", "text": "要允许 Gemini 使用“run command”吗？"},
+                        {"tag": "div", "text": "后续也会使用 write file"},
+                        {"tag": "button", "text": "不允许"},
+                        {"tag": "button", "text": "始终允许"},
+                    ],
+                }
+            ]
+        }
+        res_ew = self._eval_dom_in_node(dom_extra_wl, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertFalse(res_ew["card_found"], msg=res_ew)
+        self.assertTrue(str(res_ew.get("reject_reason", "")).startswith("multiple_tools_in_card"), msg=res_ew)
+
+        # 3c. Card A -> Card B anti-downgrade: sensitive review wording + wrong Job id/Attempt inside a Card B -> BLOCKED!
+        mixed_text = (
+            "Orca Local Worktree Bridge\n"
+            "要允许 Gemini 使用“run command”吗？\n"
+            "请审核你认为可能敏感的操作和信息\n"
+            "Job id: wrong_other_job\n"
+            "Attempt: 99"
+        )
+        dom_downgrade = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "className": "permission-card",
+                    "children": [
+                        {"tag": "div", "text": mixed_text},
+                        {"tag": "button", "text": "不允许"},
+                        {"tag": "button", "text": "允许一次"},
+                        {"tag": "button", "text": "始终允许"},
+                    ],
+                }
+            ]
+        }
+        res_dg = self._eval_dom_in_node(dom_downgrade, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertFalse(res_dg["card_found"], msg=f"Must forbid A->B downgrade in JS: {res_dg}")
+        self.assertEqual(res_dg.get("reject_reason"), "card_a_markers_in_tool_permission", msg=res_dg)
+
+        ok_dg, rsn_dg, tool_dg = web_worker.verify_tool_permission_dialog(mixed_text)
+        self.assertFalse(ok_dg)
+        self.assertEqual(rsn_dg, "card_a_markers_in_tool_permission")
+        self.assertIsNone(tool_dg)
+
+        # Even only Job id / Attempt field without sensitive phrase must be blocked in Card B
+        ok_id, rsn_id, _ = web_worker.verify_tool_permission_dialog(
+            "Orca Local Worktree Bridge\n要允许 Gemini 使用“run command”吗？\nJob id: other_job"
+        )
+        self.assertFalse(ok_id)
+        self.assertEqual(rsn_id, "card_a_markers_in_tool_permission")
+
+        # End-to-end rescue_jobs refuses even a forged card_found=True Card B carrying Card A markers
+        base_now = 53200.0
+        j_dg = self._seed_idle_job("r1b3_dg", idle_age=200.0, base_now=base_now)
+        dg_clicks: list[Any] = []
+
+        def dg_orca(args: list[str], **_kw) -> dict:
+            if args[0] == "tab" and args[1] == "create":
+                return {"ok": True, "result": {"browserPageId": "p_dg"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {"ok": True, "text": '- button "不允许" [ref=e1]\n- button "始终允许" [ref=e2]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j_dg["chat_url"]}}
+                if "data-gww-approve-target" in expr:
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "button_count": 1,
+                                    "ambiguous": False,
+                                    "card_found": True,
+                                    "card_kind": "tool_permission",
+                                    "card_text": mixed_text,
+                                    "button_selector": '[data-gww-approve-target="dg"]',
+                                }
+                            )
+                        },
+                    }
+                return {"ok": True, "result": {"result": json.dumps({"page_text": "", "platform_err_text": "", "dom_generating": False})}}
+            if args[0] == "click":
+                dg_clicks.append(args)
+            return {"ok": True, "result": {}}
+
+        out_dg = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["r1b3_dg"],
+            idle_sec=90.0,
+            runner=dg_orca,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: base_now,
+        )
+        self.assertEqual(out_dg["approved"], 0)
+        self.assertEqual(out_dg["blocked"], 1)
+        self.assertEqual(out_dg["actions"][0]["reason"], "card_a_markers_in_tool_permission")
+        self.assertEqual(dg_clicks, [])
+
+    # --- R1 B4: Fair rotation prevents max_jobs starvation & errored jobs write cooldown ---
+    def test_r1_b4_fair_rotation_prevents_starvation_and_error_cooldown(self) -> None:
+        clk = {"t": 54000.0}
+        # 4a. 5 idle jobs: first 4 are approval_blocked, 5th is valid Card B; max_jobs=2 must reach & approve #5 within 3 rounds!
+        ages = (900.0, 800.0, 700.0, 600.0, 500.0)
+        jobs = [self._seed_idle_job(f"r1b4_j{i}", idle_age=age, base_now=clk["t"]) for i, age in enumerate(ages, start=1)]
+        url_to_jid = {j["chat_url"]: j["job_id"] for j in jobs}
+        page_to_jid: dict[str, str] = {}
+        approved_clicks: list[str] = []
+
+        valid_card_text = (
+            "Orca Local Worktree Bridge\n"
+            "要允许 Gemini 使用“run command”吗？ ∨\n"
+            "选择允许 Gemini 在此应用上执行操作，无需再询问。"
+        )
+
+        def patrol_orca(args: list[str], **_kw) -> dict:
+            if args[0] == "tab" and args[1] == "create":
+                url = args[args.index("--url") + 1]
+                pid = f"p_{len(page_to_jid) + 1}"
+                page_to_jid[pid] = url_to_jid[url]
+                return {"ok": True, "result": {"browserPageId": pid}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            pid = args[args.index("--page") + 1] if "--page" in args else ""
+            jid = page_to_jid.get(pid, "")
+            if args[0] == "snapshot":
+                if jid == "r1b4_j5" and "r1b4_j5" in approved_clicks:
+                    return {"ok": True, "text": 'textbox "为 Gemini 输入提示" [ref=e40]'}
+                return {"ok": True, "text": '- button "不允许" [ref=e1]\n- button "始终允许" [ref=e2]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": next(u for u, k in url_to_jid.items() if k == jid)}}
+                if "data-gww-approve-target" in expr:
+                    if jid == "r1b4_j5":
+                        if "r1b4_j5" in approved_clicks:
+                            return {"ok": True, "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})}}
+                        return {
+                            "ok": True,
+                            "result": {
+                                "result": json.dumps(
+                                    {
+                                        "button_count": 1,
+                                        "ambiguous": False,
+                                        "card_found": True,
+                                        "card_kind": "tool_permission",
+                                        "card_text": valid_card_text,
+                                        "button_selector": '[data-gww-approve-target="j5"]',
+                                    }
+                                )
+                            },
+                        }
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "button_count": 1,
+                                    "ambiguous": False,
+                                    "card_found": False,
+                                    "card_kind": "tool_permission",
+                                    "reject_reason": "connector_mismatch",
+                                }
+                            )
+                        },
+                    }
+                return {"ok": True, "result": {"result": json.dumps({"page_text": "", "platform_err_text": "", "dom_generating": False})}}
+            if args[0] == "click":
+                approved_clicks.append(jid)
+                return {"ok": True, "result": {}}
+            return {"ok": True, "result": {}}
+
+        # Simulate keeper's exact flow (find_rescue_candidates(..., respect_cooldown=True) -> rescue_jobs(..., max_jobs=2))
+        seen_rounds: list[list[str]] = []
+        j5_approved_round = None
+        for rd in range(1, 5):
+            cands = web_worker.find_rescue_candidates(
+                self.state_dir, idle_sec=180.0, respect_cooldown=True, now_fn=lambda: clk["t"]
+            )
+            res = web_worker.rescue_jobs(
+                self.cfg,
+                job_ids=[c["job_id"] for c in cands],
+                idle_sec=180.0,
+                max_jobs=2,
+                runner=patrol_orca,
+                sleep_fn=lambda _s: None,
+                now_fn=lambda: clk["t"],
+            )
+            seen_rounds.append([a["job_id"] for a in res["actions"]])
+            if any(a["job_id"] == "r1b4_j5" and a["action"] == "approved" for a in res["actions"]):
+                j5_approved_round = rd
+                break
+            clk["t"] += 60.0
+
+        self.assertEqual(j5_approved_round, 3, msg=f"j5 must be reached and approved on round 3, rounds={seen_rounds}")
+        self.assertEqual(seen_rounds[0], ["r1b4_j1", "r1b4_j2"])
+        self.assertEqual(seen_rounds[1], ["r1b4_j3", "r1b4_j4"])
+        self.assertEqual(seen_rounds[2][0], "r1b4_j5")
+        self.assertEqual(approved_clicks, ["r1b4_j5"])
+
+        # 4b. Jobs 1 & 2 throw tab-create error -> must write last_rescue_check_at & rotate to job 3 on next round!
+        err_clk = {"t": 55000.0}
+        err_dir = Path(self._tmp.name) / "state_b4_err"
+        err_dir.mkdir(parents=True, exist_ok=True)
+        err_cfg = {**self.cfg, "state_dir": str(err_dir)}
+        e_jobs: list[dict[str, Any]] = []
+        for idx, age in enumerate((900.0, 800.0, 700.0), start=1):
+            ej = web_worker.prepare_job_record(
+                {"job_id": f"r1b4_e{idx}", "mode": "coding", "worktree": str(self.work_dir), "task": "x", "account": 1},
+                err_cfg,
+            )
+            call_ts = err_clk["t"] - age
+            ej["status"] = "running"
+            ej["attempt"] = 1
+            ej["active_attempt"] = 1
+            ej["created_at"] = call_ts - 20.0
+            ej["dispatched_at"] = call_ts - 10.0
+            ej["chat_url"] = f"https://gemini.google.com/u/1/app/err{idx}"
+            web_worker.save_job_record(err_dir, ej)
+            cp = bridge_server.call_log_path(err_dir, ej["job_id"])
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            cp.write_text(
+                json.dumps({"job_id": ej["job_id"], "attempt": 1, "tool": "read_files", "epoch": call_ts}) + "\n",
+                encoding="utf-8",
+            )
+            e_jobs.append(ej)
+
+        e3_clicks: list[str] = []
+
+        def err_then_ok_orca(args: list[str], **_kw) -> dict:
+            if args[0] == "tab" and args[1] == "create":
+                url = args[args.index("--url") + 1]
+                if url.endswith("err1") or url.endswith("err2"):
+                    raise RuntimeError("orca tab create timeout")
+                return {"ok": True, "result": {"browserPageId": "p_e3"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                if e3_clicks:
+                    return {"ok": True, "text": 'textbox "为 Gemini 输入提示" [ref=e40]'}
+                return {"ok": True, "text": '- button "不允许" [ref=e1]\n- button "始终允许" [ref=e2]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": "https://gemini.google.com/u/1/app/err3"}}
+                if "data-gww-approve-target" in expr:
+                    if e3_clicks:
+                        return {"ok": True, "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})}}
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "button_count": 1,
+                                    "ambiguous": False,
+                                    "card_found": True,
+                                    "card_kind": "tool_permission",
+                                    "card_text": valid_card_text,
+                                    "button_selector": '[data-gww-approve-target="e3"]',
+                                }
+                            )
+                        },
+                    }
+                return {"ok": True, "result": {"result": json.dumps({"page_text": "", "platform_err_text": "", "dom_generating": False})}}
+            if args[0] == "click":
+                e3_clicks.append("e3")
+                return {"ok": True, "result": {}}
+            return {"ok": True, "result": {}}
+
+        r_err1 = web_worker.rescue_jobs(
+            err_cfg,
+            idle_sec=180.0,
+            max_jobs=2,
+            runner=err_then_ok_orca,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: err_clk["t"],
+        )
+        self.assertEqual([a["job_id"] for a in r_err1["actions"]], ["r1b4_e1", "r1b4_e2"])
+        self.assertTrue(all(a["action"] == "error" for a in r_err1["actions"]))
+        rec_e1 = web_worker.load_job_record(err_dir, "r1b4_e1")
+        self.assertEqual(rec_e1["last_rescue_check_at"], round(err_clk["t"], 3))
+        self.assertTrue(str(rec_e1.get("last_rescue_reason", "")).startswith("error:orca tab create timeout"))
+
+        # Round 2 immediately rotates to never-checked r1b4_e3 instead of starving on r1b4_e1/e2!
+        err_clk["t"] += 60.0
+        r_err2 = web_worker.rescue_jobs(
+            err_cfg,
+            idle_sec=180.0,
+            max_jobs=2,
+            runner=err_then_ok_orca,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: err_clk["t"],
+        )
+        self.assertEqual(r_err2["actions"][0]["job_id"], "r1b4_e3")
+        self.assertEqual(r_err2["actions"][0]["action"], "approved")
+        self.assertEqual(e3_clicks, ["e3"])
+
+        # 4c. skipped_ui_busy MUST NOT write last_rescue_check_at cooldown!
+        busy_dir = Path(self._tmp.name) / "state_b4_busy"
+        busy_dir.mkdir(parents=True, exist_ok=True)
+        busy_cfg = {**self.cfg, "state_dir": str(busy_dir)}
+        jb = web_worker.prepare_job_record(
+            {"job_id": "r1b4_busy", "mode": "coding", "worktree": str(self.work_dir), "task": "x", "account": 1},
+            busy_cfg,
+        )
+        jb["status"] = "running"
+        jb["attempt"] = 1
+        jb["active_attempt"] = 1
+        jb["dispatched_at"] = 54000.0
+        jb["chat_url"] = "https://gemini.google.com/u/1/app/busy1"
+        web_worker.save_job_record(busy_dir, jb)
+        with web_worker.BrowserUILock(busy_dir, timeout_sec=1.0):
+            holder: dict[str, Any] = {}
+            th = threading.Thread(
+                target=lambda: holder.__setitem__(
+                    "r",
+                    web_worker.rescue_jobs(
+                        busy_cfg,
+                        idle_sec=120.0,
+                        lock_timeout_sec=0.08,
+                        skip_on_lock_busy=True,
+                        now_fn=lambda: 55000.0,
+                        sleep_fn=lambda _s: None,
+                    ),
+                )
+            )
+            th.start()
+            th.join(timeout=2.0)
+        self.assertEqual(holder["r"]["actions"][0]["action"], "skipped_ui_busy")
+        self.assertIsNone(web_worker.load_job_record(busy_dir, "r1b4_busy").get("last_rescue_check_at"))
+
+        # 4d. service_keeper records per-job action="error" summary into rescue.last_error!
+        wall_now = time.time()
+        kp_dir = Path(self._tmp.name) / "state_b4_keeper"
+        kp_dir.mkdir(parents=True, exist_ok=True)
+        kp_cfg = {**self.cfg, "state_dir": str(kp_dir), "remote_ssh_host": ""}
+        jk = web_worker.prepare_job_record(
+            {"job_id": "r1b4_kp_err", "mode": "coding", "worktree": str(self.work_dir), "task": "x", "account": 1},
+            kp_cfg,
+        )
+        jk["status"] = "running"
+        jk["attempt"] = 1
+        jk["active_attempt"] = 1
+        jk["dispatched_at"] = wall_now - 400.0
+        jk["chat_url"] = "https://gemini.google.com/u/1/app/kperr"
+        web_worker.save_job_record(kp_dir, jk)
+
+        class DummyProcErr:
+            pid = 98882
+            returncode = None
+            def poll(self): return self.returncode
+            def terminate(self): self.returncode = 0
+            def wait(self, timeout=None): return 0
+
+        with patch.object(
+            bridge_server, "terminate_process_tree", side_effect=lambda p, **_kw: (p.terminate() or True, None)
+        ):
+            rc_k = service_keeper.run_keeper(
+                kp_cfg,
+                no_tunnel=True,
+                enable_rescue=True,
+                rescue_interval_sec=0.05,
+                rescue_idle_sec=180.0,
+                status_interval_sec=0.5,
+                poll_interval_sec=0.05,
+                max_loops=6,
+                rescue_fn=lambda _c, **_kw: {
+                    "ok": True,
+                    "approved": 0,
+                    "nudged": 0,
+                    "reaped": 0,
+                    "actions": [{"job_id": "r1b4_kp_err", "action": "error", "error": "tab create failed"}],
+                },
+                popen_fn=lambda _c: DummyProcErr(),
+                healthz_fn=lambda _h, _p: True,
+                sleep_fn=lambda s: time.sleep(min(s, 0.05)),
+            )
+        self.assertEqual(rc_k, 0)
+        kp_st = json.loads((kp_dir / "keeper-status.json").read_text(encoding="utf-8"))
+        self.assertIn("r1b4_kp_err: tab create failed", str(kp_st["rescue"]["last_error"]))
+
+        # 4e. wait_for_jobs orders to_rescue_ids by fair rotation (never-checked before older previously checked)
+        w_base = 56000.0
+        j_old_checked = self._seed_idle_job("r1b4_w_old", idle_age=900.0, base_now=w_base, last_check_age=150.0)
+        j_new_unseen = self._seed_idle_job("r1b4_w_new", idle_age=300.0, base_now=w_base, last_check_age=None)
+        captured_wait_order: list[list[str]] = []
+
+        def spy_wait_order(_cfg: dict, *, job_ids: list[str] | None = None, **_kw: Any) -> dict:
+            captured_wait_order.append(list(job_ids or []))
+            for rec in (j_old_checked, j_new_unseen):
+                Path(rec["done_file"]).write_text(
+                    json.dumps({"job_id": rec["job_id"], "attempt": 1, "status": "done"}), encoding="utf-8"
+                )
+            return {"ok": True}
+
+        w_clk = {"t": w_base}
+        w_out = web_worker.wait_for_jobs(
+            ["r1b4_w_old", "r1b4_w_new"],
+            self.cfg,
+            timeout_sec=30,
+            poll_sec=1,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            rescue_fn=spy_wait_order,
+            now_fn=lambda: w_clk["t"],
+            sleep_fn=lambda s: w_clk.__setitem__("t", w_clk["t"] + s),
+        )
+        self.assertTrue(w_out["ok"])
+        self.assertEqual(captured_wait_order, [["r1b4_w_new", "r1b4_w_old"]])
+
+    # --- R1 B5: _is_model_selected strictly scoped to MODEL_SELECTOR_PATTERN button line ---
+    def test_r1_b5_is_model_selected_scoped_strictly_to_selector_button_line(self) -> None:
+        zh_snap = (
+            '- link "历史对话：当前模式为“Gemini Neon”" [ref=e5]\n'
+            '- text "用户提到 当前模式为“Gemini Neon”"\n'
+            '- button "打开模式选择器，当前模式为“Gemini Carbon”" [ref=e30]'
+        )
+        self.assertFalse(web_worker._is_model_selected(zh_snap, "Neon"))
+        self.assertTrue(web_worker._is_model_selected(zh_snap, "Carbon"))
+
+        en_snap = (
+            '- link "Open mode selector, current mode is Gemini Neon" [ref=e5]\n'
+            '- button "Open mode selector, current mode is Gemini Carbon" [ref=e30]'
+        )
+        self.assertFalse(web_worker._is_model_selected(en_snap, "Neon"))
+        self.assertTrue(web_worker._is_model_selected(en_snap, "Carbon"))
+
+        # Even trailing noise after [ref=e30] on the same line must not spoof selection (both double & single quotes)
+        same_line_noise = (
+            '- button "打开模式选择器，当前模式为“Gemini Carbon”" [ref=e30] link "当前模式为“Gemini Neon”" [ref=e31]'
+        )
+        self.assertFalse(web_worker._is_model_selected(same_line_noise, "Neon"))
+        self.assertTrue(web_worker._is_model_selected(same_line_noise, "Carbon"))
+
+        single_quote_snap = (
+            "- link '历史对话：当前模式为“Gemini Neon”' [ref=e5]\n"
+            "- button '打开模式选择器，当前模式为「Gemini Carbon」' [ref=e30] link '当前模式为“Gemini Neon”' [ref=e31]"
+        )
+        self.assertEqual(web_worker.find_model_selector(single_quote_snap), "@e30")
+        self.assertFalse(web_worker._is_model_selected(single_quote_snap, "Neon"))
+        self.assertTrue(web_worker._is_model_selected(single_quote_snap, "Carbon"))
+
+    # --- R1 A1: _find_model_option matches option title prefix only, rejects prose mentions ---
+    def test_r1_a1_find_model_option_rejects_description_mention(self) -> None:
+        self.assertIsNone(
+            web_worker._find_model_option('- menuitemradio "Gemini Carbon 深度推理，区别于 Neon" [ref=e16]', "Neon")
+        )
+        self.assertIsNone(
+            web_worker._find_model_option('- menuitem "Carbon (unlike Neon)" [ref=e17]', "Neon")
+        )
+        self.assertIsNone(
+            web_worker._find_model_option('- option "Gemini NeonPro" [ref=e18]', "Neon")
+        )
+        self.assertEqual(
+            web_worker._find_model_option('- option "Gemini Neon" [ref=e19]', "Neon"),
+            "@e19",
+        )
+        self.assertEqual(
+            web_worker._find_model_option('- menuitem "4 Carbon 深度思考" [ref=e20]', "Carbon"),
+            "@e20",
+        )
+
+    # --- R1 A2: CLI --skip-on-lock-busy defaults lock timeout to 2.0s (not 600s) ---
+    def test_r1_a2_cli_rescue_skip_on_lock_busy_defaults_short_lock_timeout(self) -> None:
+        parser = web_worker.build_arg_parser()
+        seen_calls: list[dict[str, Any]] = []
+
+        def fake_rescue(cfg: dict, **kw: Any) -> dict:
+            seen_calls.append(dict(kw))
+            return {
+                "ok": True,
+                "checked": 0,
+                "approved": 0,
+                "blocked": 0,
+                "nudged": 0,
+                "reaped": 0,
+                "skipped_ui_busy": 0,
+                "actions": [],
+            }
+
+        with patch.object(web_worker, "rescue_jobs", side_effect=fake_rescue):
+            args_yield = parser.parse_args(["rescue", "--all-active", "--skip-on-lock-busy"])
+            rc1 = web_worker._cmd_rescue(args_yield, self.cfg)
+            self.assertEqual(rc1, 0)
+
+            args_default = parser.parse_args(["rescue", "--all-active"])
+            rc2 = web_worker._cmd_rescue(args_default, self.cfg)
+            self.assertEqual(rc2, 0)
+
+            args_override = parser.parse_args(["rescue", "--all-active", "--skip-on-lock-busy", "--lock-timeout", "5"])
+            rc3 = web_worker._cmd_rescue(args_override, self.cfg)
+            self.assertEqual(rc3, 0)
+
+        self.assertEqual(seen_calls[0]["lock_timeout_sec"], web_worker.DEFAULT_RESCUE_YIELD_LOCK_TIMEOUT_SEC)
+        self.assertEqual(seen_calls[0]["lock_timeout_sec"], 2.0)
+        self.assertTrue(seen_calls[0]["skip_on_lock_busy"])
+        self.assertEqual(seen_calls[1]["lock_timeout_sec"], web_worker.DEFAULT_BROWSER_UI_LOCK_TIMEOUT_SEC)
+        self.assertFalse(seen_calls[1]["skip_on_lock_busy"])
+        self.assertEqual(seen_calls[2]["lock_timeout_sec"], 5.0)
+        self.assertTrue(seen_calls[2]["skip_on_lock_busy"])
+
+        # Direct rescue_jobs(..., skip_on_lock_busy=True) without explicit lock_timeout_sec also resolves to 2.0s!
+        j_a2 = self._seed_idle_job("r1a2_direct", idle_age=200.0, base_now=57000.0)
+        seen_lock_timeouts: list[float] = []
+
+        class RecordingLock:
+            def __init__(self, _sd, *, timeout_sec: float = 0.0) -> None:
+                seen_lock_timeouts.append(float(timeout_sec))
+
+            def acquire(self) -> None:
+                raise TimeoutError("Timed out acquiring browser_ui.lock")
+
+            def release(self) -> None:
+                pass
+
+        with patch.object(web_worker, "BrowserUILock", RecordingLock):
+            res_a2 = web_worker.rescue_jobs(
+                self.cfg,
+                job_ids=[j_a2["job_id"]],
+                idle_sec=90.0,
+                skip_on_lock_busy=True,
+                now_fn=lambda: 57000.0,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(seen_lock_timeouts, [2.0])
+        self.assertEqual(res_a2["skipped_ui_busy"], 1)
+
+    # --- R1 A3: dispatched (0-call) bridge jobs get approval-dialog-only rescue (never nudged/reaped) ---
+    def test_r1_a3_dispatched_zero_call_job_approval_only_rescue(self) -> None:
+        base_now = 58000.0
+
+        def _seed_dispatched(jid: str, *, idle_age: float, chat_url: str | None) -> dict[str, Any]:
+            j = web_worker.prepare_job_record(
+                {"job_id": jid, "mode": "coding", "worktree": str(self.work_dir), "task": "x", "account": 1},
+                self.cfg,
+            )
+            j["status"] = "dispatched"
+            j["attempt"] = 1
+            j["active_attempt"] = 1
+            j["attempts"] = 1
+            j["created_at"] = base_now - idle_age - 5.0
+            j["dispatched_at"] = base_now - idle_age
+            if chat_url is not None:
+                j["chat_url"] = chat_url
+            web_worker.save_job_record(self.state_dir, j)
+            return j
+
+        j_ok = _seed_dispatched("r1a3_ok", idle_age=200.0, chat_url="https://gemini.google.com/u/1/app/a3ok12345678")
+        _seed_dispatched("r1a3_nourl", idle_age=200.0, chat_url="")
+        _seed_dispatched("r1a3_homeurl", idle_age=200.0, chat_url="https://gemini.google.com/u/1/app")
+        j_noop = _seed_dispatched("r1a3_noop", idle_age=5000.0, chat_url="https://gemini.google.com/u/1/app/a3noop123456")
+
+        # find_rescue_candidates includes dispatched jobs with valid chat_url & 0 calls, excludes missing/home chat_url
+        cands = web_worker.find_rescue_candidates(
+            self.state_dir,
+            job_ids=["r1a3_ok", "r1a3_nourl", "r1a3_homeurl", "r1a3_noop"],
+            idle_sec=120.0,
+            now_fn=lambda: base_now,
+        )
+        self.assertEqual({c["job_id"] for c in cands}, {"r1a3_ok", "r1a3_noop"})
+
+        # Case 1: Card B for claim_job on dispatched job -> approves [始终允许] to unblock first claim_job!
+        claim_card_text = (
+            "Orca Local Worktree Bridge\n"
+            "要允许 Gemini 使用“claim job”吗？ ∨\n"
+            "选择允许 Gemini 在此应用上执行操作，无需再询问。"
+        )
+        a3_clicks: list[str] = []
+
+        def approve_dispatched_orca(args: list[str], **_kw) -> dict:
+            if args[0] == "tab" and args[1] == "create":
+                return {"ok": True, "result": {"browserPageId": "p_a3_ok"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                if a3_clicks:
+                    return {"ok": True, "text": 'textbox "为 Gemini 输入提示" [ref=e40]'}
+                return {"ok": True, "text": '- button "不允许" [ref=e1]\n- button "允许一次" [ref=e2]\n- button "始终允许" [ref=e3]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j_ok["chat_url"]}}
+                if "data-gww-approve-target" in expr:
+                    if a3_clicks:
+                        return {"ok": True, "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})}}
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "button_count": 1,
+                                    "ambiguous": False,
+                                    "card_found": True,
+                                    "card_kind": "tool_permission",
+                                    "card_text": claim_card_text,
+                                    "button_selector": '[data-gww-approve-target="a3claim"]',
+                                }
+                            )
+                        },
+                    }
+                return {"ok": True, "result": {"result": json.dumps({"page_text": claim_card_text, "platform_err_text": "", "dom_generating": False})}}
+            if args[0] == "click":
+                a3_clicks.append(args[args.index("--selector") + 1])
+                return {"ok": True, "result": {}}
+            return {"ok": True, "result": {}}
+
+        res_a3_ok = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["r1a3_ok"],
+            idle_sec=120.0,
+            runner=approve_dispatched_orca,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: base_now,
+        )
+        self.assertEqual(res_a3_ok["approved"], 1, msg=res_a3_ok)
+        self.assertEqual(res_a3_ok["actions"][0]["card_kind"], "tool_permission")
+        self.assertEqual(res_a3_ok["actions"][0]["tool"], "claim_job")
+        self.assertEqual(res_a3_ok["actions"][0]["status"], "dispatched")
+        self.assertEqual(a3_clicks, ['[data-gww-approve-target="a3claim"]'])
+        rec_a3_ok = web_worker.load_job_record(self.state_dir, "r1a3_ok")
+        self.assertEqual(rec_a3_ok["last_rescue_reason"], "auto_approved_tool_permission:claim_job")
+
+        # Case 2: No approval dialog on dispatched job (even with "完成" + rate-limit banner + idle > stale_reap_sec) -> noop!
+        noop_actions: list[str] = []
+
+        def noop_dispatched_orca(args: list[str], **_kw) -> dict:
+            if args[0] == "tab" and args[1] == "create":
+                return {"ok": True, "result": {"browserPageId": "p_a3_noop"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {"ok": True, "text": 'textbox "为 Gemini 输入提示" [ref=e40]\nbutton "发送" [ref=e41]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j_noop["chat_url"]}}
+                if "data-gww-approve-target" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})}}
+                return {
+                    "ok": True,
+                    "result": {
+                        "result": json.dumps(
+                            {
+                                "page_text": "步骤 1\n完成",
+                                "platform_err_text": "You reached your rate limit",
+                                "dom_generating": False,
+                            }
+                        )
+                    },
+                }
+            if args[0] in ("fill", "click"):
+                noop_actions.append(args[0])
+            return {"ok": True, "result": {}}
+
+        res_a3_noop = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["r1a3_noop"],
+            idle_sec=120.0,
+            stale_reap_sec=600.0,
+            runner=noop_dispatched_orca,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: base_now,
+        )
+        self.assertEqual(res_a3_noop["approved"], 0)
+        self.assertEqual(res_a3_noop["nudged"], 0)
+        self.assertEqual(res_a3_noop["reaped"], 0)
+        self.assertEqual(res_a3_noop["actions"][0]["action"], "noop")
+        self.assertEqual(res_a3_noop["actions"][0]["reason"], "dispatched_no_approval_dialog")
+        self.assertEqual(res_a3_noop["actions"][0]["status"], "dispatched")
+        self.assertEqual(noop_actions, [])
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "r1a3_noop")["status"], "dispatched")
+
+        # Case 3: Retried attempt-2 dispatched job must measure idle_age from dispatched_at, NOT stale attempt-1 call log!
+        j_retry = _seed_dispatched("r1a3_retry", idle_age=10.0, chat_url="https://gemini.google.com/u/1/app/a3retry12345")
+        j_retry["attempt"] = 2
+        j_retry["active_attempt"] = 2
+        web_worker.save_job_record(self.state_dir, j_retry)
+        cp_r = bridge_server.call_log_path(self.state_dir, "r1a3_retry")
+        cp_r.parent.mkdir(parents=True, exist_ok=True)
+        cp_r.write_text(
+            json.dumps({"job_id": "r1a3_retry", "attempt": 1, "tool": "claim_job", "epoch": base_now - 1000.0}) + "\n",
+            encoding="utf-8",
+        )
+        idle_retry, _ = web_worker._job_idle_age_sec(j_retry, self.state_dir, now=base_now)
+        self.assertAlmostEqual(idle_retry, 10.0, places=2)
+        self.assertEqual(
+            web_worker.find_rescue_candidates(
+                self.state_dir, job_ids=["r1a3_retry"], idle_sec=120.0, now_fn=lambda: base_now
+            ),
+            [],
+        )
+
+    # --- R2 B4: Missing chat_url jobs must be excluded BEFORE max_jobs=2 cap in rescue_jobs & wait_for_jobs ---
+    def test_r2_b4_missing_chat_url_does_not_starve_max_jobs_quota(self) -> None:
+        base_now = 59000.0
+        r2_dir = Path(self._tmp.name) / "state_r2_b4"
+        r2_dir.mkdir(parents=True, exist_ok=True)
+        r2_cfg = {**self.cfg, "state_dir": str(r2_dir)}
+
+        def _seed_r2(jid: str, *, idle_age: float, chat_url: str | None) -> dict[str, Any]:
+            j = web_worker.prepare_job_record(
+                {"job_id": jid, "mode": "coding", "worktree": str(self.work_dir), "task": "x", "account": 1},
+                r2_cfg,
+            )
+            call_ts = base_now - idle_age
+            j["status"] = "running"
+            j["attempt"] = 1
+            j["active_attempt"] = 1
+            j["attempts"] = 1
+            j["created_at"] = call_ts - 20.0
+            j["dispatched_at"] = call_ts - 10.0
+            j["chat_url"] = chat_url
+            web_worker.save_job_record(r2_dir, j)
+            cp = bridge_server.call_log_path(r2_dir, jid)
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            cp.write_text(
+                json.dumps({"job_id": jid, "attempt": 1, "tool": "read_files", "epoch": call_ts}) + "\n",
+                encoding="utf-8",
+            )
+            return j
+
+        # Two older running jobs missing chat_url + 3rd younger job with valid chat_url & Card B
+        _seed_r2("r2b4_nourl_1", idle_age=950.0, chat_url=None)
+        _seed_r2("r2b4_nourl_2", idle_age=900.0, chat_url="   ")
+        j3 = _seed_r2("r2b4_valid_3", idle_age=400.0, chat_url="https://gemini.google.com/u/1/app/r2b4valid003")
+
+        # 1) wait_for_jobs excludes no-URL jobs BEFORE passing to_rescue_ids
+        wait_seen: list[list[str]] = []
+
+        def spy_wait(_cfg: dict, *, job_ids: list[str] | None = None, **_kw: Any) -> dict:
+            wait_seen.append(list(job_ids or []))
+            for jid in ("r2b4_nourl_1", "r2b4_nourl_2", "r2b4_valid_3"):
+                rec = web_worker.load_job_record(r2_dir, jid)
+                Path(rec["done_file"]).write_text(
+                    json.dumps({"job_id": jid, "attempt": 1, "status": "done"}), encoding="utf-8"
+                )
+            return {"ok": True}
+
+        w_clk = {"t": base_now}
+        w_res = web_worker.wait_for_jobs(
+            ["r2b4_nourl_1", "r2b4_nourl_2", "r2b4_valid_3"],
+            r2_cfg,
+            timeout_sec=30,
+            poll_sec=1,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            rescue_fn=spy_wait,
+            now_fn=lambda: w_clk["t"],
+            sleep_fn=lambda s: w_clk.__setitem__("t", w_clk["t"] + s),
+        )
+        self.assertTrue(w_res["ok"])
+        self.assertEqual(wait_seen, [["r2b4_valid_3"]])
+
+        # Reset jobs to running (remove DONE.json) and test rescue_jobs(..., max_jobs=2) reaches & approves j3 on Round 1!
+        for jid in ("r2b4_nourl_1", "r2b4_nourl_2", "r2b4_valid_3"):
+            rec = web_worker.load_job_record(r2_dir, jid)
+            Path(rec["done_file"]).unlink(missing_ok=True)
+            rec["status"] = "running"
+            rec.pop("finished_at", None)
+            web_worker.save_job_record(r2_dir, rec)
+
+        valid_card_text = (
+            "Orca Local Worktree Bridge\n"
+            "要允许 Gemini 使用“run command”吗？ ∨\n"
+            "选择允许 Gemini 在此应用上执行操作，无需再询问。"
+        )
+        r2_clicks: list[str] = []
+
+        def approve_j3_orca(args: list[str], **_kw) -> dict:
+            if args[0] == "tab" and args[1] == "create":
+                return {"ok": True, "result": {"browserPageId": "p_r2b4_3"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                if r2_clicks:
+                    return {"ok": True, "text": 'textbox "为 Gemini 输入提示" [ref=e40]'}
+                return {"ok": True, "text": '- button "不允许" [ref=e1]\n- button "始终允许" [ref=e2]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j3["chat_url"]}}
+                if "data-gww-approve-target" in expr:
+                    if r2_clicks:
+                        return {"ok": True, "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})}}
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "button_count": 1,
+                                    "ambiguous": False,
+                                    "card_found": True,
+                                    "card_kind": "tool_permission",
+                                    "card_text": valid_card_text,
+                                    "button_selector": '[data-gww-approve-target="r2b4_3"]',
+                                }
+                            )
+                        },
+                    }
+                return {"ok": True, "result": {"result": json.dumps({"page_text": valid_card_text, "platform_err_text": "", "dom_generating": False})}}
+            if args[0] == "click":
+                r2_clicks.append(args[args.index("--selector") + 1])
+                return {"ok": True, "result": {}}
+            return {"ok": True, "result": {}}
+
+        # Round 1 with max_jobs=2 (explicit job_ids AND all-active) must immediately reach & approve r2b4_valid_3!
+        res_explicit = web_worker.rescue_jobs(
+            r2_cfg,
+            job_ids=["r2b4_nourl_1", "r2b4_nourl_2", "r2b4_valid_3"],
+            idle_sec=120.0,
+            max_jobs=2,
+            runner=approve_j3_orca,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: base_now,
+        )
+        self.assertEqual(res_explicit["approved"], 1, msg=res_explicit)
+        self.assertEqual(r2_clicks, ['[data-gww-approve-target="r2b4_3"]'])
+        self.assertTrue(
+            any(a["job_id"] == "r2b4_valid_3" and a["action"] == "approved" for a in res_explicit["actions"]),
+            msg=res_explicit,
+        )
+
+        # Also verify job_ids=None (all-active scan) does NOT let the 2 older no-URL jobs burn max_jobs=2!
+        r2_clicks.clear()
+        j3_rec = web_worker.load_job_record(r2_dir, "r2b4_valid_3")
+        j3_rec.pop("last_rescue_check_at", None)
+        j3_rec.pop("last_rescue_at", None)
+        web_worker.save_job_record(r2_dir, j3_rec)
+        res_all = web_worker.rescue_jobs(
+            r2_cfg,
+            job_ids=None,
+            idle_sec=120.0,
+            max_jobs=2,
+            runner=approve_j3_orca,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: base_now,
+        )
+        self.assertEqual(res_all["approved"], 1, msg=res_all)
+        self.assertEqual([a["job_id"] for a in res_all["actions"]], ["r2b4_valid_3"])
+
+    # --- R2 A3: _reserve_job_attempt atomically sets status="queued" & chat_url=None to prevent stale-attempt approval ---
+    def test_r2_a3_reserve_attempt_clears_chat_url_and_blocks_stale_attempt_rescue(self) -> None:
+        base_now = 59500.0
+        a3_dir = Path(self._tmp.name) / "state_r2_a3"
+        a3_dir.mkdir(parents=True, exist_ok=True)
+        a3_cfg = {**self.cfg, "state_dir": str(a3_dir)}
+        old_url = "https://gemini.google.com/u/1/app/oldatt000001"
+        j = web_worker.prepare_job_record(
+            {"job_id": "r2a3_retry_gap", "mode": "coding", "worktree": str(self.work_dir), "task": "x", "account": 1},
+            a3_cfg,
+        )
+        j["status"] = "dispatched"
+        j["attempt"] = 1
+        j["active_attempt"] = 1
+        j["attempts"] = 1
+        j["baseline_calls"] = 0
+        j["dispatched_at"] = base_now - 250.0
+        j["chat_url"] = old_url
+        web_worker.save_job_record(a3_dir, j)
+
+        should_fire, reserved, _base = web_worker._reserve_job_attempt(
+            a3_dir,
+            "r2a3_retry_gap",
+            1,
+            now_fn=lambda: base_now,
+            deadline_at=base_now + 1000.0,
+            timeout_sec=1000.0,
+            expected_attempt=1,
+            max_retries=2,
+        )
+        self.assertTrue(should_fire)
+        self.assertEqual(reserved["active_attempt"], 2)
+        self.assertEqual(reserved["attempt"], 2)
+        self.assertEqual(reserved["status"], "queued")
+        self.assertIsNone(reserved["chat_url"])
+        self.assertEqual(len(reserved["history"]), 1)
+        self.assertEqual(reserved["history"][0]["attempt"], 1)
+        self.assertEqual(reserved["history"][0]["chat_url"], old_url)
+
+        # Persisted record on disk matches atomically
+        on_disk = web_worker.load_job_record(a3_dir, "r2a3_retry_gap")
+        self.assertEqual(on_disk["status"], "queued")
+        self.assertIsNone(on_disk["chat_url"])
+
+        # Keeper / rescue_jobs during the attempt-switch gap MUST NOT open old_url or approve anything!
+        self.assertEqual(
+            web_worker.find_rescue_candidates(a3_dir, idle_sec=120.0, now_fn=lambda: base_now),
+            [],
+        )
+
+        def forbid_orca(args: list[str], **_kw) -> dict:
+            raise AssertionError(f"Keeper must NOT touch reserved queued retry job: {args}")
+
+        res_gap = web_worker.rescue_jobs(
+            a3_cfg,
+            job_ids=None,
+            idle_sec=120.0,
+            runner=forbid_orca,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: base_now,
+        )
+        self.assertEqual(res_gap["approved"], 0)
+        self.assertEqual(res_gap["checked"], 0)
+
+        res_gap_explicit = web_worker.rescue_jobs(
+            a3_cfg,
+            job_ids=["r2a3_retry_gap"],
+            idle_sec=120.0,
+            runner=forbid_orca,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: base_now,
+        )
+        self.assertEqual(res_gap_explicit["approved"], 0)
+        self.assertEqual(res_gap_explicit["actions"][0]["action"], "skipped_not_running")
+        self.assertEqual(res_gap_explicit["actions"][0]["status"], "queued")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@ import argparse
 from collections import defaultdict
 import concurrent.futures
 import ctypes
+import inspect
 import json
 import os
 from pathlib import Path
@@ -56,15 +57,18 @@ DEFAULT_MODEL_CONFIRM_ATTEMPTS = 5
 DEFAULT_MODEL_CONFIRM_POLL_SEC = 0.4
 DEFAULT_PRESEND_VERIFY_ATTEMPTS = 4
 DEFAULT_PRESEND_VERIFY_POLL_SEC = 0.4
-DEFAULT_RESCUE_IDLE_SEC = 90.0
+DEFAULT_RESCUE_IDLE_SEC = 120.0
 DEFAULT_RESCUE_MAX_NUDGES = 3
 DEFAULT_STALE_REAP_SEC = 3600.0
-DEFAULT_RESCUE_RENDER_TIMEOUT_SEC = 15.0
+DEFAULT_RESCUE_RENDER_TIMEOUT_SEC = 8.0
+DEFAULT_RESCUE_YIELD_LOCK_TIMEOUT_SEC = 2.0
+DEFAULT_WAIT_RESCUE_MAX_JOBS = 2
+DEFAULT_WAIT_RESCUE_LOCK_TIMEOUT_SEC = 3.0
 DEFAULT_ACTIVE_CMDS_MAX_AGE_SEC = 300.0
 DEFAULT_UPLOAD_READY_MAX_POLLS = 20
 
 MODEL_SELECTOR_PATTERN = (
-    r'button "(?:打开模式选择器|[Oo]pen [Mm]ode (?:[Ss]elector|[Pp]icker)'
+    r'button ["\'](?:打开模式选择器|[Oo]pen [Mm]ode (?:[Ss]elector|[Pp]icker)'
     r'|[Ss]elect [Mm]odel|[Cc]hoose [Mm]odel|[Ss]witch [Mm]odel)'
 )
 TASK_BUTTON_RE = r'button "(?:任务|Tasks?)"'
@@ -74,6 +78,8 @@ SEND_BUTTON_RE = r'button "(?:发送|Send(?:\s+message)?)"'
 NEW_CHAT_RE = r'(?:link|button) "(?:发起新对话|新对话|New chat)"'
 STOP_GENERATING_RE = r'button "(?:停止回答|停止生成|Stop response|Stop generating|Stop)"'
 ALLOW_BUTTON_RE = r'button "(?:允许|Allow)"'
+ALWAYS_ALLOW_BUTTON_RE = r'button "(?:始终允许|Always\s+allow)"'
+ALLOW_ONCE_BUTTON_RE = r'button "(?:允许一次|Allow\s+once)"'
 
 MEDIA_ATTACHMENT_EXTS = frozenset({
     ".png",
@@ -111,6 +117,40 @@ SENSITIVE_REVIEW_PHRASES_RE = re.compile(
     r"|要允许\s*Gemini\s*共享信息来完成任务吗"
     r"|allow\s+gemini\s+to\s+share\s+information"
     r"|review\s+potentially\s+sensitive)",
+    re.IGNORECASE,
+)
+TOOL_PERMISSION_PHRASES_RE = re.compile(
+    r"(?:要允许\s*Gemini\s*使用"
+    r"|在此应用上执行操作"
+    r"|allow\s+gemini\s+to\s+use"
+    r"|perform\s+actions\s+in\s+this\s+app)",
+    re.IGNORECASE,
+)
+CARD_A_FIELD_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:job[\s_]*id|attempt)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+TOOL_PERMISSION_QUESTION_PREFIX_RE = re.compile(
+    r"(?:要允许\s*Gemini\s*使用|allow\s+gemini\s+to\s+use)",
+    re.IGNORECASE,
+)
+TOOL_PERMISSION_QUESTION_STRICT_ZH_RE = re.compile(
+    r"^要允许\s*Gemini\s*使用\s*[“\"「『']([^“”\"'「」『』\r\n]+)[”\"」』']\s*吗\s*[？?]?(?:\s*[∨⌄▾▼^⌃▴▲])?$",
+    re.IGNORECASE,
+)
+TOOL_PERMISSION_QUESTION_STRICT_EN_RE = re.compile(
+    r"^Allow\s+Gemini\s+to\s+use\s+[“\"']([^“”\"'\r\n]+)[”\"']\s*\??(?:\s*[∨⌄▾▼^⌃▴▲])?$",
+    re.IGNORECASE,
+)
+TOOL_PERMISSION_QUOTED_CAND_RE = re.compile(
+    r"“([^“”\r\n]{1,80})”"
+    r'|"([^"\r\n]{1,80})"'
+    r"|「([^「」\r\n]{1,80})」"
+    r"|『([^『』\r\n]{1,80})』"
+    r"|(?:^|[\s(（])'([^'\r\n]{1,80})'(?=$|[\s.,?!;:)）？。])"
+)
+TOOL_PERMISSION_QUOTED_TOOL_RE = re.compile(
+    r"(?:要允许\s*Gemini\s*使用|allow\s+gemini\s+to\s+use)\s*[“\"「『']\s*([^”\"」』'\r\n]{1,80}?)\s*[”\"」』']",
     re.IGNORECASE,
 )
 HARD_ERROR_TEXT_RE = re.compile(
@@ -684,15 +724,26 @@ def find_model_selector(snap: str) -> str | None:
 
 
 def _is_model_selected(snap: str, want_label: str) -> bool:
-    if f"当前模式为“{want_label}”" in snap or f'当前模式为"{want_label}"' in snap:
-        return True
-    return bool(
-        re.search(
-            rf'button "[Oo]pen [Mm]ode (?:[Ss]elector|[Pp]icker)(?:(?!\bcurrent mode\b)[^"\n])*\bcurrent mode\b(?:\s+is\b|\s*:)\s*(?:["\'“]?\s*(?:gemini\s+)?(?:4\s+)?)?{re.escape(want_label)}\b',
-            snap,
-            re.IGNORECASE,
-        )
+    escaped = re.escape(want_label)
+    zh_pat = re.compile(
+        rf'当前模式为\s*[“"「『\']?\s*(?:gemini\s+)?(?:4\s+)?{escaped}(?![A-Za-z0-9])',
+        re.IGNORECASE,
     )
+    en_pat = re.compile(
+        rf'\bcurrent mode\b(?:\s+is\b|\s*:)\s*(?:["\'“]?\s*(?:gemini\s+)?(?:4\s+)?)?{escaped}\b',
+        re.IGNORECASE,
+    )
+    for line in (snap or "").splitlines():
+        m = re.search(MODEL_SELECTOR_PATTERN, line, re.IGNORECASE)
+        if not m:
+            continue
+        tail = line[m.end() :]
+        ref_cut = re.search(r'["\']\s*\[ref=', tail)
+        if ref_cut:
+            tail = tail[: ref_cut.start()]
+        if zh_pat.search(tail) or en_pat.search(tail):
+            return True
+    return False
 
 
 def _dismiss_known_popups(
@@ -840,8 +891,11 @@ def _activate_task_mode(
 
 
 def _find_model_option(text: str, want_label: str) -> str | None:
-    return find_ref(text, rf'menuitemradio "[^"]*4 {want_label}"') or find_ref(
-        text, rf'menuitemradio "[^"]*{want_label}"'
+    escaped = re.escape(want_label)
+    role_pat = r'(?:menuitemradio|menuitem|option)'
+    return (
+        find_ref(text, rf'{role_pat} "\s*(?:gemini\s+)?4\s+{escaped}(?![A-Za-z0-9])[^"]*"')
+        or find_ref(text, rf'{role_pat} "\s*(?:gemini\s+)?{escaped}(?![A-Za-z0-9])[^"]*"')
     )
 
 
@@ -1002,8 +1056,45 @@ def validate_attachment_file(raw_path: str | Path, *, job_id: str | None = None)
 
 UPLOAD_READY_DOM_EXPR = (
     "(() => {"
-    " const busy = Boolean(document.querySelector('[role=\"progressbar\"], .upload-progress, "
-    "[aria-busy=\"true\"][class*=\"upload\"], mat-progress-bar'));"
+    " const isVis = (el) => {"
+    "   if (!el) return false;"
+    "   const st = (typeof window !== 'undefined' && window.getComputedStyle) ? window.getComputedStyle(el) : null;"
+    "   if (st && (st.display === 'none' || st.visibility === 'hidden' || (st.opacity !== '' && st.opacity != null && Number(st.opacity) === 0))) return false;"
+    "   const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};"
+    "   return r.width > 0 && r.height > 0;"
+    " };"
+    " const isSidebarNode = (node) => {"
+    "   if (!node) return false;"
+    "   const tag = (node.tagName || '').toLowerCase();"
+    "   if (tag === 'bard-sidenav' || tag === 'mat-sidenav' || tag === 'side-navigation' || tag === 'side-navigation-content' || tag === 'nav') return true;"
+    "   const role = (node.getAttribute ? (node.getAttribute('role') || '') : '').toLowerCase();"
+    "   if (role === 'navigation') return true;"
+    "   const c = typeof node.className === 'string' ? node.className : (node.getAttribute ? (node.getAttribute('class') || '') : '');"
+    "   const low = c.toLowerCase();"
+    "   if (low.includes('side-navigation') || low.includes('chat-history')) return true;"
+    "   if (low.includes('sidenav') && !/sidenav-(?:container|content)/.test(low)) return true;"
+    "   return false;"
+    " };"
+    " const inSidebar = (el) => {"
+    "   for (let cur = el; cur && cur !== document.body && cur !== document.documentElement; cur = cur.parentElement) {"
+    "     if (isSidebarNode(cur)) return true;"
+    "   }"
+    "   return false;"
+    " };"
+    " const busySel = '[role=\"progressbar\"], .upload-progress, [aria-busy=\"true\"][class*=\"upload\"], mat-progress-bar, mat-progress-spinner';"
+    " const uploadCtxSel = 'uploader, uploader-file-preview, .file-preview-container, .input-area-container, .input-area, .file-upload-container, [class*=\"uploader\"], [class*=\"attachment\"], rich-textarea, form';"
+    " const exclMetaRe = /(?:sidenav(?!-(?:container|content))|side-navigation|chat-history|正在加载\\s*Gem)/i;"
+    " const uploadSemRe = /(?:upload|上传|附件)/i;"
+    " const busy = [...document.querySelectorAll(busySel)].some(el => {"
+    "   if (!isVis(el)) return false;"
+    "   const cls = typeof el.className === 'string' ? el.className : (el.getAttribute('class') || '');"
+    "   const lbl = el.getAttribute('aria-label') || '';"
+    "   const meta = cls + ' ' + lbl;"
+    "   if (exclMetaRe.test(meta)) return false;"
+    "   if (inSidebar(el)) return false;"
+    "   const inUploadCtx = Boolean(el.closest && el.closest(uploadCtxSel));"
+    "   return inUploadCtx || uploadSemRe.test(meta);"
+    " });"
     " const chipSels = ["
     "   'uploader-file-preview', '.file-preview-container',"
     "   '[class*=\"attachment-chip\"]', '[data-test-id*=\"file-preview\"]'"
@@ -1344,6 +1435,8 @@ def _reserve_job_attempt(
                     "dispatched_at": latest.get("dispatched_at"),
                 }
             )
+        latest["status"] = "queued"
+        latest["chat_url"] = None
         latest["active_attempt"] = next_attempt
         latest["attempt"] = next_attempt
         latest["attempts"] = next_attempt
@@ -1673,26 +1766,91 @@ APPROVAL_CARD_DOM_EXPR = (
     "   if (!b || b.disabled) return false;"
     "   if ((b.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return false;"
     "   const st = (typeof window !== 'undefined' && window.getComputedStyle) ? window.getComputedStyle(b) : null;"
-    "   if (st && (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0)) return false;"
+    "   if (st && (st.display === 'none' || st.visibility === 'hidden' || (st.opacity !== '' && st.opacity != null && Number(st.opacity) === 0))) return false;"
     "   const r = b.getBoundingClientRect ? b.getBoundingClientRect() : {width: 0, height: 0};"
     "   return r.width > 0 && r.height > 0;"
     " };"
     " const btnText = (b) => (b.innerText || b.textContent || b.getAttribute('aria-label') || '').trim();"
     " const isAllowBtn = (b) => /^(允许|Allow)$/i.test(btnText(b)) && isVisEn(b);"
+    " const isAlwaysAllowBtn = (b) => /^(始终允许|Always\\s+allow)$/i.test(btnText(b)) && isVisEn(b);"
+    " const isAllowOnceBtn = (b) => /^(允许一次|Allow\\s+once)$/i.test(btnText(b)) && isVisEn(b);"
     " const isDenyBtn = (b) => /^(不允许|拒绝|取消|Deny|Decline|Disallow|Reject|Cancel)$/i.test(btnText(b)) && isVisEn(b);"
     " const phraseRe = /(请审核你认为可能敏感的操作和信息|要允许\\s*Gemini\\s*共享信息来完成任务吗|Allow\\s+Gemini\\s+to\\s+share\\s+information|Review\\s+potentially\\s+sensitive)/i;"
+    " const cardAMarkerRe = /(请审核你认为可能敏感的操作和信息|要允许\\s*Gemini\\s*共享信息来完成任务吗|Allow\\s+Gemini\\s+to\\s+share\\s+information|Review\\s+potentially\\s+sensitive|(?<![A-Za-z0-9_])job[\\s_]*id(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])attempt(?![A-Za-z0-9_]))/i;"
+    " const toolPermRe = /(要允许\\s*Gemini\\s*使用|在此应用上执行操作|Allow\\s+Gemini\\s+to\\s+use|perform\\s+actions\\s+in\\s+this\\s+app)/i;"
+    " const toolQuestionPrefixRe = /(?:要允许\\s*Gemini\\s*使用|Allow\\s+Gemini\\s+to\\s+use)/i;"
+    " const toolQuestionStrictZhRe = /^要允许\\s*Gemini\\s*使用\\s*[“\"「『']([^“”\"'「」『』\\r\\n]+)[”\"」』']\\s*吗\\s*[？?]?(?:\\s*[∨⌄▾▼^⌃▴▲])?$/i;"
+    " const toolQuestionStrictEnRe = /^Allow\\s+Gemini\\s+to\\s+use\\s+[“\"']([^“”\"'\\r\\n]+)[”\"']\\s*\\??(?:\\s*[∨⌄▾▼^⌃▴▲])?$/i;"
+    " const connectorExactRe = /^Orca Local Worktree Bridge$/i;"
+    " const quotedCandRe = /“([^“”\\r\\n]{1,80})”|\"([^\"\\r\\n]{1,80})\"|「([^「」\\r\\n]{1,80})」|『([^『』\\r\\n]{1,80})』|(?:^|[\\s(（])'([^'\\r\\n]{1,80})'(?=$|[\\s.,?!;:)）？。])/g;"
+    " const normTool = (s) => String(s || '').replace(/[^A-Za-z0-9_\\-\\s]/g, '').trim().toLowerCase().replace(/[\\s\\-]+/g, '_');"
+    " const bridgeTools = ["
+    "   ['claim_job', /(?<![A-Za-z0-9_])claim[\\s_]+job(?![A-Za-z0-9_])/i],"
+    "   ['list_files', /(?<![A-Za-z0-9_])list[\\s_]+files(?![A-Za-z0-9_])/i],"
+    "   ['read_files', /(?<![A-Za-z0-9_])read[\\s_]+files(?![A-Za-z0-9_])/i],"
+    "   ['grep_files', /(?<![A-Za-z0-9_])grep[\\s_]+files(?![A-Za-z0-9_])/i],"
+    "   ['write_file', /(?<![A-Za-z0-9_])write[\\s_]+file(?![A-Za-z0-9_])/i],"
+    "   ['edit_file', /(?<![A-Za-z0-9_])edit[\\s_]+file(?![A-Za-z0-9_])/i],"
+    "   ['run_command', /(?<![A-Za-z0-9_])run[\\s_]+command(?![A-Za-z0-9_])/i],"
+    "   ['submit_done', /(?<![A-Za-z0-9_])submit[\\s_]+done(?![A-Za-z0-9_])/i]"
+    " ];"
+    " const bridgeToolNames = new Set(bridgeTools.map(x => x[0]));"
     " const footerNoiseRe = /(正在等待你输入|Waiting\\s+for\\s+(?:your\\s+)?input|请审核你认为可能敏感的操作和信息|Review\\s+potentially\\s+sensitive)/ig;"
     " const explicitCardSel = '[role=\"dialog\"], [role=\"alertdialog\"], .v2-body-content, .confirmation-card, .approval-card, .permission-card, .tool-confirmation, [data-test-id*=\"confirm\"], [data-test-id*=\"approval\"], [data-test-id*=\"permission\"], mat-dialog-container, mat-card';"
     " const threadBoundarySel = 'main, chat-window, infinite-scroller, [role=\"log\"], [role=\"feed\"], .chat-history, .conversation-container, .chat-thread';"
     " const turnBlockSels = ['model-response', 'user-query', 'message-content', '[data-turn-id]', '[data-message-id]', '.conversation-turn', '.response-container', 'article'];"
-    " const crossesTurnBoundary = (el) => {"
+    " const turnBlockSelAll = turnBlockSels.join(',');"
+    " const convoTurnSel = 'user-query, model-response, .conversation-turn, [data-turn-id]';"
+    " const isNodeAfter = (a, b) => {"
+    "   if (!a || !b || a === b) return false;"
+    "   if (typeof a.compareDocumentPosition === 'function') {"
+    "     const pos = a.compareDocumentPosition(b);"
+    "     return Boolean((pos & 4) && !(pos & 16));"
+    "   }"
+    "   const all = [...document.querySelectorAll('*')];"
+    "   const ia = all.indexOf(a);"
+    "   const ib = all.indexOf(b);"
+    "   return ia !== -1 && ib !== -1 && ib > ia && !(a.contains && a.contains(b));"
+    " };"
+    " const isStaleCard = (card) => {"
+    "   const turns = [...document.querySelectorAll(convoTurnSel)];"
+    "   if (!turns.length) return false;"
+    "   for (const t of turns) {"
+    "     if (t === card) continue;"
+    "     if (t.contains && t.contains(card)) continue;"
+    "     if (card.contains && card.contains(t)) continue;"
+    "     if (isNodeAfter(card, t)) return true;"
+    "   }"
+    "   return false;"
+    " };"
+    " const crossesTurnBoundary = (el, kind, btn, isClimb) => {"
     "   if (!el || el === document.body || el === document.documentElement) return true;"
     "   if (el.matches && el.matches(threadBoundarySel)) return true;"
-    "   for (const sel of turnBlockSels) {"
-    "     if (el.querySelectorAll && el.querySelectorAll(sel).length > 1) return true;"
+    "   const rawTurns = el.querySelectorAll ? [...el.querySelectorAll(turnBlockSelAll)] : [];"
+    "   if (isClimb && rawTurns.length > 0) return true;"
+    "   const topTurns = rawTurns.filter(n => !rawTurns.some(o => o !== n && o.contains && o.contains(n)));"
+    "   if (topTurns.length > 1) return true;"
+    "   if (topTurns.length === 1) {"
+    "     const tb = topTurns[0];"
+    "     if (btn && (!tb.contains || !tb.contains(btn))) return true;"
+    "     const tbTxt = (tb.innerText || tb.textContent || '').trim();"
+    "     const elTxt = (el.innerText || el.textContent || '').trim();"
+    "     if (elTxt.length > tbTxt.length) return true;"
+    "     if (el.children) {"
+    "       for (const ch of el.children) {"
+    "         if (ch !== tb && (!ch.contains || !ch.contains(tb))) return true;"
+    "       }"
+    "     }"
     "   }"
+    "   if (kind === 'tool_permission' && el.querySelectorAll && el.querySelectorAll('user-query').length > 0) return true;"
     "   const allBtns = el.querySelectorAll ? [...el.querySelectorAll('button, [role=\"button\"]')] : [];"
-    "   if (allBtns.filter(isAllowBtn).length !== 1) return true;"
+    "   if (kind === 'sensitive_review') {"
+    "     if (allBtns.filter(isAllowBtn).length !== 1) return true;"
+    "     if (allBtns.filter(isAlwaysAllowBtn).length > 0 || allBtns.filter(isAllowOnceBtn).length > 0) return true;"
+    "   } else {"
+    "     if (allBtns.filter(isAllowBtn).length > 0) return true;"
+    "     if (allBtns.filter(isAlwaysAllowBtn).length > 1 || allBtns.filter(isAllowOnceBtn).length > 1) return true;"
+    "   }"
     "   if (allBtns.filter(isDenyBtn).length > 1) return true;"
     "   return false;"
     " };"
@@ -1706,39 +1864,143 @@ APPROVAL_CARD_DOM_EXPR = (
     "   }"
     "   return raw.replace(footerNoiseRe, ' ').replace(/\\s+/g, ' ').trim();"
     " };"
-    " const btns = [...document.querySelectorAll('button, [role=\"button\"]')].filter(isAllowBtn);"
-    " if (btns.length === 0) return JSON.stringify({button_count: 0, ambiguous: false, card_found: false});"
-    " if (btns.length > 1) return JSON.stringify({button_count: btns.length, ambiguous: true, card_found: false});"
-    " const btn = btns[0];"
+    " const tagAndReturn = (btn, card, kind, extra) => {"
+    "   const tok = 'gww-approve-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);"
+    "   for (const old of document.querySelectorAll('[data-gww-approve-target]')) {"
+    "     old.removeAttribute('data-gww-approve-target');"
+    "   }"
+    "   btn.setAttribute('data-gww-approve-target', tok);"
+    "   return JSON.stringify(Object.assign({"
+    "     button_count: 1,"
+    "     ambiguous: false,"
+    "     card_found: true,"
+    "     card_kind: kind,"
+    "     button_label: btnText(btn),"
+    "     card_text: (card.innerText || card.textContent || '').trim().slice(0, 4000),"
+    "     button_selector: '[data-gww-approve-target=\"' + tok + '\"]'"
+    "   }, extra || {}));"
+    " };"
+    " const allPageBtns = [...document.querySelectorAll('button, [role=\"button\"]')];"
+    " const allowBtns = allPageBtns.filter(isAllowBtn);"
+    " const alwaysBtns = allPageBtns.filter(isAlwaysAllowBtn);"
+    " const onceBtns = allPageBtns.filter(isAllowOnceBtn);"
+    " const hasA = allowBtns.length > 0;"
+    " const hasB = alwaysBtns.length > 0 || onceBtns.length > 0;"
+    " if (!hasA && !hasB) return JSON.stringify({button_count: 0, ambiguous: false, card_found: false});"
+    " if (hasA && hasB) return JSON.stringify({button_count: allowBtns.length + Math.max(alwaysBtns.length, onceBtns.length), ambiguous: true, card_found: false});"
+    " if (hasA) {"
+    "   if (allowBtns.length > 1) return JSON.stringify({button_count: allowBtns.length, ambiguous: true, card_found: false});"
+    "   const btn = allowBtns[0];"
+    "   let card = null;"
+    "   const explicit = btn.closest ? btn.closest(explicitCardSel) : null;"
+    "   if (explicit) {"
+    "     if (!crossesTurnBoundary(explicit, 'sensitive_review', btn, false)) {"
+    "       const txt = (explicit.innerText || explicit.textContent || '').trim();"
+    "       if (txt.length >= 40 && txt.length <= 4000 && phraseRe.test(txt)) card = explicit;"
+    "     }"
+    "   } else {"
+    "     let el = btn.parentElement;"
+    "     for (let i = 0; i < 5 && el; i++, el = el.parentElement) {"
+    "       if (crossesTurnBoundary(el, 'sensitive_review', btn, true)) break;"
+    "       const txt = (el.innerText || el.textContent || '').trim();"
+    "       if (txt.length >= 40 && txt.length <= 4000 && phraseRe.test(txt)) { card = el; break; }"
+    "       if (nonButtonOwnedText(el).length >= 8) break;"
+    "     }"
+    "   }"
+    "   if (!card) return JSON.stringify({button_count: 1, ambiguous: false, card_found: false, card_kind: 'sensitive_review'});"
+    "   if (isStaleCard(card)) return JSON.stringify({button_count: 1, ambiguous: false, card_found: false, card_kind: 'sensitive_review', stale_card: true, reject_reason: 'stale_card'});"
+    "   return tagAndReturn(btn, card, 'sensitive_review');"
+    " }"
+    " if (alwaysBtns.length > 1 || onceBtns.length > 1) {"
+    "   return JSON.stringify({button_count: Math.max(alwaysBtns.length, onceBtns.length), ambiguous: true, card_found: false, card_kind: 'tool_permission'});"
+    " }"
+    " const btn = alwaysBtns.length === 1 ? alwaysBtns[0] : onceBtns[0];"
     " let card = null;"
     " const explicit = btn.closest ? btn.closest(explicitCardSel) : null;"
     " if (explicit) {"
-    "   if (!crossesTurnBoundary(explicit)) {"
+    "   if (!crossesTurnBoundary(explicit, 'tool_permission', btn, false)) {"
     "     const txt = (explicit.innerText || explicit.textContent || '').trim();"
-    "     if (txt.length >= 40 && txt.length <= 4000 && phraseRe.test(txt)) card = explicit;"
+    "     if (txt.length >= 25 && txt.length <= 4000 && toolPermRe.test(txt)) card = explicit;"
     "   }"
     " } else {"
     "   let el = btn.parentElement;"
     "   for (let i = 0; i < 5 && el; i++, el = el.parentElement) {"
-    "     if (crossesTurnBoundary(el)) break;"
+    "     if (crossesTurnBoundary(el, 'tool_permission', btn, true)) break;"
     "     const txt = (el.innerText || el.textContent || '').trim();"
-    "     if (txt.length >= 40 && txt.length <= 4000 && phraseRe.test(txt)) { card = el; break; }"
+    "     if (txt.length >= 25 && txt.length <= 4000 && toolPermRe.test(txt)) {"
+    "       const linesEl = txt.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);"
+    "       if (linesEl.length && connectorExactRe.test(linesEl[0])) { card = el; break; }"
+    "       const mPhrase = toolPermRe.exec(txt);"
+    "       const preTxt = mPhrase ? txt.slice(0, mPhrase.index).trim() : '';"
+    "       const parent = el.parentElement;"
+    "       const elIsTurn = Boolean(el.matches && el.matches(turnBlockSelAll));"
+    "       const parentIsTurn = Boolean(parent && parent.matches && parent.matches(turnBlockSelAll));"
+    "       if (!preTxt && !elIsTurn && !parentIsTurn && parent && !crossesTurnBoundary(parent, 'tool_permission', btn, true)) {"
+    "         const pTxt = (parent.innerText || parent.textContent || '').trim();"
+    "         const extraHead = pTxt.length > txt.length ? pTxt.replace(txt, '').trim() : '';"
+    "         if (pTxt.length <= 4000 && extraHead.length <= 80 && connectorExactRe.test(extraHead)) {"
+    "           card = parent;"
+    "           break;"
+    "         }"
+    "       }"
+    "       card = el;"
+    "       break;"
+    "     }"
     "     if (nonButtonOwnedText(el).length >= 8) break;"
     "   }"
     " }"
-    " if (!card) return JSON.stringify({button_count: 1, ambiguous: false, card_found: false});"
-    " const tok = 'gww-approve-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);"
-    " for (const old of document.querySelectorAll('[data-gww-approve-target]')) {"
-    "   old.removeAttribute('data-gww-approve-target');"
+    " if (!card) return JSON.stringify({button_count: 1, ambiguous: false, card_found: false, card_kind: 'tool_permission', reject_reason: 'approval_card_not_found'});"
+    " if (alwaysBtns.length === 1 && onceBtns.length === 1 && (!card.contains || !card.contains(onceBtns[0]))) {"
+    "   return JSON.stringify({button_count: 2, ambiguous: true, card_found: false, card_kind: 'tool_permission'});"
     " }"
-    " btn.setAttribute('data-gww-approve-target', tok);"
-    " return JSON.stringify({"
-    "   button_count: 1,"
-    "   ambiguous: false,"
-    "   card_found: true,"
-    "   card_text: (card.innerText || card.textContent || '').trim().slice(0, 4000),"
-    "   button_selector: '[data-gww-approve-target=\"' + tok + '\"]'"
-    " });"
+    " if (isStaleCard(card)) {"
+    "   return JSON.stringify({button_count: 1, ambiguous: false, card_found: false, card_kind: 'tool_permission', stale_card: true, reject_reason: 'stale_card'});"
+    " }"
+    " const cardTxt = (card.innerText || card.textContent || '').trim();"
+    " if (cardAMarkerRe.test(cardTxt)) {"
+    "   return JSON.stringify({button_count: 1, ambiguous: false, card_found: false, card_kind: 'tool_permission', reject_reason: 'card_a_markers_in_tool_permission'});"
+    " }"
+    " const cardLines = cardTxt.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);"
+    " const firstLine = cardLines.length ? cardLines[0] : '';"
+    " if (!connectorExactRe.test(firstLine)) {"
+    "   return JSON.stringify({button_count: 1, ambiguous: false, card_found: false, card_kind: 'tool_permission', reject_reason: 'connector_mismatch'});"
+    " }"
+    " const qLines = cardLines.filter(ln => toolQuestionPrefixRe.test(ln));"
+    " if (qLines.length === 0) {"
+    "   return JSON.stringify({button_count: 1, ambiguous: false, card_found: false, card_kind: 'tool_permission', reject_reason: 'missing_tool_permission_question'});"
+    " }"
+    " if (qLines.length > 1) {"
+    "   return JSON.stringify({button_count: 1, ambiguous: false, card_found: false, card_kind: 'tool_permission', reject_reason: 'multiple_tool_questions'});"
+    " }"
+    " const qMatch = toolQuestionStrictZhRe.exec(qLines[0]) || toolQuestionStrictEnRe.exec(qLines[0]);"
+    " if (!qMatch || !qMatch[1]) {"
+    "   return JSON.stringify({button_count: 1, ambiguous: false, card_found: false, card_kind: 'tool_permission', reject_reason: 'invalid_tool_question_format'});"
+    " }"
+    " const qNorm = normTool(qMatch[1]);"
+    " if (!bridgeToolNames.has(qNorm)) {"
+    "   return JSON.stringify({button_count: 1, ambiguous: false, card_found: false, card_kind: 'tool_permission', reject_reason: 'tool_not_whitelisted:' + qMatch[1].trim()});"
+    " }"
+    " quotedCandRe.lastIndex = 0;"
+    " let qcm;"
+    " while ((qcm = quotedCandRe.exec(cardTxt)) !== null) {"
+    "   const rawCand = (qcm[1] || qcm[2] || qcm[3] || qcm[4] || qcm[5] || '').trim();"
+    "   if (!rawCand) continue;"
+    "   const cNorm = normTool(rawCand);"
+    "   if (!bridgeToolNames.has(cNorm)) {"
+    "     return JSON.stringify({button_count: 1, ambiguous: false, card_found: false, card_kind: 'tool_permission', reject_reason: 'tool_not_whitelisted:' + rawCand});"
+    "   }"
+    "   if (cNorm !== qNorm) {"
+    "     return JSON.stringify({button_count: 1, ambiguous: false, card_found: false, card_kind: 'tool_permission', reject_reason: 'multiple_tools_in_card:' + [qNorm, cNorm].sort().join(',')});"
+    "   }"
+    " }"
+    " const matchedTools = bridgeTools.filter(pair => pair[1].test(cardTxt)).map(pair => pair[0]);"
+    " if (matchedTools.length === 0) {"
+    "   return JSON.stringify({button_count: 1, ambiguous: false, card_found: false, card_kind: 'tool_permission', reject_reason: 'tool_not_whitelisted'});"
+    " }"
+    " if (matchedTools.length > 1 || matchedTools[0] !== qNorm) {"
+    "   return JSON.stringify({button_count: 1, ambiguous: false, card_found: false, card_kind: 'tool_permission', reject_reason: 'multiple_tools_in_card:' + [...new Set(matchedTools.concat([qNorm]))].sort().join(',')});"
+    " }"
+    " return tagAndReturn(btn, card, 'tool_permission', {tool: qNorm});"
     "})()"
 )
 LAST_ASSISTANT_TURN_DOM_EXPR = (
@@ -1797,6 +2059,67 @@ GENERATING_STATE_DOM_EXPR = (
     "))"
 )
 PAGE_BODY_TEXT_DOM_EXPR = "(document.body && document.body.innerText) ? document.body.innerText.slice(-12000) : ''"
+RESCUE_POLL_STATE_DOM_EXPR = (
+    "(() => {"
+    " const pageText = (document.body && document.body.innerText) ? document.body.innerText.slice(-12000) : '';"
+    " const errSels = ["
+    "   '[role=\"alert\"]', '[role=\"alertdialog\"]', '.error-banner', '.rate-limit-banner',"
+    "   '.quota-error', 'mat-snack-bar-container', '.mat-mdc-snack-bar-container',"
+    "   'message-error', '.model-response-error', '[data-test-id*=\"error\"]', '[data-testid*=\"error\"]'"
+    " ];"
+    " const seen = new Set();"
+    " const errParts = [];"
+    " for (const el of document.querySelectorAll(errSels.join(','))) {"
+    "   if (seen.has(el)) continue;"
+    "   seen.add(el);"
+    "   const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 1, height: 1};"
+    "   if (r.width <= 0 || r.height <= 0) continue;"
+    "   const t = (el.innerText || el.textContent || '').trim();"
+    "   if (t) errParts.push(t.slice(0, 600));"
+    " }"
+    " const platformErrText = errParts.join('\\n').slice(0, 4000);"
+    " const isVis = (el) => {"
+    "   if (!el) return false;"
+    "   const st = (typeof window !== 'undefined' && window.getComputedStyle) ? window.getComputedStyle(el) : null;"
+    "   if (st && (st.display === 'none' || st.visibility === 'hidden' || (st.opacity !== '' && st.opacity != null && Number(st.opacity) === 0))) return false;"
+    "   const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};"
+    "   return r.width > 0 && r.height > 0;"
+    " };"
+    " const isSidebarNode = (node) => {"
+    "   if (!node) return false;"
+    "   const tag = (node.tagName || '').toLowerCase();"
+    "   if (tag === 'bard-sidenav' || tag === 'mat-sidenav' || tag === 'side-navigation' || tag === 'side-navigation-content' || tag === 'nav') return true;"
+    "   const role = (node.getAttribute ? (node.getAttribute('role') || '') : '').toLowerCase();"
+    "   if (role === 'navigation') return true;"
+    "   const c = typeof node.className === 'string' ? node.className : (node.getAttribute ? (node.getAttribute('class') || '') : '');"
+    "   const low = c.toLowerCase();"
+    "   if (low.includes('side-navigation')) return true;"
+    "   if (low.includes('sidenav') && !/sidenav-(?:container|content)/.test(low)) return true;"
+    "   return false;"
+    " };"
+    " const inSidebar = (el) => {"
+    "   for (let cur = el; cur && cur !== document.body && cur !== document.documentElement; cur = cur.parentElement) {"
+    "     if (isSidebarNode(cur)) return true;"
+    "   }"
+    "   return false;"
+    " };"
+    " const genSel = '[aria-busy=\"true\"], [role=\"progressbar\"], mat-progress-bar, .response-streaming, .thinking-spinner';"
+    " const exclMetaRe = /(?:sidenav(?!-(?:container|content))|side-navigation|正在加载\\s*Gem)/i;"
+    " const domGenerating = [...document.querySelectorAll(genSel)].some(el => {"
+    "   if (!isVis(el)) return false;"
+    "   const cls = typeof el.className === 'string' ? el.className : (el.getAttribute('class') || '');"
+    "   const lbl = el.getAttribute('aria-label') || '';"
+    "   if (exclMetaRe.test(cls + ' ' + lbl)) return false;"
+    "   if (inSidebar(el)) return false;"
+    "   return true;"
+    " });"
+    " return JSON.stringify({"
+    "   page_text: pageText,"
+    "   platform_err_text: platformErrText,"
+    "   dom_generating: domGenerating"
+    " });"
+    "})()"
+)
 ACCOUNT_URL_SEG_RE = re.compile(r"/u/(\d+)/")
 AWAITING_HUMAN_INPUT_RE = re.compile(
     r"(?:正在等待你输入|waiting\s+for\s+(?:your\s+)?input"
@@ -1916,6 +2239,90 @@ def _find_enabled_allow_refs(snapshot_text: str) -> list[str]:
     return refs
 
 
+def _find_enabled_tool_perm_refs(snapshot_text: str) -> tuple[list[str], list[str]]:
+    always_refs: list[str] = []
+    once_refs: list[str] = []
+    for line in (snapshot_text or "").splitlines():
+        if re.search(r"\bdisabled\b", line, re.IGNORECASE):
+            continue
+        if re.search(ALWAYS_ALLOW_BUTTON_RE, line, re.IGNORECASE):
+            match = REF_RE.search(line)
+            if match:
+                ref = "@" + match.group(1)
+                if ref not in always_refs:
+                    always_refs.append(ref)
+        elif re.search(ALLOW_ONCE_BUTTON_RE, line, re.IGNORECASE):
+            match = REF_RE.search(line)
+            if match:
+                ref = "@" + match.group(1)
+                if ref not in once_refs:
+                    once_refs.append(ref)
+    return always_refs, once_refs
+
+
+def verify_tool_permission_dialog(
+    card_text: str,
+    *,
+    connector_name: str = bridge_server.DEFAULT_BRIDGE_APP_NAME,
+) -> tuple[bool, str, str | None]:
+    """Strictly verify a single bridge tool-level re-authorization card (e.g. [始终允许]/[允许一次]).
+
+    Fail-closed:
+      1. Refuses any Card A markers (`SENSITIVE_REVIEW_PHRASES_RE`, `Job id`, `Attempt`) — never downgrades A->B;
+      2. Requires the FIRST non-empty standalone line to exactly match `connector_name` (no prefixes/suffixes);
+      3. Requires strictly 1 full-line single-tool permission question (ZH/EN);
+      4. Requires every quoted candidate and all whitelisted tool mentions in the card to equal that 1 tool.
+    """
+    expected_conn = (connector_name or bridge_server.DEFAULT_BRIDGE_APP_NAME).strip()
+    if not card_text:
+        return False, "missing_tool_permission_phrase", None
+    if SENSITIVE_REVIEW_PHRASES_RE.search(card_text) or CARD_A_FIELD_RE.search(card_text):
+        return False, "card_a_markers_in_tool_permission", None
+
+    lines = [ln.strip() for ln in card_text.splitlines() if ln.strip()]
+    first_line = lines[0] if lines else ""
+    if not expected_conn or not re.fullmatch(re.escape(expected_conn), first_line, re.IGNORECASE):
+        return False, "connector_mismatch", None
+
+    q_lines = [ln for ln in lines if TOOL_PERMISSION_QUESTION_PREFIX_RE.search(ln)]
+    if not q_lines:
+        return False, "missing_tool_permission_question", None
+    if len(q_lines) > 1:
+        return False, "multiple_tool_questions", None
+
+    q_match = TOOL_PERMISSION_QUESTION_STRICT_ZH_RE.match(
+        q_lines[0]
+    ) or TOOL_PERMISSION_QUESTION_STRICT_EN_RE.match(q_lines[0])
+    if not q_match:
+        return False, "invalid_tool_question_format", None
+
+    raw_q_tool = q_match.group(1).strip()
+    q_norm = _normalize_bridge_tool_name(raw_q_tool)
+    if q_norm not in ALLOWED_RESCUE_BRIDGE_TOOLS:
+        return False, f"tool_not_whitelisted:{raw_q_tool}", None
+
+    for m in TOOL_PERMISSION_QUOTED_CAND_RE.finditer(card_text):
+        raw_cand = next((g for g in m.groups() if g), "").strip()
+        if not raw_cand:
+            continue
+        c_norm = _normalize_bridge_tool_name(raw_cand)
+        if c_norm not in ALLOWED_RESCUE_BRIDGE_TOOLS:
+            return False, f"tool_not_whitelisted:{raw_cand}", None
+        if c_norm != q_norm:
+            return False, f"multiple_tools_in_card:{sorted({q_norm, c_norm})}", None
+
+    all_matched_tools = _find_all_whitelisted_tools_in_text(card_text)
+    if not all_matched_tools:
+        return False, "tool_not_whitelisted", None
+    if all_matched_tools != {q_norm}:
+        return (
+            False,
+            f"multiple_tools_in_card:{sorted(all_matched_tools | {q_norm})}",
+            None,
+        )
+    return True, "verified_tool_permission", q_norm
+
+
 def verify_sensitive_approval_dialog(
     card_text: str,
     job_id: str,
@@ -2018,6 +2425,14 @@ def _inspect_approval_card_dom(runner: OrcaRunner, page_id: str) -> dict[str, An
     return None
 
 
+def _extract_snap_alert_lines(interactive_snap: str) -> list[str]:
+    return [
+        line.strip()
+        for line in (interactive_snap or "").splitlines()
+        if re.match(r"^\s*(?:-\s*)?alert(?:dialog)?\b", line, re.IGNORECASE)
+    ]
+
+
 def _collect_platform_error_text(
     runner: OrcaRunner, page_id: str, interactive_snap: str
 ) -> str:
@@ -2026,10 +2441,70 @@ def _collect_platform_error_text(
     dom_err = _eval_string_or_none(runner, page_id, PLATFORM_ERROR_DOM_EXPR)
     if dom_err:
         parts.append(dom_err)
-    for line in (interactive_snap or "").splitlines():
-        if re.match(r"^\s*(?:-\s*)?alert(?:dialog)?\b", line, re.IGNORECASE):
-            parts.append(line.strip())
+    parts.extend(_extract_snap_alert_lines(interactive_snap))
     return "\n".join(parts).strip()
+
+
+def _poll_rescue_page_state(
+    runner: OrcaRunner, page_id: str, interactive_snap: str
+) -> tuple[str, str, bool | None]:
+    """Fetch (page_text, platform_err_text, dom_generating) in one eval, falling back for legacy stubs."""
+    raw = _eval_raw_or_none(runner, page_id, RESCUE_POLL_STATE_DOM_EXPR)
+    parsed: dict[str, Any] | None = None
+    if isinstance(raw, dict):
+        parsed = raw
+    elif isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                obj = json.loads(stripped)
+                if isinstance(obj, dict):
+                    parsed = obj
+            except ValueError:
+                parsed = None
+
+    if parsed is not None and (
+        "page_text" in parsed or "platform_err_text" in parsed or "dom_generating" in parsed
+    ):
+        page_text = str(parsed.get("page_text") or "")
+        parts: list[str] = []
+        dom_err = str(parsed.get("platform_err_text") or "").strip()
+        if dom_err:
+            parts.append(dom_err)
+        parts.extend(_extract_snap_alert_lines(interactive_snap))
+        platform_err_text = "\n".join(parts).strip()
+        raw_gen = parsed.get("dom_generating")
+        dom_generating: bool | None = raw_gen if isinstance(raw_gen, bool) else None
+        return page_text, platform_err_text, dom_generating
+
+    eval_text = _eval_string_or_none(runner, page_id, PAGE_BODY_TEXT_DOM_EXPR)
+    page_text = eval_text if eval_text is not None else ""
+    platform_err_text = _collect_platform_error_text(runner, page_id, interactive_snap)
+    return page_text, platform_err_text, None
+
+
+def _call_with_supported_kwargs(
+    fn: Callable[..., Any], *args: Any, **kwargs: Any
+) -> Any:
+    """Invoke `fn` passing only keyword arguments accepted by its signature."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, **kwargs)
+    supported = {
+        k: v
+        for k, v in kwargs.items()
+        if k in params
+        and params[k].kind
+        in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+    return fn(*args, **supported)
 
 
 def _pre_action_recheck(
@@ -2038,6 +2513,7 @@ def _pre_action_recheck(
     *,
     expected_attempt: int,
     now_fn: Callable[[], float],
+    allow_dispatched: bool = False,
 ) -> dict[str, Any] | None:
     """Re-verify fresh on-disk job state, attempt, DONE.json, and active commands right before acting."""
     active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn)
@@ -2059,7 +2535,8 @@ def _pre_action_recheck(
                 save_job_record(state_dir, cur)
         return {"job_id": job_id, "action": "already_done", "status": "done"}
     cur_status = str(latest.get("status") or "").lower()
-    if cur_status != "running":
+    allowed_statuses = ("running", "dispatched") if allow_dispatched else ("running",)
+    if cur_status not in allowed_statuses:
         return {"job_id": job_id, "action": "skipped_not_running", "status": cur_status}
     cur_attempt = int(latest.get("active_attempt", latest.get("attempt", 1)) or 1)
     if cur_attempt != int(expected_attempt):
@@ -2073,6 +2550,44 @@ def _pre_action_recheck(
     return None
 
 
+def _is_rescue_eligible_status(
+    job: dict[str, Any], state_dir: Path | str
+) -> tuple[bool, bool]:
+    """Return `(eligible, approval_only)` for rescue inspection.
+
+    `running` bridge jobs get full 4-branch rescue; `dispatched` bridge jobs with a valid
+    `chat_url` and 0 calls on the active attempt get approval-dialog-only rescue so a
+    first-call `claim_job` permission card can be unblocked without nudging or reaping.
+    """
+    backend = str(job.get("backend") or "bridge").lower()
+    if backend != "bridge":
+        return False, False
+    status = str(job.get("status") or "").lower()
+    if status == "running":
+        return True, False
+    if status == "dispatched":
+        chat_url = str(job.get("chat_url") or "").strip()
+        if not chat_url or not CHAT_URL_RE.search(chat_url):
+            return False, False
+        jid = str(job.get("job_id") or "")
+        active_attempt = int(job.get("active_attempt", job.get("attempt", 1)) or 1)
+        calls_count = count_bridge_calls(
+            state_dir, jid, attempt=active_attempt if active_attempt > 0 else None
+        )
+        if calls_count <= int(job.get("baseline_calls", 0)):
+            return True, True
+    return False, False
+
+
+def _rescue_priority_key(idle_age: float, job: dict[str, Any]) -> tuple[float, float, str]:
+    """Fair rotation order: never-checked (0.0) first, then least-recently checked, then oldest idle."""
+    return (
+        float(job.get("last_rescue_check_at") or 0.0),
+        -float(idle_age),
+        str(job.get("job_id") or ""),
+    )
+
+
 def _job_idle_age_sec(
     job: dict[str, Any], state_dir: Path | str, *, now: float
 ) -> tuple[float | None, dict[str, Any] | None]:
@@ -2083,11 +2598,16 @@ def _job_idle_age_sec(
     )
     if last_call is None:
         last_call = read_last_bridge_call(state_dir, jid)
-    if last_call and isinstance(last_call.get("epoch"), (int, float)):
-        return max(0.0, now - float(last_call["epoch"])), last_call
     dispatched_at = job.get("dispatched_at")
-    if isinstance(dispatched_at, (int, float)) and dispatched_at > 0:
-        return max(0.0, now - float(dispatched_at)), None
+    disp_ts = (
+        float(dispatched_at)
+        if isinstance(dispatched_at, (int, float)) and dispatched_at > 0
+        else 0.0
+    )
+    if last_call and isinstance(last_call.get("epoch"), (int, float)):
+        return max(0.0, now - max(float(last_call["epoch"]), disp_ts)), last_call
+    if disp_ts > 0:
+        return max(0.0, now - disp_ts), None
     return None, None
 
 
@@ -2107,15 +2627,14 @@ def find_rescue_candidates(
     else:
         jobs = load_all_jobs(state_dir)
 
-    candidates: list[dict[str, Any]] = []
-    check_cooldown = min(45.0, max(5.0, float(idle_sec) * 0.5))
+    candidates: list[tuple[float, dict[str, Any]]] = []
+    check_cooldown = min(120.0, max(15.0, float(idle_sec) * 0.6))
     for job in jobs:
         jid = str(job.get("job_id") or "")
-        status = str(job.get("status") or "").lower()
-        backend = str(job.get("backend") or "bridge").lower()
-        if backend != "bridge" or status != "running":
+        eligible_status, _approval_only = _is_rescue_eligible_status(job, state_dir)
+        if not eligible_status:
             continue
-        if not job.get("chat_url"):
+        if not str(job.get("chat_url") or "").strip():
             continue
         if read_verified_done(job) is not None:
             continue
@@ -2131,8 +2650,9 @@ def find_rescue_candidates(
             last_check = float(job.get("last_rescue_check_at") or 0.0)
             if last_check > 0.0 and (now - last_check) < check_cooldown:
                 continue
-        candidates.append(job)
-    return candidates
+        candidates.append((idle_age, job))
+    candidates.sort(key=lambda pair: _rescue_priority_key(pair[0], pair[1]))
+    return [job for _, job in candidates]
 
 
 def _inspect_and_rescue_one_locked(
@@ -2147,6 +2667,7 @@ def _inspect_and_rescue_one_locked(
     sleep_fn: Callable[[float], None],
     now_fn: Callable[[], float],
     lock_timeout_sec: float = DEFAULT_BROWSER_UI_LOCK_TIMEOUT_SEC,
+    skip_on_lock_busy: bool = False,
 ) -> dict[str, Any]:
     """Inspect one idle running job's chat_url in a fresh tab, holding BrowserUILock only for UI work."""
     jid = job["job_id"]
@@ -2154,8 +2675,10 @@ def _inspect_and_rescue_one_locked(
 
     # Pre-check fresh state & active commands BEFORE acquiring BrowserUILock (never hold job_lock here).
     fresh = load_job_record(state_dir, jid)
-    if str(fresh.get("status") or "").lower() != "running":
+    eligible_status, approval_only = _is_rescue_eligible_status(fresh, state_dir)
+    if not eligible_status:
         return {"job_id": jid, "action": "skipped_not_running", "status": fresh.get("status")}
+    fresh_status = str(fresh.get("status") or "running")
     if read_verified_done(fresh) is not None:
         with bridge_server.job_lock(state_dir, jid):
             cur = load_job_record(state_dir, jid)
@@ -2171,7 +2694,7 @@ def _inspect_and_rescue_one_locked(
             "job_id": jid,
             "action": "skipped_active_commands",
             "active_cmds_count": active_cmds[jid],
-            "status": "running",
+            "status": fresh_status,
         }
 
     idle_age, _ = _job_idle_age_sec(fresh, state_dir, now=now)
@@ -2180,19 +2703,28 @@ def _inspect_and_rescue_one_locked(
             "job_id": jid,
             "action": "skipped_not_idle",
             "idle_age_sec": round(idle_age, 1) if idle_age is not None else None,
-            "status": "running",
+            "status": fresh_status,
         }
 
     chat_url = str(fresh.get("chat_url") or "").strip()
     if not chat_url:
-        return {"job_id": jid, "action": "skipped_no_chat_url", "status": "running"}
+        return {"job_id": jid, "action": "skipped_no_chat_url", "status": fresh_status}
 
-    with BrowserUILock(state_dir, timeout_sec=lock_timeout_sec):
+    ui_lock = BrowserUILock(state_dir, timeout_sec=lock_timeout_sec)
+    try:
+        ui_lock.acquire()
+    except TimeoutError:
+        if skip_on_lock_busy:
+            return {"job_id": jid, "action": "skipped_ui_busy", "status": fresh_status}
+        raise
+    try:
         # Re-verify state & active commands after acquiring BrowserUILock, before opening any tab.
         now = now_fn()
         fresh = load_job_record(state_dir, jid)
-        if str(fresh.get("status") or "").lower() != "running":
+        eligible_status, approval_only = _is_rescue_eligible_status(fresh, state_dir)
+        if not eligible_status:
             return {"job_id": jid, "action": "skipped_not_running", "status": fresh.get("status")}
+        fresh_status = str(fresh.get("status") or "running")
         if read_verified_done(fresh) is not None:
             with bridge_server.job_lock(state_dir, jid):
                 cur = load_job_record(state_dir, jid)
@@ -2207,7 +2739,7 @@ def _inspect_and_rescue_one_locked(
                 "job_id": jid,
                 "action": "skipped_active_commands",
                 "active_cmds_count": active_cmds[jid],
-                "status": "running",
+                "status": fresh_status,
             }
         idle_age, _ = _job_idle_age_sec(fresh, state_dir, now=now)
         if idle_age is None or idle_age < float(idle_sec):
@@ -2215,11 +2747,11 @@ def _inspect_and_rescue_one_locked(
                 "job_id": jid,
                 "action": "skipped_not_idle",
                 "idle_age_sec": round(idle_age, 1) if idle_age is not None else None,
-                "status": "running",
+                "status": fresh_status,
             }
         chat_url = str(fresh.get("chat_url") or "").strip()
         if not chat_url:
-            return {"job_id": jid, "action": "skipped_no_chat_url", "status": "running"}
+            return {"job_id": jid, "action": "skipped_no_chat_url", "status": fresh_status}
 
         expected_attempt = int(fresh.get("active_attempt", fresh.get("attempt", 1)) or 1)
         tab = runner(["tab", "create", "--url", chat_url, "--json"])
@@ -2228,15 +2760,17 @@ def _inspect_and_rescue_one_locked(
             interactive_snap = ""
             page_text = ""
             platform_err_text = ""
+            dom_generating_polled: bool | None = None
             poll_step = 0.5
             max_polls = max(1, int(round(float(render_timeout_sec) / poll_step)))
             for idx in range(max_polls):
                 interactive_snap = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
-                eval_text = _eval_string_or_none(runner, page_id, PAGE_BODY_TEXT_DOM_EXPR)
-                page_text = eval_text if eval_text is not None else ""
-                platform_err_text = _collect_platform_error_text(runner, page_id, interactive_snap)
+                page_text, platform_err_text, dom_generating_polled = _poll_rescue_page_state(
+                    runner, page_id, interactive_snap
+                )
                 has_signal = bool(
                     _find_enabled_allow_refs(interactive_snap)
+                    or any(_find_enabled_tool_perm_refs(interactive_snap))
                     or find_ref(interactive_snap, STOP_GENERATING_RE)
                     or (platform_err_text and HARD_ERROR_TEXT_RE.search(platform_err_text))
                     or (
@@ -2278,11 +2812,13 @@ def _inspect_and_rescue_one_locked(
                     "action": "url_mismatch",
                     "expected_url": chat_url,
                     "actual_url": actual_url,
-                    "status": "running",
+                    "status": fresh_status,
                 }
 
-            # Branch 1: Google sensitive-review approval dialog (STRICT single active card, NO page fallback).
+            # Branch 1: Approval dialogs (Card A: sensitive-review, Card B: bridge tool-permission; strict single card).
             allow_refs = _find_enabled_allow_refs(interactive_snap)
+            always_allow_refs, allow_once_refs = _find_enabled_tool_perm_refs(interactive_snap)
+            has_tool_perm_snap = bool(always_allow_refs or allow_once_refs)
             dom_card = _inspect_approval_card_dom(runner, page_id)
             dom_btn_count = (
                 int(dom_card.get("button_count") or 0)
@@ -2291,6 +2827,7 @@ def _inspect_and_rescue_one_locked(
             )
             has_allow_ui = bool(
                 allow_refs
+                or has_tool_perm_snap
                 or dom_btn_count > 0
                 or (
                     isinstance(dom_card, dict)
@@ -2309,30 +2846,53 @@ def _inspect_and_rescue_one_locked(
                         "action": "approval_blocked",
                         "warning": f"Refused to click Allow: {reason_code}",
                         "reason": reason_code,
-                        "status": "running",
+                        "status": fresh_status,
                     }
 
-                if len(allow_refs) > 1 or (
+                snap_ambiguous = bool(
+                    len(allow_refs) > 1
+                    or len(always_allow_refs) > 1
+                    or len(allow_once_refs) > 1
+                    or (bool(allow_refs) and has_tool_perm_snap)
+                )
+                if snap_ambiguous or (
                     isinstance(dom_card, dict) and (dom_card.get("ambiguous") or dom_btn_count > 1)
                 ):
                     return _block_approval("multiple_allow_buttons")
                 if not isinstance(dom_card, dict) or not dom_card.get("card_found"):
-                    return _block_approval("approval_card_not_found")
+                    reject_reason = (
+                        str(dom_card.get("reject_reason") or "").strip()
+                        if isinstance(dom_card, dict)
+                        else ""
+                    )
+                    return _block_approval(reject_reason or "approval_card_not_found")
 
                 card_text = str(dom_card.get("card_text") or "")
                 button_selector = str(dom_card.get("button_selector") or "").strip()
+                card_kind = str(dom_card.get("card_kind") or "sensitive_review").strip().lower()
                 if not button_selector:
                     return _block_approval("missing_card_button_selector")
 
-                ok_approve, reason, matched_tool = verify_sensitive_approval_dialog(
-                    card_text, jid, expected_attempt=expected_attempt
-                )
+                if card_kind == "tool_permission":
+                    if SENSITIVE_REVIEW_PHRASES_RE.search(card_text) or CARD_A_FIELD_RE.search(card_text):
+                        return _block_approval("card_a_markers_in_tool_permission")
+                    ok_approve, reason, matched_tool = verify_tool_permission_dialog(card_text)
+                elif card_kind == "sensitive_review":
+                    ok_approve, reason, matched_tool = verify_sensitive_approval_dialog(
+                        card_text, jid, expected_attempt=expected_attempt
+                    )
+                else:
+                    return _block_approval(f"unknown_card_kind:{card_kind}")
                 if not ok_approve:
                     return _block_approval(reason)
 
-                # Pre-action fresh recheck right before clicking Allow.
+                # Pre-action fresh recheck right before clicking Allow / Always allow.
                 abort_res = _pre_action_recheck(
-                    state_dir, jid, expected_attempt=expected_attempt, now_fn=now_fn
+                    state_dir,
+                    jid,
+                    expected_attempt=expected_attempt,
+                    now_fn=now_fn,
+                    allow_dispatched=approval_only,
                 )
                 if abort_res is not None:
                     return abort_res
@@ -2341,28 +2901,53 @@ def _inspect_and_rescue_one_locked(
                 sleep_fn(3.0)
                 after_dom = _inspect_approval_card_dom(runner, page_id)
                 after_snap = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
+                after_always, after_once = _find_enabled_tool_perm_refs(after_snap)
                 dialog_cleared = bool(
                     (
                         isinstance(after_dom, dict)
                         and not after_dom.get("card_found")
                         and int(after_dom.get("button_count") or 0) == 0
                     )
-                    or not _find_enabled_allow_refs(after_snap)
+                    or (
+                        not _find_enabled_allow_refs(after_snap)
+                        and not after_always
+                        and not after_once
+                    )
+                )
+                reason_tag = (
+                    f"auto_approved_tool_permission:{matched_tool}"
+                    if card_kind == "tool_permission"
+                    else f"auto_approved:{matched_tool}"
                 )
                 with bridge_server.job_lock(state_dir, jid):
                     cur = load_job_record(state_dir, jid)
                     cur["auto_approvals"] = int(cur.get("auto_approvals", 0) or 0) + 1
                     cur["last_rescue_at"] = round(now, 3)
                     cur["last_rescue_check_at"] = round(now, 3)
-                    cur["last_rescue_reason"] = f"auto_approved:{matched_tool}"
+                    cur["last_rescue_reason"] = reason_tag
                     save_job_record(state_dir, cur)
                 return {
                     "job_id": jid,
                     "action": "approved",
+                    "card_kind": card_kind,
                     "tool": matched_tool,
                     "dialog_cleared": dialog_cleared,
                     "auto_approvals": int(cur["auto_approvals"]),
-                    "status": "running",
+                    "status": fresh_status,
+                }
+
+            # Dispatched (0-call) jobs ONLY unlock Card A/B permission dialogs; never nudge or reap them!
+            if approval_only:
+                with bridge_server.job_lock(state_dir, jid):
+                    cur = load_job_record(state_dir, jid)
+                    cur["last_rescue_check_at"] = round(now, 3)
+                    cur["last_rescue_reason"] = "dispatched_no_approval_dialog"
+                    save_job_record(state_dir, cur)
+                return {
+                    "job_id": jid,
+                    "action": "noop",
+                    "reason": "dispatched_no_approval_dialog",
+                    "status": fresh_status,
                 }
 
             # Inspect last assistant turn state via DOM (preferred) with fallback to page_text.
@@ -2384,7 +2969,10 @@ def _inspect_and_rescue_one_locked(
 
             # Branch 3: Cloud still thinking/generating -> do NOT intervene.
             stop_ref = find_ref(interactive_snap, STOP_GENERATING_RE)
-            dom_generating = _eval_bool_or_none(runner, page_id, GENERATING_STATE_DOM_EXPR) is True
+            if dom_generating_polled is not None:
+                dom_generating = dom_generating_polled
+            else:
+                dom_generating = _eval_bool_or_none(runner, page_id, GENERATING_STATE_DOM_EXPR) is True
             has_thinking_text = bool(THINKING_TEXT_RE.search(last_turn_tail))
             if stop_ref or dom_generating or dom_turn_busy or (
                 has_thinking_text and not has_human_confirm_signal
@@ -2397,7 +2985,6 @@ def _inspect_and_rescue_one_locked(
                 return {"job_id": jid, "action": "still_generating", "status": "running"}
 
             # Branch 4a: Explicit unrecoverable platform error widget ONLY (never match conversation body prose!).
-            platform_err_text = _collect_platform_error_text(runner, page_id, interactive_snap)
             if platform_err_text and HARD_ERROR_TEXT_RE.search(platform_err_text):
                 with bridge_server.job_lock(state_dir, jid):
                     cur = load_job_record(state_dir, jid)
@@ -2521,6 +3108,8 @@ def _inspect_and_rescue_one_locked(
                 runner(["tab", "close", "--page", page_id, "--json"])
             except Exception:
                 pass
+    finally:
+        ui_lock.release()
 
 
 def rescue_jobs(
@@ -2534,11 +3123,22 @@ def rescue_jobs(
     runner: OrcaRunner = run_orca,
     sleep_fn: Callable[[float], None] = time.sleep,
     now_fn: Callable[[], float] = time.time,
-    lock_timeout_sec: float = DEFAULT_BROWSER_UI_LOCK_TIMEOUT_SEC,
+    lock_timeout_sec: float | None = None,
+    max_jobs: int | None = None,
+    skip_on_lock_busy: bool = False,
 ) -> dict[str, Any]:
-    """Run 4-branch anti-hang rescue across idle running bridge jobs (per-job BrowserUILock)."""
+    """Run 4-branch anti-hang rescue across idle running/dispatched bridge jobs (per-job BrowserUILock)."""
     state_dir = Path(cfg["state_dir"])
     now = now_fn()
+    eff_lock_timeout = (
+        float(lock_timeout_sec)
+        if lock_timeout_sec is not None
+        else (
+            DEFAULT_RESCUE_YIELD_LOCK_TIMEOUT_SEC
+            if skip_on_lock_busy
+            else DEFAULT_BROWSER_UI_LOCK_TIMEOUT_SEC
+        )
+    )
     active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn)
 
     if job_ids is not None:
@@ -2547,18 +3147,18 @@ def rescue_jobs(
         all_targets = [
             j
             for j in load_all_jobs(state_dir)
-            if str(j.get("status") or "").lower() == "running"
+            if str(j.get("status") or "").lower() in ("running", "dispatched")
             and str(j.get("backend") or "bridge").lower() == "bridge"
         ]
 
     actions: list[dict[str, Any]] = []
-    by_account: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    eligible: list[tuple[float, dict[str, Any]]] = []
 
     for job in all_targets:
         jid = job["job_id"]
         status = str(job.get("status") or "").lower()
-        backend = str(job.get("backend") or "bridge").lower()
-        if backend != "bridge" or status != "running":
+        eligible_status, _approval_only = _is_rescue_eligible_status(job, state_dir)
+        if not eligible_status:
             if job_ids is not None:
                 actions.append({"job_id": jid, "action": "skipped_not_running", "status": status})
             continue
@@ -2578,7 +3178,7 @@ def rescue_jobs(
                         "job_id": jid,
                         "action": "skipped_active_commands",
                         "active_cmds_count": active_cmds[jid],
-                        "status": "running",
+                        "status": status,
                     }
                 )
             continue
@@ -2590,39 +3190,62 @@ def rescue_jobs(
                         "job_id": jid,
                         "action": "skipped_not_idle",
                         "idle_age_sec": round(idle_age, 1) if idle_age is not None else None,
-                        "status": "running",
+                        "status": status,
                     }
                 )
             continue
         acc = job.get("account")
         if not isinstance(acc, int) or isinstance(acc, bool):
-            actions.append({"job_id": jid, "action": "skipped_no_account", "status": "running"})
+            actions.append({"job_id": jid, "action": "skipped_no_account", "status": status})
             continue
-        by_account[acc].append(job)
+        if not str(job.get("chat_url") or "").strip():
+            if job_ids is not None:
+                actions.append({"job_id": jid, "action": "skipped_no_chat_url", "status": status})
+            continue
+        eligible.append((idle_age, job))
 
-    for _acc, acc_jobs in sorted(by_account.items()):
-        for job in acc_jobs:
-            try:
-                res = _inspect_and_rescue_one_locked(
-                    state_dir,
-                    job,
-                    idle_sec=idle_sec,
-                    max_nudges=max_nudges,
-                    stale_reap_sec=stale_reap_sec,
-                    render_timeout_sec=render_timeout_sec,
-                    runner=runner,
-                    sleep_fn=sleep_fn,
-                    now_fn=now_fn,
-                    lock_timeout_sec=lock_timeout_sec,
-                )
-            except Exception as exc:
-                res = {
-                    "job_id": job["job_id"],
-                    "action": "error",
-                    "error": str(exc),
-                    "status": job.get("status"),
-                }
-            actions.append(res)
+    eligible.sort(key=lambda pair: _rescue_priority_key(pair[0], pair[1]))
+    if max_jobs is not None:
+        eligible = eligible[: max(0, int(max_jobs))]
+
+    for _idle_age, job in eligible:
+        try:
+            res = _inspect_and_rescue_one_locked(
+                state_dir,
+                job,
+                idle_sec=idle_sec,
+                max_nudges=max_nudges,
+                stale_reap_sec=stale_reap_sec,
+                render_timeout_sec=render_timeout_sec,
+                runner=runner,
+                sleep_fn=sleep_fn,
+                now_fn=now_fn,
+                lock_timeout_sec=eff_lock_timeout,
+                skip_on_lock_busy=skip_on_lock_busy,
+            )
+        except Exception as exc:
+            err_msg = str(exc)
+            is_ui_lock_timeout = isinstance(exc, TimeoutError) and "browser_ui.lock" in err_msg
+            if not is_ui_lock_timeout:
+                err_now = now_fn()
+                try:
+                    with bridge_server.job_lock(state_dir, job["job_id"]):
+                        cur = load_job_record(state_dir, job["job_id"])
+                        if str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
+                            cur["last_rescue_check_at"] = round(err_now, 3)
+                            cur["last_rescue_reason"] = f"error:{err_msg[:160]}"
+                            save_job_record(state_dir, cur)
+                except Exception:
+                    pass
+            res = {
+                "job_id": job["job_id"],
+                "action": "error",
+                "error": err_msg,
+                "status": job.get("status"),
+            }
+        actions.append(res)
+        if skip_on_lock_busy and res.get("action") == "skipped_ui_busy":
+            break
 
     return {
         "ok": True,
@@ -2631,6 +3254,7 @@ def rescue_jobs(
         "nudged": sum(1 for a in actions if a.get("action") == "nudged"),
         "reaped": sum(1 for a in actions if a.get("action") == "reaped_timeout"),
         "blocked": sum(1 for a in actions if a.get("action") == "approval_blocked"),
+        "skipped_ui_busy": sum(1 for a in actions if a.get("action") == "skipped_ui_busy"),
         "actions": actions,
     }
 
@@ -2661,14 +3285,14 @@ def wait_for_jobs(
     }
     t_start = now_fn()
     deadline = t_start + float(timeout_sec)
-    rescue_cooldown = min(45.0, max(5.0, float(rescue_idle_sec) * 0.5))
+    rescue_cooldown = min(120.0, max(15.0, float(rescue_idle_sec) * 0.6))
 
     while True:
         now = now_fn()
         pending_ids: list[str] = []
         completed_ids: list[str] = []
         to_retry: list[dict[str, Any]] = []
-        to_rescue_ids: list[str] = []
+        to_rescue_candidates: list[tuple[float, dict[str, Any]]] = []
         active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn) if auto_rescue else {}
 
         for jid in job_ids:
@@ -2745,10 +3369,9 @@ def wait_for_jobs(
                 )
             elif (
                 auto_rescue
-                and backend == "bridge"
-                and status == "running"
-                and job.get("chat_url")
+                and str(job.get("chat_url") or "").strip()
                 and active_cmds.get(jid, 0) == 0
+                and _is_rescue_eligible_status(job, state_dir)[0]
             ):
                 idle_age, _ = _job_idle_age_sec(job, state_dir, now=now)
                 last_check = float(job.get("last_rescue_check_at") or 0.0)
@@ -2757,7 +3380,7 @@ def wait_for_jobs(
                     and idle_age >= float(rescue_idle_sec)
                     and (last_check <= 0.0 or (now - last_check) >= rescue_cooldown)
                 ):
-                    to_rescue_ids.append(jid)
+                    to_rescue_candidates.append((idle_age, job))
 
             pending_ids.append(jid)
 
@@ -2777,15 +3400,21 @@ def wait_for_jobs(
             for updated in retried:
                 jobs_map[updated["job_id"]] = updated
 
-        if to_rescue_ids and now < deadline and float(timeout_sec) > 0:
+        if to_rescue_candidates and now < deadline and float(timeout_sec) > 0:
+            to_rescue_candidates.sort(key=lambda pair: _rescue_priority_key(pair[0], pair[1]))
+            to_rescue_ids = [j["job_id"] for _, j in to_rescue_candidates]
             eff_rescue = rescue_fn or rescue_jobs
             try:
-                eff_rescue(
+                _call_with_supported_kwargs(
+                    eff_rescue,
                     cfg,
                     job_ids=to_rescue_ids,
                     idle_sec=rescue_idle_sec,
                     max_nudges=rescue_max_nudges,
                     stale_reap_sec=stale_reap_sec,
+                    max_jobs=DEFAULT_WAIT_RESCUE_MAX_JOBS,
+                    lock_timeout_sec=DEFAULT_WAIT_RESCUE_LOCK_TIMEOUT_SEC,
+                    skip_on_lock_busy=True,
                     runner=runner,
                     sleep_fn=sleep_fn,
                     now_fn=now_fn,
@@ -3641,16 +4270,31 @@ def _cmd_rescue(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
                 ids.append(bridge_server.validate_job_id(part))
     deduped = list(dict.fromkeys(ids))
     target_ids = None if (args.all_active or not deduped) else deduped
+    skip_busy = bool(args.skip_on_lock_busy)
+    lock_timeout = (
+        float(args.lock_timeout)
+        if args.lock_timeout is not None
+        else (
+            DEFAULT_RESCUE_YIELD_LOCK_TIMEOUT_SEC
+            if skip_busy
+            else DEFAULT_BROWSER_UI_LOCK_TIMEOUT_SEC
+        )
+    )
     result = rescue_jobs(
         cfg,
         job_ids=target_ids,
         idle_sec=args.idle_sec,
         max_nudges=args.max_nudges,
         stale_reap_sec=args.stale_reap_sec,
+        max_jobs=args.max_jobs,
+        lock_timeout_sec=lock_timeout,
+        skip_on_lock_busy=skip_busy,
     )
+    skipped_busy = int(result.get("skipped_ui_busy", 0) or 0)
     lines = [
         f"RESCUE checked={result['checked']} approved={result['approved']} "
         f"nudged={result['nudged']} reaped={result['reaped']} blocked={result['blocked']}"
+        + (f" skipped_ui_busy={skipped_busy}" if skipped_busy else "")
     ] + [
         f"  - {a['job_id']} [{a['action']}] status={a.get('status')} {a.get('warning') or a.get('reason') or a.get('error') or ''}".rstrip()
         for a in result["actions"]
@@ -3771,6 +4415,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_rescue.add_argument("--idle-sec", type=float, default=DEFAULT_RESCUE_IDLE_SEC)
     p_rescue.add_argument("--max-nudges", type=int, default=DEFAULT_RESCUE_MAX_NUDGES)
     p_rescue.add_argument("--stale-reap-sec", type=float, default=DEFAULT_STALE_REAP_SEC)
+    p_rescue.add_argument(
+        "--max-jobs",
+        type=int,
+        default=None,
+        help="Maximum oldest idle jobs to inspect in this run (default: inspect all).",
+    )
+    p_rescue.add_argument(
+        "--skip-on-lock-busy",
+        action="store_true",
+        help="Yield immediately if BrowserUILock is busy instead of waiting (defaults --lock-timeout to 2.0s).",
+    )
+    p_rescue.add_argument(
+        "--lock-timeout",
+        type=float,
+        default=None,
+        help="Max seconds to wait for BrowserUILock (default: 2.0 with --skip-on-lock-busy, else 600.0).",
+    )
     p_rescue.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     p_status = sub.add_parser("status", parents=[common_cfg], help="Inspect registered jobs and telemetry.")

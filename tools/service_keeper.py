@@ -38,9 +38,12 @@ DEFAULT_BACKOFF_BASE_SEC = 2.0
 DEFAULT_BACKOFF_CAP_SEC = 60.0
 MAX_BACKOFF_EXPONENT = 20
 HEALTHY_UPTIME_RESET_SEC = 30.0
-DEFAULT_RESCUE_INTERVAL_SEC = 45.0
-DEFAULT_RESCUE_IDLE_SEC = 90.0
+DEFAULT_RESCUE_INTERVAL_SEC = 60.0
+DEFAULT_RESCUE_IDLE_SEC = 180.0
 DEFAULT_RESCUE_MAX_NUDGES = 3
+DEFAULT_RESCUE_MAX_JOBS = 2
+DEFAULT_RESCUE_LOCK_TIMEOUT_SEC = 2.0
+DEFAULT_RESCUE_RENDER_TIMEOUT_SEC = 8.0
 DEFAULT_STALE_REAP_SEC = 3600.0
 
 
@@ -337,6 +340,9 @@ def run_keeper(
     rescue_interval_sec: float = DEFAULT_RESCUE_INTERVAL_SEC,
     rescue_idle_sec: float = DEFAULT_RESCUE_IDLE_SEC,
     rescue_max_nudges: int = DEFAULT_RESCUE_MAX_NUDGES,
+    rescue_max_jobs: int | None = DEFAULT_RESCUE_MAX_JOBS,
+    rescue_lock_timeout_sec: float = DEFAULT_RESCUE_LOCK_TIMEOUT_SEC,
+    rescue_render_timeout_sec: float = DEFAULT_RESCUE_RENDER_TIMEOUT_SEC,
     stale_reap_sec: float = DEFAULT_STALE_REAP_SEC,
     rescue_fn: Callable[..., dict[str, Any]] | None = None,
     popen_fn: Callable[..., Any] = subprocess.Popen,
@@ -365,10 +371,13 @@ def run_keeper(
         "enabled": bool(enable_rescue),
         "interval_sec": float(rescue_interval_sec),
         "idle_sec": float(rescue_idle_sec),
+        "max_jobs": rescue_max_jobs,
+        "lock_timeout_sec": float(rescue_lock_timeout_sec),
         "scans": 0,
         "approved": 0,
         "nudged": 0,
         "reaped": 0,
+        "skipped_ui_busy": 0,
         "last_scan_at": None,
         "last_error": None,
     }
@@ -389,18 +398,42 @@ def run_keeper(
                     rescue_state["last_error"] = None
                 if not candidates:
                     continue
-                res = eff_rescue(
+                res = web_worker._call_with_supported_kwargs(
+                    eff_rescue,
                     cfg,
                     job_ids=[c["job_id"] for c in candidates],
                     idle_sec=rescue_idle_sec,
                     max_nudges=rescue_max_nudges,
                     stale_reap_sec=stale_reap_sec,
+                    max_jobs=rescue_max_jobs,
+                    lock_timeout_sec=rescue_lock_timeout_sec,
+                    skip_on_lock_busy=True,
+                    render_timeout_sec=rescue_render_timeout_sec,
                 )
                 if isinstance(res, dict):
+                    skipped_busy = int(res.get("skipped_ui_busy", 0) or 0)
+                    actions_list = (
+                        res.get("actions") if isinstance(res.get("actions"), list) else []
+                    )
+                    if not skipped_busy and actions_list:
+                        skipped_busy = sum(
+                            1
+                            for a in actions_list
+                            if isinstance(a, dict) and a.get("action") == "skipped_ui_busy"
+                        )
+                    action_errors = [
+                        f"{a.get('job_id')}: {a.get('error') or 'unknown error'}"
+                        for a in actions_list
+                        if isinstance(a, dict) and a.get("action") == "error"
+                    ]
                     with rescue_lock:
                         rescue_state["approved"] += int(res.get("approved", 0) or 0)
                         rescue_state["nudged"] += int(res.get("nudged", 0) or 0)
                         rescue_state["reaped"] += int(res.get("reaped", 0) or 0)
+                        rescue_state["skipped_ui_busy"] += skipped_busy
+                        rescue_state["last_scan_at"] = round(time.time(), 3)
+                        if action_errors:
+                            rescue_state["last_error"] = "; ".join(action_errors)[:300]
             except Exception as exc:
                 with rescue_lock:
                     rescue_state["last_error"] = str(exc)
@@ -515,13 +548,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--rescue-interval",
         type=float,
         default=DEFAULT_RESCUE_INTERVAL_SEC,
-        help="Seconds between background rescue scans for idle running jobs (default: 45).",
+        help="Seconds between background rescue scans for idle running jobs (default: 60).",
     )
     parser.add_argument(
         "--rescue-idle-sec",
         type=float,
         default=DEFAULT_RESCUE_IDLE_SEC,
-        help="Minimum idle seconds before inspecting a running job (default: 90).",
+        help="Minimum idle seconds before inspecting a running job (default: 180).",
+    )
+    parser.add_argument(
+        "--rescue-max-jobs",
+        type=int,
+        default=DEFAULT_RESCUE_MAX_JOBS,
+        help="Maximum oldest idle jobs inspected per background patrol scan (default: 2).",
+    )
+    parser.add_argument(
+        "--rescue-lock-timeout",
+        type=float,
+        default=DEFAULT_RESCUE_LOCK_TIMEOUT_SEC,
+        help="Max seconds background rescue waits for BrowserUILock before yielding (default: 2).",
     )
     parser.add_argument(
         "--status-interval",
@@ -547,6 +592,8 @@ def main(argv: list[str] | None = None) -> int:
         enable_rescue=not bool(args.no_rescue),
         rescue_interval_sec=args.rescue_interval,
         rescue_idle_sec=args.rescue_idle_sec,
+        rescue_max_jobs=args.rescue_max_jobs,
+        rescue_lock_timeout_sec=args.rescue_lock_timeout,
         status_interval_sec=args.status_interval,
         poll_interval_sec=args.poll_interval,
     )
