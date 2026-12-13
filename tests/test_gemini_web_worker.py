@@ -8592,6 +8592,770 @@ process.stdout.write(JSON.stringify({ result }));
         self.assertEqual(res_gap_explicit["actions"][0]["action"], "skipped_not_running")
         self.assertEqual(res_gap_explicit["actions"][0]["status"], "queued")
 
+    # --- Live DOM Hotfix 1: Card B 8-layer real DOM climbs past pure style wrappers to text-container title ---
+    def test_hotfix_card_b_real_8_layer_dom_climb_and_strict_rejects(self) -> None:
+        def _build_real_8_layer_card(
+            title: str | None,
+            *,
+            body_prefix: str = "",
+            extra_wrappers: int = 0,
+            sibling_turn_before_v2: str | None = None,
+            sibling_turn_before_body_text: str | None = None,
+            banner_top_title: str | None = None,
+            suffix_title: str | None = None,
+        ) -> dict[str, Any]:
+            # lvl0..lvl3: BUTTON -> GEM-BUTTON -> DIV.button-group -> DIV.button-row
+            btn_row = {
+                "tag": "div",
+                "className": "button-row",
+                "children": [
+                    {
+                        "tag": "div",
+                        "className": "button-group",
+                        "children": [
+                            {"tag": "gem-button", "children": [{"tag": "button", "text": "不允许"}]},
+                            {"tag": "gem-button", "children": [{"tag": "button", "text": "允许一次"}]},
+                            {"tag": "gem-button", "children": [{"tag": "button", "text": "始终允许"}]},
+                        ],
+                    }
+                ],
+            }
+            # lvl4: DIV.v2-body-content (matched by explicitCardSel)
+            v2_children: list[dict[str, Any]] = []
+            if body_prefix:
+                v2_children.append({"tag": "div", "text": body_prefix})
+            v2_children.extend(
+                [
+                    {"tag": "div", "text": "要允许 Gemini 使用“run command”吗？"},
+                    {"tag": "div", "text": "选择允许 Gemini 在此应用上执行操作，无需再询问。查看权限"},
+                    btn_row,
+                ]
+            )
+            lvl4 = {"tag": "div", "className": "v2-body-content", "children": v2_children}
+
+            # lvl5: DIV.body-text.gds-body-m (pure style wrapper with identical text to lvl4)
+            lvl5_children: list[dict[str, Any]] = []
+            if sibling_turn_before_v2 is not None:
+                lvl5_children.append({"tag": "model-response", "text": sibling_turn_before_v2})
+            lvl5_children.append(lvl4)
+            inner_node: dict[str, Any] = {
+                "tag": "div",
+                "className": "body-text gds-body-m",
+                "children": lvl5_children,
+            }
+            for idx in range(extra_wrappers):
+                inner_node = {
+                    "tag": "div",
+                    "className": f"pure-wrapper-{idx}",
+                    "children": [inner_node],
+                }
+
+            # lvl6: DIV.text-container (holds standalone connector title above body-text)
+            lvl6_children: list[dict[str, Any]] = []
+            if title is not None:
+                lvl6_children.append({"tag": "div", "text": title})
+            if sibling_turn_before_body_text is not None:
+                lvl6_children.append({"tag": "model-response", "text": sibling_turn_before_body_text})
+            lvl6_children.append(inner_node)
+            if suffix_title is not None:
+                lvl6_children.append({"tag": "div", "text": suffix_title})
+            lvl6 = {"tag": "div", "className": "text-container", "children": lvl6_children}
+
+            # lvl7: DIV.banner-top
+            lvl7_children: list[dict[str, Any]] = []
+            if banner_top_title is not None:
+                lvl7_children.append({"tag": "div", "text": banner_top_title})
+            lvl7_children.append(lvl6)
+            return {"tag": "div", "className": "banner-top", "children": lvl7_children}
+
+        # Positive 1: Exact 8-layer live DOM -> passes both JS & Python!
+        dom_live_8 = {"bodyChildren": [_build_real_8_layer_card("Orca Local Worktree Bridge")]}
+        res_pos = self._eval_dom_in_node(dom_live_8, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertTrue(res_pos["card_found"], msg=f"8-layer live Card B must pass: {res_pos}")
+        self.assertEqual(res_pos["card_kind"], "tool_permission")
+        self.assertEqual(res_pos["button_label"], "始终允许")
+        self.assertEqual(res_pos["tool"], "run_command")
+        self.assertFalse(res_pos["ambiguous"])
+        self.assertEqual(res_pos["button_count"], 1)
+        self.assertEqual(
+            web_worker.verify_tool_permission_dialog(res_pos["card_text"]),
+            (True, "verified_tool_permission", "run_command"),
+        )
+
+        # Positive 2: Same 8-layer DOM inside realistic .conversation-container > user-query + model-response
+        dom_in_turn = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "className": "conversation-container",
+                    "children": [
+                        {"tag": "user-query", "text": '请调用 @Orca Local Worktree Bridge 的 claim_job(job_id="j1", attempt=1)'},
+                        {"tag": "model-response", "children": [_build_real_8_layer_card("Orca Local Worktree Bridge")]},
+                    ],
+                }
+            ]
+        }
+        res_turn = self._eval_dom_in_node(dom_in_turn, web_worker.APPROVAL_CARD_DOM_EXPR)
+        self.assertTrue(res_turn["card_found"], msg=f"8-layer Card B inside model-response must pass: {res_turn}")
+        self.assertEqual(res_turn["card_kind"], "tool_permission")
+        self.assertEqual(res_turn["button_label"], "始终允许")
+        self.assertEqual(
+            web_worker.verify_tool_permission_dialog(res_turn["card_text"]),
+            (True, "verified_tool_permission", "run_command"),
+        )
+
+        # Depth boundary: 2 empty style wrappers before title (total 3 ancestor hops) passes; 3 empty wrappers (4 hops) stops & rejects
+        res_depth3 = self._eval_dom_in_node(
+            {"bodyChildren": [_build_real_8_layer_card("Orca Local Worktree Bridge", extra_wrappers=1)]},
+            web_worker.APPROVAL_CARD_DOM_EXPR,
+        )
+        self.assertTrue(res_depth3["card_found"], msg=f"3-hop climb must pass: {res_depth3}")
+        res_depth4 = self._eval_dom_in_node(
+            {"bodyChildren": [_build_real_8_layer_card("Orca Local Worktree Bridge", extra_wrappers=2)]},
+            web_worker.APPROVAL_CARD_DOM_EXPR,
+        )
+        self.assertFalse(res_depth4["card_found"], msg=f"4-hop climb must stop & reject: {res_depth4}")
+        self.assertEqual(res_depth4.get("reject_reason"), "connector_mismatch")
+
+        # Negative 1 & 2: Foreign connector ("GitHub") or suffixed title ("Orca Local Worktree Bridge - Staging")
+        # Even if an outer banner-top somehow carried our bridge name, climb must break immediately at lvl6!
+        for bad_title in ("GitHub", "Orca Local Worktree Bridge - Staging"):
+            dom_bad_title = {
+                "bodyChildren": [
+                    _build_real_8_layer_card(bad_title, banner_top_title="Orca Local Worktree Bridge")
+                ]
+            }
+            res_bad = self._eval_dom_in_node(dom_bad_title, web_worker.APPROVAL_CARD_DOM_EXPR)
+            self.assertFalse(res_bad["card_found"], msg=f"{bad_title!r} must be rejected: {res_bad}")
+            self.assertEqual(res_bad.get("reject_reason"), "connector_mismatch", msg=res_bad)
+
+        # Negative 3: Sibling <model-response> containing bridge full name inserted right before DIV.v2-body-content
+        # (both inside DIV.body-text and inside DIV.text-container before DIV.body-text) -> strictly rejected!
+        for case_name, dom_sib in (
+            (
+                "sibling_model_response_before_v2",
+                {"bodyChildren": [_build_real_8_layer_card(None, sibling_turn_before_v2="Orca Local Worktree Bridge")]},
+            ),
+            (
+                "sibling_model_response_before_body_text",
+                {"bodyChildren": [_build_real_8_layer_card(None, sibling_turn_before_body_text="Orca Local Worktree Bridge")]},
+            ),
+            (
+                "sibling_model_response_even_with_title",
+                {
+                    "bodyChildren": [
+                        _build_real_8_layer_card(
+                            "Orca Local Worktree Bridge",
+                            sibling_turn_before_v2="Orca Local Worktree Bridge",
+                        )
+                    ]
+                },
+            ),
+        ):
+            res_sib = self._eval_dom_in_node(dom_sib, web_worker.APPROVAL_CARD_DOM_EXPR)
+            self.assertFalse(res_sib["card_found"], msg=f"{case_name} must be rejected: {res_sib}")
+            self.assertEqual(res_sib.get("reject_reason"), "connector_mismatch", msg=f"{case_name}: {res_sib}")
+
+        # Negative 4: Bridge title placed AFTER body (suffix) or non-empty preTxt inside v2-body-content -> rejected!
+        res_suffix = self._eval_dom_in_node(
+            {"bodyChildren": [_build_real_8_layer_card(None, suffix_title="Orca Local Worktree Bridge")]},
+            web_worker.APPROVAL_CARD_DOM_EXPR,
+        )
+        self.assertFalse(res_suffix["card_found"], msg=f"Suffix title must be rejected: {res_suffix}")
+        self.assertEqual(res_suffix.get("reject_reason"), "connector_mismatch")
+
+        res_pre = self._eval_dom_in_node(
+            {
+                "bodyChildren": [
+                    _build_real_8_layer_card("Orca Local Worktree Bridge", body_prefix="GitHub")
+                ]
+            },
+            web_worker.APPROVAL_CARD_DOM_EXPR,
+        )
+        self.assertFalse(res_pre["card_found"], msg=f"Non-empty preTxt must not climb: {res_pre}")
+        self.assertEqual(res_pre.get("reject_reason"), "connector_mismatch")
+
+    # --- Live DOM Hotfix 2: Cleared input.files after Gemini Angular renders image thumbnail preview chips ---
+    def test_hotfix_upload_ready_accepts_cleared_input_when_preview_chips_complete(self) -> None:
+        # Positive 1: Exact gww-v2-live-smoke-20261213c payload (Angular cleared input.value="" after thumbnail mount)
+        live_payload = {
+            "result": {
+                "result": json.dumps(
+                    {
+                        "busy": False,
+                        "mounted_count": 1,
+                        "preview_count": 1,
+                        "input_files_count": 0,
+                        "selector_counts": {
+                            web_worker.MEDIA_UPLOAD_SELECTOR: 0,
+                            web_worker.DOC_UPLOAD_SELECTOR: 0,
+                        },
+                        "input_names": [],
+                        "preview_names": [],
+                        "ready": True,
+                    }
+                )
+            }
+        }
+        ready, busy, mounted, detail = web_worker._parse_upload_ready_eval(
+            live_payload,
+            expected_total=1,
+            expected_names=["shot.png"],
+            group_selector=web_worker.MEDIA_UPLOAD_SELECTOR,
+            expected_group_count=1,
+            expected_group_names=["shot.png"],
+        )
+        self.assertTrue(ready, msg=f"Cleared input with preview_count=1 >= expected_total=1 must be ready: {detail}")
+        self.assertFalse(busy)
+        self.assertEqual(mounted, 1)
+        self.assertEqual(detail, "ready")
+
+        # Positive 2: End-to-end Node DOM (0x0 sidebar spinner + empty-text thumbnail chip + cleared file input) -> ready=True
+        dom_cleared_img = {
+            "bodyChildren": [
+                {
+                    "tag": "bard-sidenav",
+                    "children": [
+                        {
+                            "tag": "mat-progress-spinner",
+                            "attrs": {"role": "progressbar", "aria-label": "正在加载 Gem 和近期对话"},
+                            "rect": {"width": 0, "height": 0},
+                        }
+                    ],
+                },
+                {
+                    "tag": "uploader",
+                    "children": [
+                        {
+                            "tag": "uploader-file-preview",
+                            "children": [
+                                {"tag": "img", "attrs": {"src": "blob:https://gemini.google.com/thumb-1"}},
+                            ],
+                        },
+                        {
+                            "tag": "input",
+                            "className": "hidden-file-input",
+                            "attrs": {"type": "file", "accept": "image/*"},
+                            "files": [],
+                        },
+                    ],
+                },
+            ]
+        }
+        dom_out = self._eval_dom_in_node(dom_cleared_img, web_worker.UPLOAD_READY_DOM_EXPR)
+        self.assertFalse(dom_out["busy"])
+        self.assertEqual(dom_out["preview_count"], 1)
+        self.assertEqual(dom_out["input_files_count"], 0)
+        self.assertEqual(dom_out["selector_counts"][web_worker.MEDIA_UPLOAD_SELECTOR], 0)
+        self.assertEqual(dom_out["preview_names"], [])
+        self.assertEqual(dom_out["input_names"], [])
+        ready2, busy2, mounted2, detail2 = web_worker._parse_upload_ready_eval(
+            {"result": {"result": json.dumps(dom_out)}},
+            expected_total=1,
+            expected_names=["shot.png"],
+            group_selector=web_worker.MEDIA_UPLOAD_SELECTOR,
+            expected_group_count=1,
+            expected_group_names=["shot.png"],
+        )
+        self.assertTrue(ready2, msg=detail2)
+        self.assertFalse(busy2)
+        self.assertEqual(mounted2, 1)
+
+        # Negative: Stale input_files_count inflates mounted=2 while preview_count=1 < expected_total=2 & DOC count=0 -> STILL blocked!
+        stale_input_payload = {
+            "result": {
+                "result": json.dumps(
+                    {
+                        "busy": False,
+                        "mounted_count": 2,
+                        "preview_count": 1,
+                        "input_files_count": 2,
+                        "selector_counts": {
+                            web_worker.MEDIA_UPLOAD_SELECTOR: 2,
+                            web_worker.DOC_UPLOAD_SELECTOR: 0,
+                        },
+                        "input_names": [],
+                        "preview_names": [],
+                        "ready": True,
+                    }
+                )
+            }
+        }
+        ready_neg, busy_neg, mounted_neg, detail_neg = web_worker._parse_upload_ready_eval(
+            stale_input_payload,
+            expected_total=2,
+            group_selector=web_worker.DOC_UPLOAD_SELECTOR,
+            expected_group_count=1,
+        )
+        self.assertFalse(ready_neg, msg="Must still reject when preview_count < expected_total and group count=0")
+        self.assertFalse(busy_neg)
+        self.assertEqual(mounted_neg, 2)
+        self.assertIn("count=0 < expected=1", detail_neg)
+
+    # --- Live DOM Hotfix 3: _find_model_option localized prefix + competing-model exclusion & dropdown 3-poll retry ---
+    def test_hotfix_model_option_chinese_prefix_and_dropdown_short_poll(self) -> None:
+        # Positive: Chinese/descriptive prefixes before 4 Carbon / Gemini Carbon / Neon match cleanly
+        self.assertEqual(
+            web_worker._find_model_option('- menuitemradio "思考 4 Carbon 深度推理" [ref=e21]', "Carbon"),
+            "@e21",
+        )
+        self.assertEqual(
+            web_worker._find_model_option('- menuitemradio "深度推理 Gemini Carbon" [ref=e22]', "Carbon"),
+            "@e22",
+        )
+        self.assertEqual(
+            web_worker._find_model_option('- menuitemradio "高级 4 Carbon 适合复杂任务" [ref=e23]', "Carbon"),
+            "@e23",
+        )
+        self.assertEqual(
+            web_worker._find_model_option('- menuitemradio "快速 Gemini Neon 日常问答" [ref=e24]', "Neon"),
+            "@e24",
+        )
+        # Stage 1 direct title prefix retains priority over Stage 2 prefixed fallback
+        prio_menu = (
+            '- menuitemradio "深度推理 Gemini Carbon" [ref=e22]\n'
+            '- menuitemradio "4 Carbon" [ref=e29]'
+        )
+        self.assertEqual(web_worker._find_model_option(prio_menu, "Carbon"), "@e29")
+
+        # Negative: R1 A1 counterexamples mentioning competing model or compound identifiers stay strictly rejected!
+        self.assertIsNone(
+            web_worker._find_model_option('- menuitemradio "Gemini Carbon 深度推理，区别于 Neon" [ref=e16]', "Neon")
+        )
+        self.assertIsNone(
+            web_worker._find_model_option('- menuitem "Carbon (unlike Neon)" [ref=e17]', "Neon")
+        )
+        self.assertIsNone(
+            web_worker._find_model_option('- menuitemradio "思考 4 Carbon，区别于 Neon" [ref=e25]', "Neon")
+        )
+        self.assertIsNone(
+            web_worker._find_model_option('- option "Gemini NeonPro" [ref=e18]', "Neon")
+        )
+        self.assertIsNone(
+            web_worker._find_model_option('- menuitemradio "SuperCarbon" [ref=e26]', "Carbon")
+        )
+
+        # Dropdown async render: option appears on 3rd 0.4s short poll -> succeeds and selects @e32
+        ok_state = {"snaps": 0, "selected": False, "clicks": []}
+        ok_sleeps: list[float] = []
+
+        def delayed_dropdown_orca(args: list[str], **_kw) -> dict:
+            if args[0] == "click":
+                el = args[args.index("--element") + 1]
+                ok_state["clicks"].append(el)
+                if el == "@e32":
+                    ok_state["selected"] = True
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                ok_state["snaps"] += 1
+                if ok_state["selected"]:
+                    return {"ok": True, "text": '- button "打开模式选择器，当前模式为“Gemini Carbon”" [ref=e30]'}
+                # Snapshots 1 (immediate), 2 (poll 1), 3 (poll 2) have no menu yet; snapshot 4 (poll 3) renders it!
+                if ok_state["snaps"] < 4:
+                    return {"ok": True, "text": '- button "打开模式选择器，当前模式为“Gemini Neon”" [ref=e30]'}
+                return {
+                    "ok": True,
+                    "text": (
+                        '- button "打开模式选择器，当前模式为“Gemini Neon”" [ref=e30]\n'
+                        '- menuitemradio "快速 Gemini Neon" [ref=e31]\n'
+                        '- menuitemradio "思考 4 Carbon 深度推理" [ref=e32]'
+                    ),
+                }
+            return {"ok": True, "result": {}}
+
+        init_snap = '- button "打开模式选择器，当前模式为“Gemini Neon”" [ref=e30]'
+        out_snap = web_worker._ensure_model_selected(
+            delayed_dropdown_orca, "p_dd_ok", "dd_ok_job", init_snap, "carbon", ok_sleeps.append
+        )
+        self.assertIn("Gemini Carbon", out_snap)
+        self.assertEqual(ok_state["clicks"], ["@e30", "@e32"])
+        self.assertEqual(ok_sleeps.count(0.4), 3)
+
+        # Exhausted dropdown poll: never renders target option across 3 x 0.4s polls -> fails closed!
+        fail_sleeps: list[float] = []
+
+        def missing_dropdown_orca(args: list[str], **_kw) -> dict:
+            if args[0] == "click":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {"ok": True, "text": '- button "打开模式选择器，当前模式为“Gemini Neon”" [ref=e30]'}
+            return {"ok": True, "result": {}}
+
+        with self.assertRaisesRegex(RuntimeError, r"target model option '4 Carbon' not found"):
+            web_worker._ensure_model_selected(
+                missing_dropdown_orca, "p_dd_fail", "dd_fail_job", init_snap, "carbon", fail_sleeps.append
+            )
+        self.assertEqual(fail_sleeps.count(0.4), 3)
+
+    # --- R1 Blocking: Task-mode button[aria-label="移除 任务"][aria-pressed="true"] must NEVER spoof preview_count ---
+    def test_r1_blocking_task_mode_remove_button_does_not_spoof_upload_preview_count(self) -> None:
+        # Negative 1: Active task-mode toggle button + empty uploader + empty input.files -> preview_count=0, ready=False!
+        dom_empty_with_task_btn = {
+            "bodyChildren": [
+                {
+                    "tag": "div",
+                    "className": "input-area-container",
+                    "children": [
+                        {
+                            "tag": "button",
+                            "attrs": {"aria-label": "移除 任务", "aria-pressed": "true"},
+                            "text": "任务",
+                        },
+                        {
+                            "tag": "button",
+                            "attrs": {"aria-label": "移除 Canvas"},
+                            "text": "Canvas",
+                        },
+                        {
+                            "tag": "button",
+                            "attrs": {"aria-label": "Remove Tasks", "aria-pressed": "true"},
+                            "text": "Tasks",
+                        },
+                        {
+                            "tag": "uploader",
+                            "children": [
+                                {
+                                    "tag": "input",
+                                    "className": "hidden-file-input",
+                                    "attrs": {"type": "file", "accept": "image/*"},
+                                    "files": [],
+                                }
+                            ],
+                        },
+                    ],
+                }
+            ]
+        }
+        dom_empty = self._eval_dom_in_node(dom_empty_with_task_btn, web_worker.UPLOAD_READY_DOM_EXPR)
+        self.assertEqual(dom_empty["preview_count"], 0, msg=f"Task toggle must not inflate preview_count: {dom_empty}")
+        self.assertEqual(dom_empty["mounted_count"], 0, msg=dom_empty)
+        self.assertFalse(dom_empty["ready"], msg=dom_empty)
+        ready0, busy0, mounted0, detail0 = web_worker._parse_upload_ready_eval(
+            {"result": {"result": json.dumps(dom_empty)}},
+            expected_total=1,
+            expected_names=["shot.png"],
+            group_selector=web_worker.MEDIA_UPLOAD_SELECTOR,
+            expected_group_count=1,
+            expected_group_names=["shot.png"],
+        )
+        self.assertFalse(ready0, msg=detail0)
+        self.assertFalse(busy0)
+        self.assertEqual(mounted0, 0)
+        self.assertIn("mounted_count=0 < expected_total=1", detail0)
+
+        # Negative 2: Even if the task toggle button lived inside <uploader>, rmTaskRe & aria-pressed="true" still exclude it!
+        dom_task_inside_uploader = {
+            "bodyChildren": [
+                {
+                    "tag": "uploader",
+                    "children": [
+                        {
+                            "tag": "button",
+                            "attrs": {"aria-label": "移除 任务", "aria-pressed": "true"},
+                            "text": "任务",
+                        },
+                        {
+                            "tag": "input",
+                            "className": "hidden-file-input",
+                            "attrs": {"type": "file", "accept": "image/*"},
+                            "files": [],
+                        },
+                    ],
+                }
+            ]
+        }
+        dom_in_up = self._eval_dom_in_node(dom_task_inside_uploader, web_worker.UPLOAD_READY_DOM_EXPR)
+        self.assertEqual(dom_in_up["preview_count"], 0, msg=dom_in_up)
+        self.assertEqual(dom_in_up["mounted_count"], 0, msg=dom_in_up)
+
+        # Positive: Task toggle present + real anonymous thumbnail (uploader-file-preview / blob img) + cleared input -> ready=True!
+        for case_name, preview_node in (
+            (
+                "uploader_file_preview_thumb",
+                {
+                    "tag": "uploader-file-preview",
+                    "children": [
+                        {"tag": "img", "attrs": {"src": "blob:https://gemini.google.com/thumb-ok"}},
+                        {"tag": "button", "attrs": {"aria-label": "移除文件"}},
+                    ],
+                },
+            ),
+            (
+                "bare_blob_img",
+                {"tag": "img", "attrs": {"src": "blob:https://gemini.google.com/thumb-bare"}},
+            ),
+            (
+                "explicit_remove_image_btn",
+                {"tag": "button", "attrs": {"aria-label": "移除图片"}},
+            ),
+        ):
+            dom_real_thumb = {
+                "bodyChildren": [
+                    {
+                        "tag": "button",
+                        "attrs": {"aria-label": "移除 任务", "aria-pressed": "true"},
+                        "text": "任务",
+                    },
+                    {
+                        "tag": "uploader",
+                        "children": [
+                            preview_node,
+                            {
+                                "tag": "input",
+                                "className": "hidden-file-input",
+                                "attrs": {"type": "file", "accept": "image/*"},
+                                "files": [],
+                            },
+                        ],
+                    },
+                ]
+            }
+            out_pos = self._eval_dom_in_node(dom_real_thumb, web_worker.UPLOAD_READY_DOM_EXPR)
+            self.assertEqual(out_pos["preview_count"], 1, msg=f"{case_name}: {out_pos}")
+            self.assertEqual(out_pos["mounted_count"], 1, msg=f"{case_name}: {out_pos}")
+            r_ok, b_ok, m_ok, d_ok = web_worker._parse_upload_ready_eval(
+                {"result": {"result": json.dumps(out_pos)}},
+                expected_total=1,
+                expected_names=["shot.png"],
+                group_selector=web_worker.MEDIA_UPLOAD_SELECTOR,
+                expected_group_count=1,
+                expected_group_names=["shot.png"],
+            )
+            self.assertTrue(r_ok, msg=f"{case_name} must be ready: {d_ok}")
+            self.assertFalse(b_ok)
+            self.assertEqual(m_ok, 1)
+
+    # --- R1 Advisory: Anonymous PNG thumbnail + named PDF dual preview (preview_count=2, preview_names=["doc.pdf"]) ---
+    def test_r1_advisory_anonymous_image_plus_named_pdf_dual_preview_ready(self) -> None:
+        # Positive 1: Direct payload (preview_count=2, preview_names=["doc.pdf"], input_names=[]) -> ready=True!
+        dual_payload = {
+            "result": {
+                "result": json.dumps(
+                    {
+                        "busy": False,
+                        "mounted_count": 2,
+                        "preview_count": 2,
+                        "input_files_count": 0,
+                        "selector_counts": {
+                            web_worker.MEDIA_UPLOAD_SELECTOR: 0,
+                            web_worker.DOC_UPLOAD_SELECTOR: 0,
+                        },
+                        "input_names": [],
+                        "preview_names": ["doc.pdf"],
+                        "ready": True,
+                    }
+                )
+            }
+        }
+        ready, busy, mounted, detail = web_worker._parse_upload_ready_eval(
+            dual_payload,
+            expected_total=2,
+            expected_names=["shot.png", "doc.pdf"],
+            group_selector=web_worker.DOC_UPLOAD_SELECTOR,
+            expected_group_count=1,
+            expected_group_names=["doc.pdf"],
+        )
+        self.assertTrue(ready, msg=f"Anonymous PNG + named PDF dual preview must be ready: {detail}")
+        self.assertFalse(busy)
+        self.assertEqual(mounted, 2)
+        self.assertEqual(detail, "ready")
+
+        # Positive 2: End-to-end Node DOM (task toggle + anonymous PNG chip + named PDF chip + cleared inputs) -> ready=True!
+        dom_dual = {
+            "bodyChildren": [
+                {
+                    "tag": "button",
+                    "attrs": {"aria-label": "移除 任务", "aria-pressed": "true"},
+                    "text": "任务",
+                },
+                {
+                    "tag": "uploader",
+                    "children": [
+                        {
+                            "tag": "uploader-file-preview",
+                            "children": [{"tag": "img", "attrs": {"src": "blob:https://gemini.google.com/img-1"}}],
+                        },
+                        {"tag": "uploader-file-preview", "text": "doc.pdf"},
+                        {
+                            "tag": "input",
+                            "className": "hidden-file-input",
+                            "attrs": {"type": "file", "accept": "image/*"},
+                            "files": [],
+                        },
+                        {
+                            "tag": "input",
+                            "className": "hidden-file-input",
+                            "attrs": {"type": "file", "accept": ".pdf,.txt"},
+                            "files": [],
+                        },
+                    ],
+                },
+            ]
+        }
+        dom_dual_out = self._eval_dom_in_node(dom_dual, web_worker.UPLOAD_READY_DOM_EXPR)
+        self.assertEqual(dom_dual_out["preview_count"], 2, msg=dom_dual_out)
+        self.assertEqual(dom_dual_out["preview_names"], ["doc.pdf"], msg=dom_dual_out)
+        self.assertEqual(dom_dual_out["input_names"], [], msg=dom_dual_out)
+        ready_dom, busy_dom, mounted_dom, detail_dom = web_worker._parse_upload_ready_eval(
+            {"result": {"result": json.dumps(dom_dual_out)}},
+            expected_total=2,
+            expected_names=["shot.png", "doc.pdf"],
+        )
+        self.assertTrue(ready_dom, msg=detail_dom)
+        self.assertFalse(busy_dom)
+        self.assertEqual(mounted_dom, 2)
+
+        # Negative 1: Non-media PDF filename mismatch is STILL strictly rejected!
+        wrong_pdf_payload = {
+            "result": {
+                "result": json.dumps(
+                    {
+                        "busy": False,
+                        "mounted_count": 2,
+                        "preview_count": 2,
+                        "input_files_count": 0,
+                        "selector_counts": {web_worker.MEDIA_UPLOAD_SELECTOR: 0, web_worker.DOC_UPLOAD_SELECTOR: 0},
+                        "input_names": [],
+                        "preview_names": ["other.pdf"],
+                        "ready": True,
+                    }
+                )
+            }
+        }
+        r_wp, _, _, d_wp = web_worker._parse_upload_ready_eval(
+            wrong_pdf_payload,
+            expected_total=2,
+            expected_names=["shot.png", "doc.pdf"],
+        )
+        self.assertFalse(r_wp, msg="Wrong PDF filename must still be rejected")
+        self.assertIn("missing_mounted_files=['doc.pdf']", d_wp)
+
+        # Negative 2: When input_names is non-empty, original full expected_names check stays enforced!
+        nonempty_in_payload = {
+            "result": {
+                "result": json.dumps(
+                    {
+                        "busy": False,
+                        "mounted_count": 2,
+                        "preview_count": 2,
+                        "input_files_count": 1,
+                        "selector_counts": {web_worker.MEDIA_UPLOAD_SELECTOR: 0, web_worker.DOC_UPLOAD_SELECTOR: 1},
+                        "input_names": ["doc.pdf"],
+                        "preview_names": ["doc.pdf"],
+                        "ready": True,
+                    }
+                )
+            }
+        }
+        r_in, _, _, d_in = web_worker._parse_upload_ready_eval(
+            nonempty_in_payload,
+            expected_total=2,
+            expected_names=["shot.png", "doc.pdf"],
+        )
+        self.assertFalse(r_in, msg="Non-empty input_names must keep full expected_names enforcement")
+        self.assertIn("missing_mounted_files=['shot.png']", d_in)
+
+    # --- R2 Tightening 1: Named wrong media preview consumes slot (anon_preview_slots=0 < 1) -> rejected ---
+    def test_r2_named_wrong_media_preview_has_zero_anon_slots_and_is_rejected(self) -> None:
+        wrong_media_payload = {
+            "result": {
+                "result": json.dumps(
+                    {
+                        "busy": False,
+                        "mounted_count": 1,
+                        "preview_count": 1,
+                        "input_files_count": 0,
+                        "selector_counts": {
+                            web_worker.MEDIA_UPLOAD_SELECTOR: 0,
+                            web_worker.DOC_UPLOAD_SELECTOR: 0,
+                        },
+                        "input_names": [],
+                        "preview_names": ["other.png"],
+                        "ready": True,
+                    }
+                )
+            }
+        }
+        ready, busy, mounted, detail = web_worker._parse_upload_ready_eval(
+            wrong_media_payload,
+            expected_total=1,
+            expected_names=["shot.png"],
+            group_selector=web_worker.MEDIA_UPLOAD_SELECTOR,
+            expected_group_count=1,
+            expected_group_names=["shot.png"],
+        )
+        self.assertFalse(ready, msg=f"preview_names=['other.png'] leaves 0 anon slots and must reject shot.png: {detail}")
+        self.assertFalse(busy)
+        self.assertEqual(mounted, 1)
+        self.assertIn("missing_mounted_files=['shot.png']", detail)
+
+        # Two expected images with 2 previews where 1 is named "other.png" -> only 1 anon slot < 2 missing media -> rejected!
+        two_media_payload = {
+            "result": {
+                "result": json.dumps(
+                    {
+                        "busy": False,
+                        "mounted_count": 2,
+                        "preview_count": 2,
+                        "input_files_count": 0,
+                        "selector_counts": {
+                            web_worker.MEDIA_UPLOAD_SELECTOR: 0,
+                            web_worker.DOC_UPLOAD_SELECTOR: 0,
+                        },
+                        "input_names": [],
+                        "preview_names": ["other.png"],
+                        "ready": True,
+                    }
+                )
+            }
+        }
+        r2, _, _, d2 = web_worker._parse_upload_ready_eval(
+            two_media_payload,
+            expected_total=2,
+            expected_names=["a.png", "b.png"],
+        )
+        self.assertFalse(r2, msg=f"1 anon slot cannot satisfy 2 missing images: {d2}")
+        self.assertIn("missing_mounted_files=", d2)
+
+    # --- R2 Tightening 2: Expected shot.png + doc.pdf with 2 anonymous previews & doc_input_cnt=0 -> rejected ---
+    def test_r2_expected_media_plus_pdf_with_all_anonymous_previews_and_zero_doc_input_rejected(self) -> None:
+        all_anon_payload = {
+            "result": {
+                "result": json.dumps(
+                    {
+                        "busy": False,
+                        "mounted_count": 2,
+                        "preview_count": 2,
+                        "input_files_count": 0,
+                        "selector_counts": {
+                            web_worker.MEDIA_UPLOAD_SELECTOR: 0,
+                            web_worker.DOC_UPLOAD_SELECTOR: 0,
+                        },
+                        "input_names": [],
+                        "preview_names": [],
+                        "ready": True,
+                    }
+                )
+            }
+        }
+        # Rejected during per-group DOC check AND during final full-batch confirmation (group_selector=None)
+        for grp_sel, grp_cnt, grp_names in (
+            (web_worker.DOC_UPLOAD_SELECTOR, 1, ["doc.pdf"]),
+            (None, 0, None),
+        ):
+            ready, busy, mounted, detail = web_worker._parse_upload_ready_eval(
+                all_anon_payload,
+                expected_total=2,
+                expected_names=["shot.png", "doc.pdf"],
+                group_selector=grp_sel,
+                expected_group_count=grp_cnt,
+                expected_group_names=grp_names,
+            )
+            self.assertFalse(ready, msg=f"Missing doc.pdf with doc_input_cnt=0 must reject (grp={grp_sel}): {detail}")
+            self.assertFalse(busy)
+            self.assertEqual(mounted, 2)
+            self.assertIn("missing_mounted_files=['doc.pdf']", detail)
+
 
 if __name__ == "__main__":
     unittest.main()

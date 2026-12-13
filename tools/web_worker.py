@@ -893,10 +893,36 @@ def _activate_task_mode(
 def _find_model_option(text: str, want_label: str) -> str | None:
     escaped = re.escape(want_label)
     role_pat = r'(?:menuitemradio|menuitem|option)'
-    return (
+    direct = (
         find_ref(text, rf'{role_pat} "\s*(?:gemini\s+)?4\s+{escaped}(?![A-Za-z0-9])[^"]*"')
         or find_ref(text, rf'{role_pat} "\s*(?:gemini\s+)?{escaped}(?![A-Za-z0-9])[^"]*"')
     )
+    if direct:
+        return direct
+    other_label = (
+        "Neon"
+        if want_label.lower() == "carbon"
+        else ("Carbon" if want_label.lower() == "neon" else None)
+    )
+    other_pat = (
+        re.compile(rf'(?<![A-Za-z0-9]){re.escape(other_label)}(?![A-Za-z0-9])', re.IGNORECASE)
+        if other_label
+        else None
+    )
+    prefixed_pat = re.compile(
+        rf'{role_pat} "([^"]*(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])[^"]*)"',
+        re.IGNORECASE,
+    )
+    for line in (text or "").splitlines():
+        m = prefixed_pat.search(line)
+        if not m:
+            continue
+        if other_pat and other_pat.search(m.group(1)):
+            continue
+        ref_m = REF_RE.search(line[m.end() :]) or REF_RE.search(line)
+        if ref_m:
+            return "@" + ref_m.group(1)
+    return None
 
 
 def _ensure_model_selected(
@@ -947,9 +973,12 @@ def _ensure_model_selected(
         snap2 = take_snapshot(runner, page_id)
         mref = _find_model_option(snap2, want_label)
     if not mref:
-        sleep_fn(0.3)
-        snap2 = take_snapshot(runner, page_id)
-        mref = _find_model_option(snap2, want_label)
+        for _ in range(3):
+            sleep_fn(0.4)
+            snap2 = take_snapshot(runner, page_id)
+            mref = _find_model_option(snap2, want_label)
+            if mref:
+                break
     if not mref:
         raise RuntimeError(
             f"[{job_id}] target model option '4 {want_label}' not found; aborting before send"
@@ -1101,9 +1130,19 @@ UPLOAD_READY_DOM_EXPR = (
     " ];"
     " const rawChips = [...document.querySelectorAll(chipSels.join(','))];"
     " const topChips = rawChips.filter(c => !rawChips.some(o => o !== c && o.contains(c)));"
-    " const rmBtns = document.querySelectorAll("
-    "   'button[aria-label*=\"移除\"], button[aria-label*=\"Remove file\"], button[aria-label*=\"Remove attachment\"]'"
-    " ).length;"
+    " const rmPreviewSel = 'uploader, uploader-file-preview, .file-preview-container, [class*=\"file-preview\"], [class*=\"attachment-chip\"], [data-test-id*=\"file-preview\"]';"
+    " const rmExplicitRe = /(?:移除|删除)(?:该|此)?(?:文件|附件|图片|图像|视频)|Remove\\s+(?:file|attachment|image|video)/i;"
+    " const rmTaskRe = /(?:任务|Tasks?)/i;"
+    " const pressedAttr = 'aria' + '-pressed';"
+    " const rmBtns = [...document.querySelectorAll("
+    "   'button[aria-label*=\"移除\"], button[aria-label*=\"删除\"], button[aria-label*=\"Remove\"], button[aria-label*=\"remove\"]'"
+    " )].filter(b => {"
+    "   const aria = b.getAttribute ? (b.getAttribute('aria-label') || '') : '';"
+    "   if (rmTaskRe.test(aria)) return false;"
+    "   if ((b.getAttribute ? (b.getAttribute(pressedAttr) || '') : '').toLowerCase() === 'true') return false;"
+    "   const inPrev = Boolean(b.closest && b.closest(rmPreviewSel));"
+    "   return inPrev || rmExplicitRe.test(aria);"
+    " }).length;"
     " const blobImgs = document.querySelectorAll('img[src^=\"blob:\"]').length;"
     " const previewCount = topChips.length > 0 ? topChips.length : Math.max(rmBtns, blobImgs);"
     " const previewNames = [];"
@@ -1198,9 +1237,10 @@ def _parse_upload_ready_eval(
             return False, False, 0, "invalid_json"
     if isinstance(val, dict):
         busy = bool(val.get("busy", False))
+        preview_cnt = _safe_nonneg_int(val.get("preview_count"))
         mounted = max(
             _safe_nonneg_int(val.get("mounted_count")),
-            _safe_nonneg_int(val.get("preview_count")),
+            preview_cnt,
             _safe_nonneg_int(val.get("input_files_count")),
         )
         if busy:
@@ -1217,11 +1257,9 @@ def _parse_upload_ready_eval(
 
         raw_in_names = val.get("input_names")
         raw_prev_names = val.get("preview_names")
-        reported_names: list[str] = []
-        if isinstance(raw_in_names, list):
-            reported_names.extend(str(x) for x in raw_in_names if x)
-        if isinstance(raw_prev_names, list):
-            reported_names.extend(str(x) for x in raw_prev_names if x)
+        in_names = [str(x) for x in raw_in_names if x] if isinstance(raw_in_names, list) else []
+        prev_names = [str(x) for x in raw_prev_names if x] if isinstance(raw_prev_names, list) else []
+        reported_names = in_names + prev_names
 
         # Per-group selector verification when selector_counts is reported by DOM.
         sel_counts = val.get("selector_counts")
@@ -1231,7 +1269,7 @@ def _parse_upload_ready_eval(
                 grp_names_ok = bool(
                     expected_group_names and _all_names_present(expected_group_names, reported_names)
                 )
-                if grp_cnt < int(expected_group_count) and not grp_names_ok:
+                if grp_cnt < int(expected_group_count) and not grp_names_ok and preview_cnt < req_total:
                     return (
                         False,
                         False,
@@ -1239,17 +1277,48 @@ def _parse_upload_ready_eval(
                         f"group {group_selector} count={grp_cnt} < expected={expected_group_count}",
                     )
 
-        # Whenever filenames are reported in DOM/input, every expected attachment name must be present.
-        if expected_names and reported_names and not _all_names_present(expected_names, reported_names):
-            missing = [
-                n for n in expected_names if not any(n.lower() in b.lower() for b in reported_names)
+        # Whenever DOM name/selector telemetry is present, verify both non-media document names and
+        # media names (allowing unnamed media only up to available anonymous preview chip slots).
+        has_dom_name_telemetry = (
+            isinstance(raw_in_names, list)
+            or isinstance(raw_prev_names, list)
+            or isinstance(sel_counts, dict)
+        )
+        if expected_names and has_dom_name_telemetry:
+            expected_media = [
+                n for n in expected_names if Path(n).suffix.lower() in MEDIA_ATTACHMENT_EXTS
             ]
-            return (
-                False,
-                False,
-                mounted,
-                f"missing_mounted_files={missing}",
+            expected_non_media = [
+                n for n in expected_names if Path(n).suffix.lower() not in MEDIA_ATTACHMENT_EXTS
+            ]
+            missing_non_media = [
+                n for n in expected_non_media if not any(n.lower() in b.lower() for b in reported_names)
+            ]
+            doc_input_cnt = (
+                _safe_nonneg_int(sel_counts.get(DOC_UPLOAD_SELECTOR))
+                if isinstance(sel_counts, dict)
+                else 0
             )
+            if missing_non_media and (reported_names or doc_input_cnt < len(expected_non_media)):
+                return (
+                    False,
+                    False,
+                    mounted,
+                    f"missing_mounted_files={missing_non_media}",
+                )
+
+            missing_media = [
+                n for n in expected_media if not any(n.lower() in b.lower() for b in reported_names)
+            ]
+            if missing_media:
+                anon_preview_slots = max(0, preview_cnt - len(prev_names))
+                if not (not in_names and preview_cnt >= req_total and len(missing_media) <= anon_preview_slots):
+                    return (
+                        False,
+                        False,
+                        mounted,
+                        f"missing_mounted_files={missing_media}",
+                    )
 
         return True, False, mounted, "ready"
     if val is True:
@@ -1928,25 +1997,35 @@ APPROVAL_CARD_DOM_EXPR = (
     "     if (crossesTurnBoundary(el, 'tool_permission', btn, true)) break;"
     "     const txt = (el.innerText || el.textContent || '').trim();"
     "     if (txt.length >= 25 && txt.length <= 4000 && toolPermRe.test(txt)) {"
-    "       const linesEl = txt.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);"
-    "       if (linesEl.length && connectorExactRe.test(linesEl[0])) { card = el; break; }"
-    "       const mPhrase = toolPermRe.exec(txt);"
-    "       const preTxt = mPhrase ? txt.slice(0, mPhrase.index).trim() : '';"
-    "       const parent = el.parentElement;"
-    "       const elIsTurn = Boolean(el.matches && el.matches(turnBlockSelAll));"
-    "       const parentIsTurn = Boolean(parent && parent.matches && parent.matches(turnBlockSelAll));"
-    "       if (!preTxt && !elIsTurn && !parentIsTurn && parent && !crossesTurnBoundary(parent, 'tool_permission', btn, true)) {"
-    "         const pTxt = (parent.innerText || parent.textContent || '').trim();"
-    "         const extraHead = pTxt.length > txt.length ? pTxt.replace(txt, '').trim() : '';"
-    "         if (pTxt.length <= 4000 && extraHead.length <= 80 && connectorExactRe.test(extraHead)) {"
-    "           card = parent;"
-    "           break;"
-    "         }"
-    "       }"
     "       card = el;"
     "       break;"
     "     }"
     "     if (nonButtonOwnedText(el).length >= 8) break;"
+    "   }"
+    " }"
+    " if (card) {"
+    "   const txt = (card.innerText || card.textContent || '').trim();"
+    "   const linesCard = txt.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);"
+    "   const cardIsTurn = Boolean(card.matches && card.matches(turnBlockSelAll));"
+    "   if (!(linesCard.length && connectorExactRe.test(linesCard[0])) && !cardIsTurn) {"
+    "     const mPhrase = toolPermRe.exec(txt);"
+    "     const preTxt = mPhrase ? txt.slice(0, mPhrase.index).trim() : '';"
+    "     if (!preTxt) {"
+    "       let p = card.parentElement;"
+    "       for (let depth = 0; depth < 3 && p; depth++, p = p.parentElement) {"
+    "         if ((p.matches && p.matches(turnBlockSelAll)) || crossesTurnBoundary(p, 'tool_permission', btn, true)) break;"
+    "         const pTxt = (p.innerText || p.textContent || '').trim();"
+    "         if (pTxt === txt) continue;"
+    "         if (pTxt.length > txt.length && pTxt.length <= 4000 && pTxt.endsWith(txt)) {"
+    "           const rawHead = pTxt.slice(0, pTxt.length - txt.length);"
+    "           const extraHead = rawHead.trim();"
+    "           if (/(?:\\r?\\n)\\s*$/.test(rawHead) && extraHead.length <= 80 && connectorExactRe.test(extraHead)) {"
+    "             card = p;"
+    "           }"
+    "         }"
+    "         break;"
+    "       }"
+    "     }"
     "   }"
     " }"
     " if (!card) return JSON.stringify({button_count: 1, ambiguous: false, card_found: false, card_kind: 'tool_permission', reject_reason: 'approval_card_not_found'});"
