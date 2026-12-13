@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import concurrent.futures
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -48,15 +49,103 @@ DEFAULT_RETRIES = 1
 DEFAULT_WATCHDOG_SEC = 35
 DEFAULT_POLL_SEC = 3.0
 DEFAULT_LOCK_TIMEOUT_SEC = 120.0
+DEFAULT_BROWSER_UI_LOCK_TIMEOUT_SEC = 600.0
+DEFAULT_MODEL_SELECTOR_WAIT_SEC = 8.0
+DEFAULT_MODEL_SELECTOR_POLL_SEC = 0.5
+DEFAULT_MODEL_CONFIRM_ATTEMPTS = 5
+DEFAULT_MODEL_CONFIRM_POLL_SEC = 0.4
+DEFAULT_PRESEND_VERIFY_ATTEMPTS = 4
+DEFAULT_PRESEND_VERIFY_POLL_SEC = 0.4
+DEFAULT_RESCUE_IDLE_SEC = 90.0
+DEFAULT_RESCUE_MAX_NUDGES = 3
+DEFAULT_STALE_REAP_SEC = 3600.0
+DEFAULT_RESCUE_RENDER_TIMEOUT_SEC = 15.0
+DEFAULT_ACTIVE_CMDS_MAX_AGE_SEC = 300.0
+DEFAULT_UPLOAD_READY_MAX_POLLS = 20
+
+MODEL_SELECTOR_PATTERN = (
+    r'button "(?:打开模式选择器|[Oo]pen [Mm]ode (?:[Ss]elector|[Pp]icker)'
+    r'|[Ss]elect [Mm]odel|[Cc]hoose [Mm]odel|[Ss]witch [Mm]odel)'
+)
+TASK_BUTTON_RE = r'button "(?:任务|Tasks?)"'
+TASK_ACTIVE_BUTTON_RE = r'button "[^"]*(?:取消选择|移除|退出|Deselect|Remove|Exit)[^"]*(?:任务|Tasks?)[^"]*"'
+PROMPT_TEXTBOX_RE = r'textbox "(?:为 Gemini 输入提示|Enter a prompt for Gemini|Ask Gemini|Message Gemini|Prompt)"'
+SEND_BUTTON_RE = r'button "(?:发送|Send(?:\s+message)?)"'
+NEW_CHAT_RE = r'(?:link|button) "(?:发起新对话|新对话|New chat)"'
+STOP_GENERATING_RE = r'button "(?:停止回答|停止生成|Stop response|Stop generating|Stop)"'
+ALLOW_BUTTON_RE = r'button "(?:允许|Allow)"'
+
+MEDIA_ATTACHMENT_EXTS = frozenset({
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".bmp",
+    ".svg",
+    ".avif",
+    ".heic",
+    ".heif",
+    ".mp4",
+    ".mov",
+    ".webm",
+    ".mkv",
+    ".avi",
+    ".m4v",
+})
+MEDIA_UPLOAD_SELECTOR = 'input.hidden-file-input[accept*="image"]'
+DOC_UPLOAD_SELECTOR = 'input.hidden-file-input[accept*=".pdf"]'
+
+ALLOWED_RESCUE_BRIDGE_TOOLS = frozenset({
+    "claim_job",
+    "list_files",
+    "read_files",
+    "grep_files",
+    "write_file",
+    "edit_file",
+    "run_command",
+    "submit_done",
+})
+SENSITIVE_REVIEW_PHRASES_RE = re.compile(
+    r"(?:请审核你认为可能敏感的操作和信息"
+    r"|要允许\s*Gemini\s*共享信息来完成任务吗"
+    r"|allow\s+gemini\s+to\s+share\s+information"
+    r"|review\s+potentially\s+sensitive)",
+    re.IGNORECASE,
+)
+HARD_ERROR_TEXT_RE = re.compile(
+    r"(?:已达到[^\n]{0,20}(?:使用上限|限额|限制)"
+    r"|reached\s+your\s+[^\n]{0,20}limit"
+    r"|usage\s+limit|rate\s+limit|quota\s+exceeded"
+    r"|出了点问题|something\s+went\s+wrong"
+    r"|无法继续此对话|conversation\s+[^\n]{0,20}unavailable)",
+    re.IGNORECASE,
+)
+THINKING_TEXT_RE = re.compile(
+    r"(?:正在思考|思考中|Thinking(?:\.\.\.|…)?|正在运行|Running(?:\.\.\.|…)?|Generating(?:\.\.\.|…)?|正在生成)",
+    re.IGNORECASE,
+)
+STOPPED_TURN_EVIDENCE_RE = re.compile(
+    r"(?:(?:^|[\s\n•·\-✓✔【\[])(?:完成|已完成|任务已完成|已停止|Completed|Task completed|Stopped|Done)(?:$|[\s\n。！!】\]])"
+    r"|(?:状态|Status)\s*[：:]\s*(?:完成|已完成|Completed|Done|Stopped)\b)"
+)
 
 OrcaRunner = Callable[..., dict[str, Any]]
+
+
+def resolve_orca_command() -> str:
+    """Resolve the Orca CLI executable, prioritizing ORCA_CLI_COMMAND env var."""
+    env_cmd = os.environ.get("ORCA_CLI_COMMAND", "").strip()
+    if env_cmd:
+        return shutil.which(env_cmd) or env_cmd
+    return shutil.which("orca") or "orca"
 
 
 def run_orca(
     args: list[str], stdin_text: str | None = None, timeout: int = 45
 ) -> dict[str, Any]:
     """Invoke the local `orca` CLI with explicit UTF-8 encoding."""
-    orca_bin = shutil.which("orca") or "orca"
+    orca_bin = resolve_orca_command()
     proc = subprocess.run(
         [orca_bin, *args],
         input=stdin_text,
@@ -84,14 +173,27 @@ def run_orca(
     return {"ok": True, "text": out}
 
 
-def find_ref(snapshot_text: str, pattern: str) -> str | None:
+def find_ref(snapshot_text: str, pattern: str, *, flags: int = re.IGNORECASE) -> str | None:
     """Find the first interactive accessibility ref matching regex `pattern`."""
     for line in (snapshot_text or "").splitlines():
-        if re.search(pattern, line):
+        if re.search(pattern, line, flags):
             match = REF_RE.search(line)
             if match:
                 return "@" + match.group(1)
     return None
+
+
+def find_all_refs(snapshot_text: str, pattern: str, *, flags: int = re.IGNORECASE) -> list[str]:
+    """Find all interactive accessibility refs matching regex `pattern`."""
+    refs: list[str] = []
+    for line in (snapshot_text or "").splitlines():
+        if re.search(pattern, line, flags):
+            match = REF_RE.search(line)
+            if match:
+                ref = "@" + match.group(1)
+                if ref not in refs:
+                    refs.append(ref)
+    return refs
 
 
 def _effects_lines(orca_result: dict[str, Any]) -> str:
@@ -117,6 +219,27 @@ class AccountLock(bridge_server.PersistentFileLock):
     ) -> None:
         super().__init__(
             Path(state_dir) / "locks" / f"account_{int(account)}.lock",
+            timeout_sec=timeout_sec,
+            poll_sec=poll_sec,
+        )
+
+
+class BrowserUILock(bridge_server.PersistentFileLock):
+    """Global cross-process OS file lock serializing Orca embedded browser UI focus windows.
+
+    Strict lock hierarchy (never inverted): BrowserUILock -> job_<id>.lock.
+    Never acquire BrowserUILock while holding job_<id>.lock or AccountLock.
+    """
+
+    def __init__(
+        self,
+        state_dir: Path | str,
+        *,
+        timeout_sec: float = DEFAULT_BROWSER_UI_LOCK_TIMEOUT_SEC,
+        poll_sec: float = 0.05,
+    ) -> None:
+        super().__init__(
+            Path(state_dir) / "locks" / "browser_ui.lock",
             timeout_sec=timeout_sec,
             poll_sec=poll_sec,
         )
@@ -279,14 +402,160 @@ def count_bridge_calls(
     return count
 
 
-def count_active_jobs_by_account(state_dir: Path | str) -> dict[int, int]:
+def read_last_bridge_call(
+    state_dir: Path | str,
+    job_id: str,
+    *,
+    attempt: int | None = None,
+) -> dict[str, Any] | None:
+    """Read the latest valid JSON call record from calls/<job_id>.jsonl."""
+    log_path = bridge_server.call_log_path(state_dir, job_id)
+    if not log_path.is_file():
+        return None
+    last_rec: dict[str, Any] | None = None
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if attempt is not None:
+                    rec_att = rec.get("attempt")
+                    if rec_att is not None and int(rec_att) != int(attempt):
+                        continue
+                last_rec = rec
+    except OSError:
+        return None
+    return last_rec
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if process `pid` is currently alive and has not exited."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            k32.GetExitCodeProcess.restype = ctypes.c_int
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+            handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+            try:
+                exit_code = ctypes.c_uint32(0)
+                if not k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                return int(exit_code.value) == STILL_ACTIVE
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def read_active_commands_by_job(
+    state_dir: Path | str,
+    *,
+    max_age_sec: float = DEFAULT_ACTIVE_CMDS_MAX_AGE_SEC,
+    now_fn: Callable[[], float] = time.time,
+    pid_alive_fn: Callable[[int], bool] | None = None,
+) -> dict[str, int]:
+    """Read real-time in-flight command counts per job from <state_dir>/active-cmds.json.
+
+    Returns `{}` when the bridge PID is dead or the snapshot timestamp is stale/invalid,
+    preventing crashed or restarted bridges from wedging rescue patrol.
+    """
+    path = bridge_server.active_cmds_path(state_dir)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+
+    raw_pid = data.get("bridge_pid", data.get("pid"))
+    if not isinstance(raw_pid, int) or isinstance(raw_pid, bool) or raw_pid <= 0:
+        return {}
+    alive_checker = pid_alive_fn or _is_pid_alive
+    if not alive_checker(raw_pid):
+        return {}
+
+    updated_at = data.get("updated_at")
+    if not isinstance(updated_at, (int, float)) or isinstance(updated_at, bool):
+        return {}
+    age = float(now_fn()) - float(updated_at)
+    if max_age_sec > 0 and (age > float(max_age_sec) or age < -30.0):
+        return {}
+
+    by_job = data.get("by_job")
+    if not isinstance(by_job, dict):
+        return {}
+    out: dict[str, int] = {}
+    for k, v in by_job.items():
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            out[str(k)] = v
+    return out
+
+
+def _job_last_activity_epoch(job: dict[str, Any], state_dir: Path | str) -> float | None:
+    jid = str(job.get("job_id") or "")
+    last_call = read_last_bridge_call(state_dir, jid) if jid else None
+    candidates: list[float] = []
+    if last_call and isinstance(last_call.get("epoch"), (int, float)):
+        candidates.append(float(last_call["epoch"]))
+    for key in ("last_rescue_at", "dispatched_at", "created_at"):
+        val = job.get(key)
+        if isinstance(val, (int, float)) and val > 0:
+            candidates.append(float(val))
+    return max(candidates) if candidates else None
+
+
+def count_active_jobs_by_account(
+    state_dir: Path | str,
+    *,
+    stale_reap_sec: float = DEFAULT_STALE_REAP_SEC,
+    now_fn: Callable[[], float] = time.time,
+) -> dict[int, int]:
     counts: dict[int, int] = defaultdict(int)
+    active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn)
+    now = now_fn()
     for job in load_all_jobs(state_dir):
         status = str(job.get("status") or "").lower()
         if status not in POLLABLE_JOB_STATUSES:
             continue
         if read_verified_done(job) is not None:
             continue
+        jid = str(job.get("job_id") or "")
+        # Stale abandoned jobs older than stale_reap_sec with 0 active commands no longer pollute balance.
+        if active_cmds.get(jid, 0) == 0 and stale_reap_sec > 0:
+            last_act = _job_last_activity_epoch(job, state_dir)
+            if last_act is not None and (now - last_act) >= float(stale_reap_sec):
+                continue
         acc = job.get("account")
         if isinstance(acc, int) and not isinstance(acc, bool):
             counts[acc] += 1
@@ -328,22 +597,37 @@ def build_dispatch_prompt(
         if readonly:
             work_clause = (
                 "本单为只读模式（readonly=true），严禁修改工作区任何文件，仅可用 "
-                "list_files/read_files/grep_files 及只读 git 查询（status/diff/log/show/rev-parse），"
+                "list_files/read_files(items=...,line_numbers=true)/grep_files 及只读 git 查询（status/diff/log/show/rev-parse）；"
+                "大型只读审计/多文件分析可原生开启单会话并行子代理分头调桥读取（仅主代理调用 submit_done），"
+            )
+            done_clause = (
+                f"完成后调用 submit_done(job_id=\"{job_id}\", attempt={attempt}, result={{...}}, summary_md=\"...\") 正式交卷。"
             )
         elif mode == "content":
             work_clause = (
-                "按 task_prompt 要求生成内容与产物（如需落盘用 write_file/edit_file），"
+                "按 task_prompt 要求生成内容与产物（批量修改用 edit_file(edits=[...])，长脚本先 write_file 落盘再跑，"
+                "超 30s 命令用 run_command(background=true)+wait_sec，含哈希长报告可先 write_file 写 SUMMARY.md 再用 submit_done 传 summary_path）；"
+                "大型只读分析可原生开启单会话并行子代理分头调桥读取（写码禁多子代理同时改同一文件，且仅主代理调用 submit_done），"
+            )
+            done_clause = (
+                f"完成后调用 submit_done(job_id=\"{job_id}\", attempt={attempt}, result={{...}}, summary_md=\"...\" 或 summary_path=\"SUMMARY.md\") 正式交卷。"
             )
         else:
             work_clause = (
-                "用 list_files/read_files/grep_files 读文件，用 write_file/edit_file 修改，"
-                "用 run_command 跑完所需检查与测试直至通过，"
+                "用 list_files/read_files(items=...,line_numbers=true)/grep_files 读码，"
+                "批量修改用 edit_file(edits=[...])，长脚本先 write_file 落盘再跑，"
+                "超 30s 命令用 run_command(background=true)+wait_sec 跑完检查与测试直至通过，"
+                "含哈希长报告可先 write_file 写 SUMMARY.md 再用 submit_done 传 summary_path；"
+                "大型只读审计/多文件分析可原生开启单会话并行子代理分头调桥读取（写码禁多子代理同时改同一文件，且仅主代理调用 submit_done），"
+            )
+            done_clause = (
+                f"完成后调用 submit_done(job_id=\"{job_id}\", attempt={attempt}, result={{...}}, summary_md=\"...\" 或 summary_path=\"SUMMARY.md\") 正式交卷。"
             )
         prompt = (
             f"请调用 @{app_name} 的 claim_job(job_id=\"{job_id}\", attempt={attempt}) "
             f"读取任务规格与文件列表（所有工具调用均携带 attempt={attempt}）；"
             f"{work_clause}"
-            f"完成后调用 submit_done(job_id=\"{job_id}\", attempt={attempt}, result={{...}}, summary_md=\"...\") 正式交卷。"
+            f"{done_clause}"
         )
         return _collapse_single_line(prompt)
 
@@ -375,28 +659,39 @@ def build_dispatch_prompt(
 
 
 def is_task_mode_active(snap: str, *, clicked_task: bool = False) -> bool:
-    """Check whether Gemini web UI snapshot confirms Task (`任务`) mode is active."""
-    if re.search(r'button "[^"]*(?:取消选择|移除|退出)[^"]*任务[^"]*"', snap):
+    """Check whether Gemini web UI snapshot explicitly confirms Task (`任务` / `Tasks`) mode is active."""
+    del clicked_task  # Missing 任务 button must never be treated as positive proof.
+    if re.search(TASK_ACTIVE_BUTTON_RE, snap, re.IGNORECASE):
         return True
     if re.search(
-        r'button "任务"[^\n]*\[[^\]]*(?:pressed|selected|checked|active)',
+        r'button "(?:任务|Tasks?)"[^\n]*\[[^\]]*(?:pressed|selected|checked|active)(?!\s*=\s*false)',
         snap,
         re.IGNORECASE,
-    ):
-        return True
-    if (
-        clicked_task
-        and find_ref(snap, r'button "任务"') is None
-        and find_ref(snap, r'textbox "为 Gemini 输入提示"') is not None
     ):
         return True
     return False
 
 
+def take_snapshot(runner: OrcaRunner, page_id: str) -> str:
+    """Capture the interactive accessibility snapshot text for `page_id`."""
+    res = runner(["snapshot", "--page", page_id, "--interactive"])
+    return str((res or {}).get("text") or "")
+
+
+def find_model_selector(snap: str) -> str | None:
+    """Locate the mode/model selector button ref in a Gemini snapshot (ZH/EN)."""
+    return find_ref(snap, MODEL_SELECTOR_PATTERN)
+
+
 def _is_model_selected(snap: str, want_label: str) -> bool:
-    return (
-        f"当前模式为“{want_label}”" in snap
-        or f'当前模式为"{want_label}"' in snap
+    if f"当前模式为“{want_label}”" in snap or f'当前模式为"{want_label}"' in snap:
+        return True
+    return bool(
+        re.search(
+            rf'button "[Oo]pen [Mm]ode (?:[Ss]elector|[Pp]icker)(?:(?!\bcurrent mode\b)[^"\n])*\bcurrent mode\b(?:\s+is\b|\s*:)\s*(?:["\'“]?\s*(?:gemini\s+)?(?:4\s+)?)?{re.escape(want_label)}\b',
+            snap,
+            re.IGNORECASE,
+        )
     )
 
 
@@ -404,13 +699,19 @@ def _dismiss_known_popups(
     runner: OrcaRunner, page_id: str, snap: str, sleep_fn: Callable[[float], None]
 ) -> bool:
     """Click known Gemini onboarding dialogs if present; return True if dismissed."""
-    skip_ref = find_ref(snap, r'button "不关联内容应用，直接使用"')
+    skip_ref = find_ref(
+        snap, r'button "(?:不关联内容应用，直接使用|Continue without[^"]*|Use without[^"]*)"'
+    )
     if skip_ref:
         runner(["click", "--page", page_id, "--element", skip_ref, "--json"])
         sleep_fn(0.6)
         return True
-    cont_ref = find_ref(snap, r'button "继续"')
-    if cont_ref and "将任务交给 Gemini" in snap:
+    cont_ref = find_ref(snap, r'button "(?:继续|Continue)"')
+    if cont_ref and re.search(
+        r"(?:将任务交给\s*Gemini|Hand off tasks|Delegate tasks|tasks to Gemini)",
+        snap,
+        re.IGNORECASE,
+    ):
         runner(["click", "--page", page_id, "--element", cont_ref, "--json"])
         sleep_fn(0.6)
         return True
@@ -424,10 +725,10 @@ def _navigate_fresh_chat(
     prev_chat_url: str | None,
     sleep_fn: Callable[[float], None],
 ) -> None:
-    """Fast-path click sidebar `发起新对话`, falling back to `orca goto`."""
+    """Fast-path click sidebar `发起新对话` / `New chat`, falling back to `orca goto`."""
     try:
         snap = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
-        new_chat_ref = find_ref(snap, r'(?:link|button) "发起新对话"')
+        new_chat_ref = find_ref(snap, NEW_CHAT_RE)
         if new_chat_ref:
             runner(["click", "--page", page_id, "--element", new_chat_ref, "--json"])
             for _ in range(8):
@@ -440,7 +741,7 @@ def _navigate_fresh_chat(
                 if cur and cur != prev_chat_url and not CHAT_URL_RE.search(cur):
                     return
                 snap_check = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
-                if find_ref(snap_check, r'button "任务"') and cur != prev_chat_url:
+                if find_ref(snap_check, TASK_BUTTON_RE) and cur != prev_chat_url:
                     return
     except Exception:
         pass
@@ -486,9 +787,9 @@ def _is_task_mode_confirmed(
     page_id: str,
     snap: str,
     *,
-    clicked_task: bool,
+    clicked_task: bool = False,
 ) -> bool:
-    """Prefer real DOM aria-pressed check; fall back to snapshot check only when DOM returns None."""
+    """Prefer real DOM aria-pressed check; fall back only to explicit active/pressed snapshot evidence."""
     dom_active = _query_dom_task_mode_active(runner, page_id)
     if dom_active is not None:
         return dom_active
@@ -501,7 +802,7 @@ def _activate_task_mode(
     job_id: str,
     sleep_fn: Callable[[float], None],
 ) -> str:
-    """Wait for `任务` button, click it, and strictly confirm Task mode activation."""
+    """Wait for `任务` / `Tasks` button, click it, and strictly confirm Task mode activation."""
     task_ref = None
     snap = ""
     for _ in range(25):
@@ -510,13 +811,13 @@ def _activate_task_mode(
             continue
         if _is_task_mode_confirmed(runner, page_id, snap, clicked_task=False):
             return snap
-        task_ref = find_ref(snap, r'button "任务"')
+        task_ref = find_ref(snap, TASK_BUTTON_RE)
         if task_ref:
             break
         sleep_fn(0.5)
 
     if not task_ref:
-        raise RuntimeError(f"[{job_id}] missing 任务 button on page {page_id}")
+        raise RuntimeError(f"[{job_id}] missing 任务/Tasks button on page {page_id}")
 
     for attempt in range(3):
         runner(["click", "--page", page_id, "--element", task_ref, "--json"])
@@ -526,7 +827,7 @@ def _activate_task_mode(
             snap = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
         if _is_task_mode_confirmed(runner, page_id, snap, clicked_task=True):
             return snap
-        next_ref = find_ref(snap, r'button "任务"')
+        next_ref = find_ref(snap, TASK_BUTTON_RE)
         if not next_ref:
             break
         task_ref = next_ref
@@ -538,6 +839,12 @@ def _activate_task_mode(
     )
 
 
+def _find_model_option(text: str, want_label: str) -> str | None:
+    return find_ref(text, rf'menuitemradio "[^"]*4 {want_label}"') or find_ref(
+        text, rf'menuitemradio "[^"]*{want_label}"'
+    )
+
+
 def _ensure_model_selected(
     runner: OrcaRunner,
     page_id: str,
@@ -545,39 +852,73 @@ def _ensure_model_selected(
     snap: str,
     model: str,
     sleep_fn: Callable[[float], None],
+    *,
+    max_wait_sec: float = DEFAULT_MODEL_SELECTOR_WAIT_SEC,
+    poll_sec: float = DEFAULT_MODEL_SELECTOR_POLL_SEC,
 ) -> str:
-    """Confirm target model (4 Neon / 4 Carbon) is active; abort before send on failure."""
+    """Confirm target model (4 Neon / 4 Carbon) is active, polling until selector renders."""
     want_label = "Carbon" if str(model).lower() == "carbon" else "Neon"
     if _is_model_selected(snap, want_label):
         return snap
 
-    mode_ref = find_ref(snap, r'button "打开模式选择器')
+    mode_ref = find_model_selector(snap)
+    if not mode_ref and _dismiss_known_popups(runner, page_id, snap, sleep_fn):
+        snap = take_snapshot(runner, page_id)
+        if _is_model_selected(snap, want_label):
+            return snap
+        mode_ref = find_model_selector(snap)
+
+    if not mode_ref:
+        eff_poll = max(0.05, float(poll_sec))
+        max_polls = max(0, int(round(max(0.0, float(max_wait_sec)) / eff_poll)))
+        for _ in range(max_polls):
+            sleep_fn(eff_poll)
+            snap = take_snapshot(runner, page_id)
+            if _dismiss_known_popups(runner, page_id, snap, sleep_fn):
+                snap = take_snapshot(runner, page_id)
+            if _is_model_selected(snap, want_label):
+                return snap
+            mode_ref = find_model_selector(snap)
+            if mode_ref:
+                break
+
     if not mode_ref:
         raise RuntimeError(
             f"[{job_id}] missing model selector; cannot confirm model 4 {want_label} before send"
         )
+
     res = runner(["click", "--page", page_id, "--element", mode_ref, "--json"])
-    lines = _effects_lines(res)
-    mref = find_ref(lines, rf'menuitemradio "[^"]*4 {want_label}"') or find_ref(
-        lines, rf'menuitemradio "[^"]*{want_label}"'
-    )
+    mref = _find_model_option(_effects_lines(res), want_label)
     if not mref:
-        snap2 = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
-        mref = find_ref(snap2, rf'menuitemradio "[^"]*4 {want_label}"') or find_ref(
-            snap2, rf'menuitemradio "[^"]*{want_label}"'
-        )
+        snap2 = take_snapshot(runner, page_id)
+        mref = _find_model_option(snap2, want_label)
+    if not mref:
+        sleep_fn(0.3)
+        snap2 = take_snapshot(runner, page_id)
+        mref = _find_model_option(snap2, want_label)
     if not mref:
         raise RuntimeError(
             f"[{job_id}] target model option '4 {want_label}' not found; aborting before send"
         )
+
     runner(["click", "--page", page_id, "--element", mref, "--json"])
     sleep_fn(0.3)
-    snap_after = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
-    if not _is_model_selected(snap_after, want_label):
-        raise RuntimeError(
-            f"[{job_id}] model selector did not confirm 4 {want_label} after click; aborting before send"
-        )
-    return snap_after
+    snap_after = take_snapshot(runner, page_id)
+    confirm_attempts = max(1, DEFAULT_MODEL_CONFIRM_ATTEMPTS)
+    for attempt in range(confirm_attempts):
+        if _is_model_selected(snap_after, want_label):
+            return snap_after
+        if _dismiss_known_popups(runner, page_id, snap_after, sleep_fn):
+            snap_after = take_snapshot(runner, page_id)
+            if _is_model_selected(snap_after, want_label):
+                return snap_after
+        if attempt + 1 < confirm_attempts:
+            sleep_fn(DEFAULT_MODEL_CONFIRM_POLL_SEC)
+            snap_after = take_snapshot(runner, page_id)
+
+    raise RuntimeError(
+        f"[{job_id}] model selector did not confirm 4 {want_label} after click; aborting before send"
+    )
 
 
 def _verify_ready_before_send(
@@ -585,22 +926,364 @@ def _verify_ready_before_send(
     page_id: str,
     job_id: str,
     model: str,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    *,
+    max_attempts: int = DEFAULT_PRESEND_VERIFY_ATTEMPTS,
+    poll_sec: float = DEFAULT_PRESEND_VERIFY_POLL_SEC,
 ) -> tuple[str, str]:
     """Verify Task mode active (real DOM aria-pressed preferred) + target model + textbox."""
     want_label = "Carbon" if str(model).lower() == "carbon" else "Neon"
-    snap = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
-    if not _is_task_mode_confirmed(runner, page_id, snap, clicked_task=True):
+    attempts = max(1, int(max_attempts))
+    task_ok = False
+    model_ok = False
+    box_ref: str | None = None
+
+    for attempt in range(attempts):
+        snap = take_snapshot(runner, page_id)
+        if _dismiss_known_popups(runner, page_id, snap, sleep_fn):
+            snap = take_snapshot(runner, page_id)
+        task_ok = _is_task_mode_confirmed(runner, page_id, snap, clicked_task=False)
+        model_ok = _is_model_selected(snap, want_label)
+        box_ref = find_ref(snap, PROMPT_TEXTBOX_RE)
+        if task_ok and model_ok and box_ref:
+            return snap, box_ref
+        if attempt + 1 < attempts:
+            sleep_fn(poll_sec)
+
+    if not task_ok:
         raise RuntimeError(
             f"[{job_id}] pre-send verification failed: 任务 mode is no longer active; aborting before send"
         )
-    if not _is_model_selected(snap, want_label):
+    if not model_ok:
         raise RuntimeError(
             f"[{job_id}] pre-send verification failed: target model 4 {want_label} is not selected on latest snapshot; aborting before send"
         )
-    box_ref = find_ref(snap, r'textbox "为 Gemini 输入提示"')
-    if not box_ref:
-        raise RuntimeError(f"[{job_id}] missing prompt textbox on verified snapshot on page {page_id}")
-    return snap, box_ref
+    raise RuntimeError(f"[{job_id}] missing prompt textbox on verified snapshot on page {page_id}")
+
+
+def classify_attachment_selector(file_path: str | Path) -> str:
+    """Route image/video files to the image file input and PDFs/docs to the document file input."""
+    ext = Path(file_path).suffix.lower()
+    if ext in MEDIA_ATTACHMENT_EXTS:
+        return MEDIA_UPLOAD_SELECTOR
+    return DOC_UPLOAD_SELECTOR
+
+
+def validate_attachment_file(raw_path: str | Path, *, job_id: str | None = None) -> Path:
+    """Validate an attachment path for hygiene, sensitive-file denylist, existence, and readability."""
+    prefix = f"[{job_id}] " if job_id else ""
+    raw_str = str(raw_path or "").strip()
+    if not raw_str:
+        raise ValueError(f"{prefix}attachment path must be non-empty")
+    bridge_server._validate_raw_path_hygiene(raw_str)
+
+    raw_p = Path(raw_str)
+    expanded = raw_p.expanduser()
+    if bridge_server._has_sensitive_part_sequence(raw_p.parts) or bridge_server._has_sensitive_part_sequence(
+        expanded.parts
+    ):
+        raise PermissionError(f"{prefix}sensitive attachment path blocked: {raw_path}")
+
+    resolved = expanded.resolve()
+    if bridge_server._has_sensitive_part_sequence(resolved.parts):
+        raise PermissionError(f"{prefix}sensitive attachment path blocked: {raw_path}")
+    if not resolved.is_file():
+        raise FileNotFoundError(f"{prefix}attachment file not found: {raw_path}")
+
+    try:
+        with resolved.open("rb") as handle:
+            handle.read(1)
+    except OSError as exc:
+        raise PermissionError(
+            f"{prefix}attachment file is not readable: {raw_path} ({exc})"
+        ) from exc
+    return resolved
+
+
+UPLOAD_READY_DOM_EXPR = (
+    "(() => {"
+    " const busy = Boolean(document.querySelector('[role=\"progressbar\"], .upload-progress, "
+    "[aria-busy=\"true\"][class*=\"upload\"], mat-progress-bar'));"
+    " const chipSels = ["
+    "   'uploader-file-preview', '.file-preview-container',"
+    "   '[class*=\"attachment-chip\"]', '[data-test-id*=\"file-preview\"]'"
+    " ];"
+    " const rawChips = [...document.querySelectorAll(chipSels.join(','))];"
+    " const topChips = rawChips.filter(c => !rawChips.some(o => o !== c && o.contains(c)));"
+    " const rmBtns = document.querySelectorAll("
+    "   'button[aria-label*=\"移除\"], button[aria-label*=\"Remove file\"], button[aria-label*=\"Remove attachment\"]'"
+    " ).length;"
+    " const blobImgs = document.querySelectorAll('img[src^=\"blob:\"]').length;"
+    " const previewCount = topChips.length > 0 ? topChips.length : Math.max(rmBtns, blobImgs);"
+    " const previewNames = [];"
+    " for (const c of topChips) {"
+    "   const t = (c.innerText || c.textContent || c.getAttribute('aria-label') || c.getAttribute('title') || '').trim();"
+    "   if (t) previewNames.push(t.slice(0, 200));"
+    " }"
+    " const selectorCounts = {};"
+    " const inputNames = [];"
+    " const trackSels = ['input.hidden-file-input[accept*=\"image\"]', 'input.hidden-file-input[accept*=\".pdf\"]'];"
+    " for (const sel of trackSels) {"
+    "   let cnt = 0;"
+    "   for (const inp of document.querySelectorAll(sel)) {"
+    "     if (inp.files) {"
+    "       cnt += inp.files.length;"
+    "       for (const f of inp.files) {"
+    "         if (f && f.name) inputNames.push(String(f.name));"
+    "       }"
+    "     }"
+    "   }"
+    "   selectorCounts[sel] = cnt;"
+    " }"
+    " let inputFilesCount = 0;"
+    " for (const inp of document.querySelectorAll('input.hidden-file-input[type=\"file\"], input[type=\"file\"]')) {"
+    "   if (inp.files) {"
+    "     inputFilesCount += inp.files.length;"
+    "     for (const f of inp.files) {"
+    "       if (f && f.name && !inputNames.includes(String(f.name))) inputNames.push(String(f.name));"
+    "     }"
+    "   }"
+    " }"
+    " const mounted = Math.max(previewCount, inputFilesCount);"
+    " return JSON.stringify({"
+    "   busy: busy,"
+    "   mounted_count: mounted,"
+    "   preview_count: previewCount,"
+    "   input_files_count: inputFilesCount,"
+    "   selector_counts: selectorCounts,"
+    "   input_names: inputNames,"
+    "   preview_names: previewNames,"
+    "   ready: (!busy && mounted > 0)"
+    " });"
+    "})()"
+)
+# Backward-compatible alias for tests/callers inspecting the upload readiness expression.
+UPLOAD_BUSY_DOM_EXPR = UPLOAD_READY_DOM_EXPR
+
+
+def _safe_nonneg_int(raw: Any) -> int:
+    if isinstance(raw, bool) or raw is None:
+        return 0
+    try:
+        val = int(raw)
+        return val if val >= 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _all_names_present(expected_names: list[str], reported_blobs: list[str]) -> bool:
+    if not expected_names:
+        return True
+    low_blobs = [str(b).lower() for b in reported_blobs if b]
+    if not low_blobs:
+        return False
+    for name in expected_names:
+        target = name.lower()
+        if not any(target in blob for blob in low_blobs):
+            return False
+    return True
+
+
+def _parse_upload_ready_eval(
+    res: Any,
+    *,
+    expected_total: int = 1,
+    expected_names: list[str] | None = None,
+    group_selector: str | None = None,
+    expected_group_count: int = 0,
+    expected_group_names: list[str] | None = None,
+) -> tuple[bool, bool, int, str]:
+    """Parse upload readiness DOM eval into `(ready, busy, mounted_count, detail)`.
+
+    Fail-closed: enforces non-busy state, cumulative mounted_count >= expected_total,
+    per-group selector count or group filename presence, and all reported filenames.
+    """
+    inner = res.get("result") if isinstance(res, dict) else None
+    val = inner.get("result") if isinstance(inner, dict) else None
+    if isinstance(val, str):
+        try:
+            val = json.loads(val)
+        except ValueError:
+            return False, False, 0, "invalid_json"
+    if isinstance(val, dict):
+        busy = bool(val.get("busy", False))
+        mounted = max(
+            _safe_nonneg_int(val.get("mounted_count")),
+            _safe_nonneg_int(val.get("preview_count")),
+            _safe_nonneg_int(val.get("input_files_count")),
+        )
+        if busy:
+            return False, True, mounted, f"busy=True, mounted_count={mounted}"
+
+        req_total = max(1, int(expected_total))
+        if mounted < req_total:
+            return (
+                False,
+                False,
+                mounted,
+                f"mounted_count={mounted} < expected_total={req_total}",
+            )
+
+        raw_in_names = val.get("input_names")
+        raw_prev_names = val.get("preview_names")
+        reported_names: list[str] = []
+        if isinstance(raw_in_names, list):
+            reported_names.extend(str(x) for x in raw_in_names if x)
+        if isinstance(raw_prev_names, list):
+            reported_names.extend(str(x) for x in raw_prev_names if x)
+
+        # Per-group selector verification when selector_counts is reported by DOM.
+        sel_counts = val.get("selector_counts")
+        if group_selector and expected_group_count > 0 and isinstance(sel_counts, dict):
+            if group_selector in sel_counts:
+                grp_cnt = _safe_nonneg_int(sel_counts.get(group_selector))
+                grp_names_ok = bool(
+                    expected_group_names and _all_names_present(expected_group_names, reported_names)
+                )
+                if grp_cnt < int(expected_group_count) and not grp_names_ok:
+                    return (
+                        False,
+                        False,
+                        mounted,
+                        f"group {group_selector} count={grp_cnt} < expected={expected_group_count}",
+                    )
+
+        # Whenever filenames are reported in DOM/input, every expected attachment name must be present.
+        if expected_names and reported_names and not _all_names_present(expected_names, reported_names):
+            missing = [
+                n for n in expected_names if not any(n.lower() in b.lower() for b in reported_names)
+            ]
+            return (
+                False,
+                False,
+                mounted,
+                f"missing_mounted_files={missing}",
+            )
+
+        return True, False, mounted, "ready"
+    if val is True:
+        return False, True, 0, "busy=True"
+    return False, False, 0, "invalid_dom_shape"
+
+
+def _poll_upload_ready(
+    runner: OrcaRunner,
+    page_id: str,
+    job_id: str,
+    sleep_fn: Callable[[float], None],
+    *,
+    polls: int,
+    expected_total: int,
+    expected_names: list[str],
+    group_selector: str | None = None,
+    expected_group_count: int = 0,
+    expected_group_names: list[str] | None = None,
+    initial_sleep: float = 0.5,
+) -> None:
+    if initial_sleep > 0:
+        sleep_fn(initial_sleep)
+    last_detail = "unknown"
+    last_err: str | None = None
+    for idx in range(polls):
+        try:
+            res = runner(["eval", "--page", page_id, "--expression", UPLOAD_READY_DOM_EXPR, "--json"])
+            ready, _busy, _mounted, detail = _parse_upload_ready_eval(
+                res,
+                expected_total=expected_total,
+                expected_names=expected_names,
+                group_selector=group_selector,
+                expected_group_count=expected_group_count,
+                expected_group_names=expected_group_names,
+            )
+            last_detail = detail
+            last_err = None
+            if ready:
+                return
+        except Exception as exc:
+            last_err = str(exc)
+        if idx + 1 < polls:
+            sleep_fn(0.5)
+
+    detail_msg = f"eval_error={last_err}" if last_err else last_detail
+    raise RuntimeError(
+        f"[{job_id}] attachment upload did not become ready after {polls} polls ({detail_msg}); aborting before send"
+    )
+
+
+def _upload_attachments(
+    runner: OrcaRunner,
+    page_id: str,
+    job_id: str,
+    attachments: list[str],
+    sleep_fn: Callable[[float], None],
+    *,
+    max_polls: int = DEFAULT_UPLOAD_READY_MAX_POLLS,
+) -> None:
+    """Validate & upload native attachments per group via `orca upload`, verifying every group & total mount."""
+    if not attachments:
+        return
+    media_files: list[str] = []
+    doc_files: list[str] = []
+    all_validated: list[Path] = []
+    for raw in attachments:
+        p = validate_attachment_file(raw, job_id=job_id)
+        all_validated.append(p)
+        if classify_attachment_selector(p) == MEDIA_UPLOAD_SELECTOR:
+            media_files.append(str(p))
+        else:
+            doc_files.append(str(p))
+
+    polls = max(1, int(max_polls))
+    cumulative_names: list[str] = []
+    non_empty_groups = [
+        (sel, grp)
+        for sel, grp in (
+            (MEDIA_UPLOAD_SELECTOR, media_files),
+            (DOC_UPLOAD_SELECTOR, doc_files),
+        )
+        if grp
+    ]
+    for grp_idx, (selector, group) in enumerate(non_empty_groups):
+        runner(
+            [
+                "upload",
+                "--page",
+                page_id,
+                "--selector",
+                selector,
+                "--files",
+                ",".join(group),
+                "--json",
+            ]
+        )
+        grp_names = [Path(f).name for f in group]
+        cumulative_names.extend(grp_names)
+        _poll_upload_ready(
+            runner,
+            page_id,
+            job_id,
+            sleep_fn,
+            polls=polls,
+            expected_total=len(cumulative_names),
+            expected_names=list(cumulative_names),
+            group_selector=selector,
+            expected_group_count=len(group),
+            expected_group_names=grp_names,
+            initial_sleep=1.0 if grp_idx == len(non_empty_groups) - 1 else 0.5,
+        )
+
+    # Final full-batch confirmation when multiple groups were uploaded.
+    if len(non_empty_groups) > 1:
+        _poll_upload_ready(
+            runner,
+            page_id,
+            job_id,
+            sleep_fn,
+            polls=min(5, polls),
+            expected_total=len(all_validated),
+            expected_names=[p.name for p in all_validated],
+            initial_sleep=0.0,
+        )
 
 
 def _reserve_job_attempt(
@@ -681,61 +1364,102 @@ def fire_account_batch(
     runner: OrcaRunner = run_orca,
     sleep_fn: Callable[[float], None] = time.sleep,
     now_fn: Callable[[], float] = time.time,
-    lock_timeout_sec: float = DEFAULT_LOCK_TIMEOUT_SEC,
+    lock_timeout_sec: float = DEFAULT_BROWSER_UI_LOCK_TIMEOUT_SEC,
     deadline_at: float | None = None,
     timeout_sec: float | None = None,
+    isolate_errors: bool | None = None,
 ) -> list[dict[str, Any]]:
-    """Dispatch all eligible jobs for one account via a single warm tab, then close it."""
+    """Dispatch eligible jobs for one account, holding global browser_ui.lock per single job UI window."""
     if not jobs:
         return []
     state_dir = Path(cfg["state_dir"])
     base_url = f"https://gemini.google.com/u/{account}/app?pli=1"
     results: list[dict[str, Any]] = []
+    first_exc: Exception | None = None
+    should_isolate = (len(jobs) > 1) if isolate_errors is None else bool(isolate_errors)
+    prev_chat_url: str | None = None
 
-    with AccountLock(state_dir, account, timeout_sec=lock_timeout_sec) as lock:
-        # Reserve attempt under shared per-job lock BEFORE opening any browser tab.
-        reserved: list[tuple[dict[str, Any], int]] = []
-        for job in jobs:
-            jid = job["job_id"]
-            should_fire, record, baseline_calls = _reserve_job_attempt(
-                state_dir,
-                jid,
-                account,
-                now_fn=now_fn,
-                deadline_at=deadline_at,
-                timeout_sec=timeout_sec,
-                expected_attempt=job.get("_retry_expected_attempt"),
-                max_retries=job.get("_retry_max_retries"),
-            )
-            if should_fire:
-                reserved.append((record, baseline_calls))
-            else:
-                results.append(record)
-
-        if not reserved:
-            return results
-
-        tab = runner(["tab", "create", "--url", base_url, "--json"])
-        page_id = tab["result"]["browserPageId"]
-        prev_chat_url: str | None = None
+    def _safe_close_tab(pid: str | None) -> None:
+        if not pid:
+            return
         try:
-            for idx, (latest, baseline_calls) in enumerate(reserved):
-                lock.touch()
-                jid = latest["job_id"]
-                t0 = now_fn()
-                eff_deadline = (
-                    deadline_at if deadline_at is not None else latest.get("deadline_at")
-                )
+            runner(["tab", "close", "--page", pid, "--json"])
+        except Exception:
+            pass
 
-                if idx > 0:
-                    _navigate_fresh_chat(runner, page_id, base_url, prev_chat_url, sleep_fn)
+    for job in jobs:
+        jid = job["job_id"]
+        # Reserve attempt under job_<id>.lock BEFORE acquiring BrowserUILock (never invert lock order).
+        should_fire, latest, baseline_calls = _reserve_job_attempt(
+            state_dir,
+            jid,
+            account,
+            now_fn=now_fn,
+            deadline_at=deadline_at,
+            timeout_sec=timeout_sec,
+            expected_attempt=job.get("_retry_expected_attempt"),
+            max_retries=job.get("_retry_max_retries"),
+        )
+        if not should_fire:
+            results.append(latest)
+            continue
 
+        t0 = now_fn()
+        eff_deadline = deadline_at if deadline_at is not None else latest.get("deadline_at")
+        eff_lock_timeout = float(lock_timeout_sec)
+        if eff_deadline is not None:
+            rem_lock = float(eff_deadline) - t0
+            if rem_lock <= 0:
+                with bridge_server.job_lock(state_dir, jid):
+                    cur_rec = load_job_record(state_dir, jid)
+                    if str(cur_rec.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
+                        cur_rec["status"] = "timeout"
+                        cur_rec["finished_at"] = round(t0, 3)
+                        save_job_record(state_dir, cur_rec)
+                    results.append(cur_rec)
+                continue
+            eff_lock_timeout = min(eff_lock_timeout, max(0.05, rem_lock))
+
+        send_clicked = False
+        try:
+            with BrowserUILock(state_dir, timeout_sec=eff_lock_timeout) as ui_lock:
+                ui_lock.touch()
+                # Re-verify terminal state & deadline after acquiring BrowserUILock, before opening a tab.
+                now_locked = now_fn()
+                with bridge_server.job_lock(state_dir, jid):
+                    pre_rec = load_job_record(state_dir, jid)
+                    if str(pre_rec.get("status") or "").lower() in TERMINAL_JOB_STATUSES:
+                        results.append(pre_rec)
+                        continue
+                    if (timeout_sec is not None and float(timeout_sec) <= 0) or (
+                        eff_deadline is not None and now_locked >= float(eff_deadline)
+                    ):
+                        pre_rec["status"] = "timeout"
+                        pre_rec["finished_at"] = round(now_locked, 3)
+                        save_job_record(state_dir, pre_rec)
+                        results.append(pre_rec)
+                        continue
+
+                page_id: str | None = None
                 try:
+                    tab = runner(["tab", "create", "--url", base_url, "--json"])
+                    page_id = tab["result"]["browserPageId"]
+
                     target_model = str(latest.get("model") or cfg.get("default_model") or "neon")
                     snap = _activate_task_mode(runner, page_id, jid, sleep_fn)
                     _ensure_model_selected(runner, page_id, jid, snap, target_model, sleep_fn)
                     # Single latest snapshot must simultaneously confirm Task mode + target model.
-                    _, box_ref = _verify_ready_before_send(runner, page_id, jid, target_model)
+                    _, box_ref = _verify_ready_before_send(
+                        runner, page_id, jid, target_model, sleep_fn=sleep_fn
+                    )
+
+                    attachments = list(latest.get("attachments") or [])
+                    if attachments:
+                        _upload_attachments(runner, page_id, jid, attachments, sleep_fn)
+                        # Re-verify Task mode + target model + fresh textbox after upload (guards UI reset).
+                        _, box_ref = _verify_ready_before_send(
+                            runner, page_id, jid, target_model, sleep_fn=sleep_fn
+                        )
 
                     dc_spec_file: Path | None = None
                     if str(latest.get("backend") or "bridge").lower() == "dc":
@@ -753,82 +1477,103 @@ def fire_account_batch(
                         stdin_text=prompt,
                     )
                     lines = _effects_lines(fill_res)
-                    send_ref = find_ref(lines, r'button "发送"')
+                    send_ref = find_ref(lines, SEND_BUTTON_RE)
                     if not send_ref:
                         snap_send = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
-                        send_ref = find_ref(snap_send, r'button "发送"')
+                        send_ref = find_ref(snap_send, SEND_BUTTON_RE)
                     if not send_ref:
-                        raise RuntimeError(f"[{jid}] missing 发送 button on page {page_id}")
-                except Exception as exc:
+                        raise RuntimeError(f"[{jid}] missing 发送/Send button on page {page_id}")
+
+                    # Final pre-send deadline & terminal-state check right before clicking Send.
+                    now_before_send = now_fn()
                     with bridge_server.job_lock(state_dir, jid):
                         cur_rec = load_job_record(state_dir, jid)
-                        if str(cur_rec.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
-                            cur_rec["status"] = "failed"
-                            cur_rec["error"] = str(exc)
-                            cur_rec["finished_at"] = round(now_fn(), 3)
+                        if str(cur_rec.get("status") or "").lower() in TERMINAL_JOB_STATUSES:
+                            results.append(cur_rec)
+                            continue
+                        if (timeout_sec is not None and float(timeout_sec) <= 0) or (
+                            eff_deadline is not None and now_before_send >= float(eff_deadline)
+                        ):
+                            cur_rec["status"] = "timeout"
+                            cur_rec["finished_at"] = round(now_before_send, 3)
                             save_job_record(state_dir, cur_rec)
-                    raise
+                            results.append(cur_rec)
+                            continue
 
-                # Final pre-send deadline & terminal-state check right before clicking Send.
-                now_before_send = now_fn()
+                    send_clicked = True
+                    runner(["click", "--page", page_id, "--element", send_ref, "--json"])
+
+                    chat_url: str | None = None
+                    for _ in range(30):
+                        cur = str(
+                            runner(
+                                ["eval", "--page", page_id, "--expression", "location.href", "--json"]
+                            )
+                            .get("result", {})
+                            .get("result", "")
+                        )
+                        if cur and CHAT_URL_RE.search(cur) and cur != prev_chat_url:
+                            chat_url = cur
+                            break
+                        sleep_fn(0.4)
+
+                    now_sent = now_fn()
+                    fire_sec = round(max(0.0, now_sent - t0), 2)
+                    with bridge_server.job_lock(state_dir, jid):
+                        updated = load_job_record(state_dir, jid)
+                        cur_after = str(updated.get("status") or "").lower()
+                        if cur_after not in TERMINAL_JOB_STATUSES:
+                            if chat_url is not None:
+                                updated["status"] = "dispatched"
+                                updated["send_uncertain"] = False
+                            else:
+                                updated["status"] = "uncertain"
+                                updated["send_uncertain"] = True
+                        updated.update(
+                            {
+                                "account": account,
+                                "chat_url": chat_url,
+                                "fire_sec": fire_sec,
+                                "dispatched_at": round(now_sent, 3),
+                                "baseline_calls": baseline_calls,
+                            }
+                        )
+                        save_job_record(state_dir, updated)
+                    prev_chat_url = chat_url or prev_chat_url
+                    results.append(updated)
+                finally:
+                    # Always close this job's tab BEFORE releasing BrowserUILock.
+                    _safe_close_tab(page_id)
+        except Exception as exc:
+            now_err = now_fn()
+            if isinstance(exc, TimeoutError) and eff_deadline is not None and now_err >= float(eff_deadline):
                 with bridge_server.job_lock(state_dir, jid):
                     cur_rec = load_job_record(state_dir, jid)
-                    if str(cur_rec.get("status") or "").lower() in TERMINAL_JOB_STATUSES:
-                        results.append(cur_rec)
-                        continue
-                    if (timeout_sec is not None and float(timeout_sec) <= 0) or (
-                        eff_deadline is not None and now_before_send >= float(eff_deadline)
-                    ):
+                    if str(cur_rec.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
                         cur_rec["status"] = "timeout"
-                        cur_rec["finished_at"] = round(now_before_send, 3)
+                        cur_rec["finished_at"] = round(now_err, 3)
                         save_job_record(state_dir, cur_rec)
-                        results.append(cur_rec)
-                        continue
+                    results.append(cur_rec)
+                continue
+            if first_exc is None:
+                first_exc = exc
+            with bridge_server.job_lock(state_dir, jid):
+                cur_rec = load_job_record(state_dir, jid)
+                if str(cur_rec.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
+                    if send_clicked:
+                        cur_rec["status"] = "uncertain"
+                        cur_rec["send_uncertain"] = True
+                        cur_rec["error"] = str(exc)
+                        cur_rec["dispatched_at"] = round(now_err, 3)
+                    else:
+                        cur_rec["status"] = "failed"
+                        cur_rec["error"] = str(exc)
+                        cur_rec["finished_at"] = round(now_err, 3)
+                    save_job_record(state_dir, cur_rec)
+                results.append(cur_rec)
 
-                runner(["click", "--page", page_id, "--element", send_ref, "--json"])
-
-                chat_url: str | None = None
-                for _ in range(30):
-                    cur = str(
-                        runner(["eval", "--page", page_id, "--expression", "location.href", "--json"])
-                        .get("result", {})
-                        .get("result", "")
-                    )
-                    if cur and CHAT_URL_RE.search(cur) and cur != prev_chat_url:
-                        chat_url = cur
-                        break
-                    sleep_fn(0.4)
-
-                now_sent = now_fn()
-                fire_sec = round(max(0.0, now_sent - t0), 2)
-                with bridge_server.job_lock(state_dir, jid):
-                    updated = load_job_record(state_dir, jid)
-                    cur_after = str(updated.get("status") or "").lower()
-                    if cur_after not in TERMINAL_JOB_STATUSES:
-                        if chat_url is not None:
-                            updated["status"] = "dispatched"
-                            updated["send_uncertain"] = False
-                        else:
-                            updated["status"] = "uncertain"
-                            updated["send_uncertain"] = True
-                    updated.update(
-                        {
-                            "account": account,
-                            "chat_url": chat_url,
-                            "fire_sec": fire_sec,
-                            "dispatched_at": round(now_sent, 3),
-                            "baseline_calls": baseline_calls,
-                        }
-                    )
-                    save_job_record(state_dir, updated)
-                prev_chat_url = chat_url or prev_chat_url
-                results.append(updated)
-        finally:
-            try:
-                runner(["tab", "close", "--page", page_id, "--json"])
-            except Exception:
-                pass
-
+    if first_exc is not None and not should_isolate:
+        raise first_exc
     return results
 
 
@@ -841,10 +1586,12 @@ def dispatch_jobs(
     now_fn: Callable[[], float] = time.time,
     deadline_at: float | None = None,
     timeout_sec: float | None = None,
+    isolate_errors: bool | None = None,
 ) -> list[dict[str, Any]]:
     """Dispatch jobs across accounts concurrently (one thread per distinct account)."""
     if not jobs:
         return []
+    eff_isolate = (len(jobs) > 1) if isolate_errors is None else bool(isolate_errors)
     grouped: dict[int, list[dict[str, Any]]] = defaultdict(list)
     order_index = {job["job_id"]: idx for idx, job in enumerate(jobs)}
     for job in jobs:
@@ -861,6 +1608,7 @@ def dispatch_jobs(
             now_fn=now_fn,
             deadline_at=deadline_at,
             timeout_sec=timeout_sec,
+            isolate_errors=eff_isolate,
         )
     else:
         dispatched = []
@@ -876,6 +1624,7 @@ def dispatch_jobs(
                     now_fn=now_fn,
                     deadline_at=deadline_at,
                     timeout_sec=timeout_sec,
+                    isolate_errors=eff_isolate,
                 )
                 for acc, acc_jobs in grouped.items()
             ]
@@ -918,6 +1667,974 @@ def should_retry_zero_call(
     return calls_count <= baseline
 
 
+APPROVAL_CARD_DOM_EXPR = (
+    "(() => {"
+    " const isVisEn = (b) => {"
+    "   if (!b || b.disabled) return false;"
+    "   if ((b.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return false;"
+    "   const st = (typeof window !== 'undefined' && window.getComputedStyle) ? window.getComputedStyle(b) : null;"
+    "   if (st && (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0)) return false;"
+    "   const r = b.getBoundingClientRect ? b.getBoundingClientRect() : {width: 0, height: 0};"
+    "   return r.width > 0 && r.height > 0;"
+    " };"
+    " const btnText = (b) => (b.innerText || b.textContent || b.getAttribute('aria-label') || '').trim();"
+    " const isAllowBtn = (b) => /^(允许|Allow)$/i.test(btnText(b)) && isVisEn(b);"
+    " const isDenyBtn = (b) => /^(不允许|拒绝|取消|Deny|Decline|Disallow|Reject|Cancel)$/i.test(btnText(b)) && isVisEn(b);"
+    " const phraseRe = /(请审核你认为可能敏感的操作和信息|要允许\\s*Gemini\\s*共享信息来完成任务吗|Allow\\s+Gemini\\s+to\\s+share\\s+information|Review\\s+potentially\\s+sensitive)/i;"
+    " const footerNoiseRe = /(正在等待你输入|Waiting\\s+for\\s+(?:your\\s+)?input|请审核你认为可能敏感的操作和信息|Review\\s+potentially\\s+sensitive)/ig;"
+    " const explicitCardSel = '[role=\"dialog\"], [role=\"alertdialog\"], .v2-body-content, .confirmation-card, .approval-card, .permission-card, .tool-confirmation, [data-test-id*=\"confirm\"], [data-test-id*=\"approval\"], [data-test-id*=\"permission\"], mat-dialog-container, mat-card';"
+    " const threadBoundarySel = 'main, chat-window, infinite-scroller, [role=\"log\"], [role=\"feed\"], .chat-history, .conversation-container, .chat-thread';"
+    " const turnBlockSels = ['model-response', 'user-query', 'message-content', '[data-turn-id]', '[data-message-id]', '.conversation-turn', '.response-container', 'article'];"
+    " const crossesTurnBoundary = (el) => {"
+    "   if (!el || el === document.body || el === document.documentElement) return true;"
+    "   if (el.matches && el.matches(threadBoundarySel)) return true;"
+    "   for (const sel of turnBlockSels) {"
+    "     if (el.querySelectorAll && el.querySelectorAll(sel).length > 1) return true;"
+    "   }"
+    "   const allBtns = el.querySelectorAll ? [...el.querySelectorAll('button, [role=\"button\"]')] : [];"
+    "   if (allBtns.filter(isAllowBtn).length !== 1) return true;"
+    "   if (allBtns.filter(isDenyBtn).length > 1) return true;"
+    "   return false;"
+    " };"
+    " const nonButtonOwnedText = (el) => {"
+    "   let raw = (el.innerText || el.textContent || '').trim();"
+    "   if (!raw) return '';"
+    "   const bs = el.querySelectorAll ? [...el.querySelectorAll('button, [role=\"button\"]')] : [];"
+    "   for (const b of bs) {"
+    "     const bt = btnText(b);"
+    "     if (bt) raw = raw.split(bt).join(' ');"
+    "   }"
+    "   return raw.replace(footerNoiseRe, ' ').replace(/\\s+/g, ' ').trim();"
+    " };"
+    " const btns = [...document.querySelectorAll('button, [role=\"button\"]')].filter(isAllowBtn);"
+    " if (btns.length === 0) return JSON.stringify({button_count: 0, ambiguous: false, card_found: false});"
+    " if (btns.length > 1) return JSON.stringify({button_count: btns.length, ambiguous: true, card_found: false});"
+    " const btn = btns[0];"
+    " let card = null;"
+    " const explicit = btn.closest ? btn.closest(explicitCardSel) : null;"
+    " if (explicit) {"
+    "   if (!crossesTurnBoundary(explicit)) {"
+    "     const txt = (explicit.innerText || explicit.textContent || '').trim();"
+    "     if (txt.length >= 40 && txt.length <= 4000 && phraseRe.test(txt)) card = explicit;"
+    "   }"
+    " } else {"
+    "   let el = btn.parentElement;"
+    "   for (let i = 0; i < 5 && el; i++, el = el.parentElement) {"
+    "     if (crossesTurnBoundary(el)) break;"
+    "     const txt = (el.innerText || el.textContent || '').trim();"
+    "     if (txt.length >= 40 && txt.length <= 4000 && phraseRe.test(txt)) { card = el; break; }"
+    "     if (nonButtonOwnedText(el).length >= 8) break;"
+    "   }"
+    " }"
+    " if (!card) return JSON.stringify({button_count: 1, ambiguous: false, card_found: false});"
+    " const tok = 'gww-approve-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);"
+    " for (const old of document.querySelectorAll('[data-gww-approve-target]')) {"
+    "   old.removeAttribute('data-gww-approve-target');"
+    " }"
+    " btn.setAttribute('data-gww-approve-target', tok);"
+    " return JSON.stringify({"
+    "   button_count: 1,"
+    "   ambiguous: false,"
+    "   card_found: true,"
+    "   card_text: (card.innerText || card.textContent || '').trim().slice(0, 4000),"
+    "   button_selector: '[data-gww-approve-target=\"' + tok + '\"]'"
+    " });"
+    "})()"
+)
+LAST_ASSISTANT_TURN_DOM_EXPR = (
+    "(() => {"
+    " const sels = ["
+    "   'model-response', '.model-response', '[data-message-author-role=\"model\"]',"
+    "   '[data-message-author-role=\"assistant\"]', '.response-container', 'message-content'"
+    " ];"
+    " for (const sel of sels) {"
+    "   const nodes = [...document.querySelectorAll(sel)].filter(el => {"
+    "     const t = (el.innerText || el.textContent || '').trim();"
+    "     if (!t) return false;"
+    "     const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 1, height: 1};"
+    "     return r.width > 0 && r.height > 0;"
+    "   });"
+    "   if (nodes.length > 0) {"
+    "     const last = nodes[nodes.length - 1];"
+    "     const busy = Boolean("
+    "       last.getAttribute('aria-busy') === 'true' ||"
+    "       last.querySelector('[aria-busy=\"true\"], [role=\"progressbar\"], mat-progress-bar, .response-streaming, .thinking-spinner')"
+    "     );"
+    "     return JSON.stringify({"
+    "       found: true,"
+    "       turn_count: nodes.length,"
+    "       busy: busy,"
+    "       text: (last.innerText || last.textContent || '').trim().slice(-4000)"
+    "     });"
+    "   }"
+    " }"
+    " return JSON.stringify({found: false, turn_count: 0, busy: false, text: ''});"
+    "})()"
+)
+PLATFORM_ERROR_DOM_EXPR = (
+    "(() => {"
+    " const sels = ["
+    "   '[role=\"alert\"]', '[role=\"alertdialog\"]', '.error-banner', '.rate-limit-banner',"
+    "   '.quota-error', 'mat-snack-bar-container', '.mat-mdc-snack-bar-container',"
+    "   'message-error', '.model-response-error', '[data-test-id*=\"error\"]', '[data-testid*=\"error\"]'"
+    " ];"
+    " const seen = new Set();"
+    " const parts = [];"
+    " for (const el of document.querySelectorAll(sels.join(','))) {"
+    "   if (seen.has(el)) continue;"
+    "   seen.add(el);"
+    "   const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 1, height: 1};"
+    "   if (r.width <= 0 || r.height <= 0) continue;"
+    "   const t = (el.innerText || el.textContent || '').trim();"
+    "   if (t) parts.push(t.slice(0, 600));"
+    " }"
+    " return parts.join('\\n').slice(0, 4000);"
+    "})()"
+)
+GENERATING_STATE_DOM_EXPR = (
+    "Boolean(document.querySelector("
+    "'[aria-busy=\"true\"], [role=\"progressbar\"], mat-progress-bar, .response-streaming, .thinking-spinner'"
+    "))"
+)
+PAGE_BODY_TEXT_DOM_EXPR = "(document.body && document.body.innerText) ? document.body.innerText.slice(-12000) : ''"
+ACCOUNT_URL_SEG_RE = re.compile(r"/u/(\d+)/")
+AWAITING_HUMAN_INPUT_RE = re.compile(
+    r"(?:正在等待你输入|waiting\s+for\s+(?:your\s+)?input"
+    r"|请确认|需要你确认|需要确认|是否确认|confirm\s+before|please\s+confirm"
+    r"|不允许|要允许\s*Gemini|allow\s+gemini)",
+    re.IGNORECASE,
+)
+DENY_BUTTON_SNAP_RE = r'button "(?:不允许|拒绝|Deny|Decline)"'
+TRAILING_CHROME_LINE_RE = re.compile(
+    r"^\s*(?:为\s*Gemini\s*输入提示|Enter a prompt for Gemini|Ask Gemini|Message Gemini"
+    r"|发送|Send(?:\s+message)?|Gemini\s*(?:可能会犯错|can make mistakes).*)\s*$",
+    re.IGNORECASE,
+)
+STOPPED_TURN_CLOSING_LINE_RE = re.compile(
+    r"^\s*(?:[•·\-✓✔]\s*)?(?:完成|已完成|任务已完成|已停止|Completed|Task completed|Stopped|Done)\s*[。！!]?\s*$"
+    r"|^\s*(?:状态|Status)\s*[：:]\s*(?:完成|已完成|Completed|Done|Stopped)\s*[。！!]?\s*$"
+    r"|^\s*[【\[](?:完成|已完成|Completed|Done|Stopped)[】\]]\s*$"
+)
+
+
+def _find_all_whitelisted_tools_in_text(text: str) -> set[str]:
+    found: set[str] = set()
+    if not text:
+        return found
+    for canonical in sorted(ALLOWED_RESCUE_BRIDGE_TOOLS):
+        spaced = canonical.replace("_", r"[\s_]+")
+        if re.search(rf"(?<![A-Za-z0-9_]){spaced}(?![A-Za-z0-9_])", text, re.IGNORECASE):
+            found.add(canonical)
+    return found
+
+
+def _inspect_last_assistant_turn_dom(runner: OrcaRunner, page_id: str) -> dict[str, Any] | None:
+    val = _eval_raw_or_none(runner, page_id, LAST_ASSISTANT_TURN_DOM_EXPR)
+    if isinstance(val, str):
+        try:
+            parsed = json.loads(val)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    if isinstance(val, dict):
+        return val
+    return None
+
+
+def _extract_meaningful_turn_lines(text: str) -> list[str]:
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    while lines and TRAILING_CHROME_LINE_RE.match(lines[-1]):
+        lines.pop()
+    return lines
+
+
+def _has_last_turn_completion_stop(turn_text: str) -> bool:
+    """Require the VERY LAST meaningful line of the current assistant turn to close at completion."""
+    cleaned = (turn_text or "").strip()
+    if len(cleaned) < 10:
+        return False
+    lines = _extract_meaningful_turn_lines(cleaned)
+    if not lines:
+        return False
+    return bool(STOPPED_TURN_CLOSING_LINE_RE.match(lines[-1]))
+
+
+def _normalize_bridge_tool_name(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_\-\s]", "", str(raw or "")).strip().lower()
+    return re.sub(r"[\s\-]+", "_", cleaned)
+
+
+def _contains_exact_job_id(text: str, job_id: str) -> bool:
+    if not text or not job_id:
+        return False
+    return bool(
+        re.search(rf"(?<![A-Za-z0-9._-]){re.escape(job_id)}(?![A-Za-z0-9._-])", text)
+    )
+
+
+def _extract_declared_tools(text: str) -> list[str]:
+    matches = re.findall(r"(?:工具|Tool)\s*[：:]\s*([^\r\n/|,;]+)", text or "", re.IGNORECASE)
+    return [m.strip() for m in matches if m.strip()]
+
+
+def _chat_urls_match(expected_url: str, actual_url: str | None) -> bool:
+    """Verify the current browser tab URL matches the job's exact chat_url."""
+    if not expected_url or not actual_url:
+        return False
+    exp_parsed = urlparse(expected_url.strip())
+    act_parsed = urlparse(actual_url.strip())
+    if exp_parsed.netloc and act_parsed.netloc and exp_parsed.netloc.lower() != act_parsed.netloc.lower():
+        return False
+    m_exp = CHAT_URL_RE.search(exp_parsed.path or expected_url)
+    m_act = CHAT_URL_RE.search(act_parsed.path or actual_url)
+    if m_exp:
+        if not m_act or m_exp.group(0) != m_act.group(0):
+            return False
+        u_exp = ACCOUNT_URL_SEG_RE.search(exp_parsed.path or "")
+        u_act = ACCOUNT_URL_SEG_RE.search(act_parsed.path or "")
+        if u_exp and u_act and u_exp.group(1) != u_act.group(1):
+            return False
+        return True
+    return (exp_parsed.netloc.lower(), exp_parsed.path.rstrip("/")) == (
+        act_parsed.netloc.lower(),
+        act_parsed.path.rstrip("/"),
+    )
+
+
+def _find_enabled_allow_refs(snapshot_text: str) -> list[str]:
+    refs: list[str] = []
+    for line in (snapshot_text or "").splitlines():
+        if not re.search(ALLOW_BUTTON_RE, line, re.IGNORECASE):
+            continue
+        if re.search(r"\bdisabled\b", line, re.IGNORECASE):
+            continue
+        match = REF_RE.search(line)
+        if match:
+            ref = "@" + match.group(1)
+            if ref not in refs:
+                refs.append(ref)
+    return refs
+
+
+def verify_sensitive_approval_dialog(
+    card_text: str,
+    job_id: str,
+    *,
+    expected_attempt: int,
+) -> tuple[bool, str, str | None]:
+    """Strictly verify a single active confirmation card for `job_id`, `expected_attempt`, and bridge tool.
+
+    Fail-closed: requires ALL FOUR explicitly present inside `card_text` with zero ambiguity:
+      1. Sensitive-review phrase;
+      2. Explicit `Job id: <job_id>` exact whole-token match (every displayed Job id matches);
+      3. Explicit `Attempt: <expected_attempt>` exact integer match (every displayed Attempt matches);
+      4. Explicit `工具`/`Tool: <name>` matching `ALLOWED_RESCUE_BRIDGE_TOOLS` (no unknown tool).
+    """
+    if not card_text or not SENSITIVE_REVIEW_PHRASES_RE.search(card_text):
+        return False, "missing_sensitive_review_phrase", None
+
+    explicit_jids = re.findall(
+        r"(?<![A-Za-z0-9_])job[\s_]*id\s*[：:]\s*([A-Za-z0-9._-]+)(?![A-Za-z0-9._-])",
+        card_text,
+        re.IGNORECASE,
+    )
+    if not explicit_jids:
+        return False, "explicit_job_id_missing", None
+    if any(v != job_id for v in explicit_jids):
+        return False, f"job_id_mismatch:{explicit_jids}", None
+
+    explicit_attempts_raw = re.findall(
+        r"(?<![A-Za-z0-9_])attempt\s*[：:]\s*(\d+)(?![A-Za-z0-9_])",
+        card_text,
+        re.IGNORECASE,
+    )
+    if not explicit_attempts_raw:
+        return False, "explicit_attempt_missing", None
+    explicit_attempts = [int(v) for v in explicit_attempts_raw]
+    if any(v != int(expected_attempt) for v in explicit_attempts):
+        return False, f"attempt_mismatch:{explicit_attempts}!=expected:{int(expected_attempt)}", None
+
+    declared_tools = _extract_declared_tools(card_text)
+    if not declared_tools:
+        return False, "declared_tool_missing", None
+    declared_set: set[str] = set()
+    for raw_tool in declared_tools:
+        norm = _normalize_bridge_tool_name(raw_tool)
+        if norm not in ALLOWED_RESCUE_BRIDGE_TOOLS:
+            return False, f"tool_not_whitelisted:{raw_tool}", None
+        declared_set.add(norm)
+    if len(declared_set) != 1:
+        return False, f"multiple_tools_in_card:{sorted(declared_set)}", None
+
+    # Also verify the entire card mentions strictly 1 distinct whitelisted bridge tool name.
+    all_matched_tools = _find_all_whitelisted_tools_in_text(card_text)
+    if len(all_matched_tools) != 1 or all_matched_tools != declared_set:
+        return (
+            False,
+            f"multiple_tools_in_card:{sorted(all_matched_tools | declared_set)}",
+            None,
+        )
+    return True, "verified", next(iter(declared_set))
+
+
+def _eval_raw_or_none(runner: OrcaRunner, page_id: str, expr: str) -> Any:
+    try:
+        res = runner(["eval", "--page", page_id, "--expression", expr, "--json"])
+    except Exception:
+        return None
+    if not isinstance(res, dict):
+        return None
+    inner = res.get("result")
+    if not isinstance(inner, dict):
+        return None
+    return inner.get("result")
+
+
+def _eval_string_or_none(runner: OrcaRunner, page_id: str, expr: str) -> str | None:
+    val = _eval_raw_or_none(runner, page_id, expr)
+    if isinstance(val, str) and val.strip():
+        return val
+    return None
+
+
+def _eval_bool_or_none(runner: OrcaRunner, page_id: str, expr: str) -> bool | None:
+    val = _eval_raw_or_none(runner, page_id, expr)
+    if isinstance(val, bool):
+        return val
+    return None
+
+
+def _inspect_approval_card_dom(runner: OrcaRunner, page_id: str) -> dict[str, Any] | None:
+    """Inspect active confirmation card via DOM eval; returns structured dict or None (fail-closed)."""
+    val = _eval_raw_or_none(runner, page_id, APPROVAL_CARD_DOM_EXPR)
+    if isinstance(val, str):
+        try:
+            parsed = json.loads(val)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    if isinstance(val, dict):
+        return val
+    return None
+
+
+def _collect_platform_error_text(
+    runner: OrcaRunner, page_id: str, interactive_snap: str
+) -> str:
+    """Collect text ONLY from platform alert/error UI controls (never general conversation body prose)."""
+    parts: list[str] = []
+    dom_err = _eval_string_or_none(runner, page_id, PLATFORM_ERROR_DOM_EXPR)
+    if dom_err:
+        parts.append(dom_err)
+    for line in (interactive_snap or "").splitlines():
+        if re.match(r"^\s*(?:-\s*)?alert(?:dialog)?\b", line, re.IGNORECASE):
+            parts.append(line.strip())
+    return "\n".join(parts).strip()
+
+
+def _pre_action_recheck(
+    state_dir: Path,
+    job_id: str,
+    *,
+    expected_attempt: int,
+    now_fn: Callable[[], float],
+) -> dict[str, Any] | None:
+    """Re-verify fresh on-disk job state, attempt, DONE.json, and active commands right before acting."""
+    active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn)
+    if active_cmds.get(job_id, 0) > 0:
+        return {
+            "job_id": job_id,
+            "action": "skipped_active_commands",
+            "active_cmds_count": active_cmds[job_id],
+            "status": "running",
+        }
+    latest = load_job_record(state_dir, job_id)
+    if read_verified_done(latest) is not None:
+        now = now_fn()
+        with bridge_server.job_lock(state_dir, job_id):
+            cur = load_job_record(state_dir, job_id)
+            if read_verified_done(cur) is not None:
+                cur["status"] = "done"
+                cur.setdefault("finished_at", round(now, 3))
+                save_job_record(state_dir, cur)
+        return {"job_id": job_id, "action": "already_done", "status": "done"}
+    cur_status = str(latest.get("status") or "").lower()
+    if cur_status != "running":
+        return {"job_id": job_id, "action": "skipped_not_running", "status": cur_status}
+    cur_attempt = int(latest.get("active_attempt", latest.get("attempt", 1)) or 1)
+    if cur_attempt != int(expected_attempt):
+        return {
+            "job_id": job_id,
+            "action": "skipped_attempt_changed",
+            "expected_attempt": int(expected_attempt),
+            "actual_attempt": cur_attempt,
+            "status": cur_status,
+        }
+    return None
+
+
+def _job_idle_age_sec(
+    job: dict[str, Any], state_dir: Path | str, *, now: float
+) -> tuple[float | None, dict[str, Any] | None]:
+    jid = str(job.get("job_id") or "")
+    active_attempt = int(job.get("active_attempt", job.get("attempt", 0)) or 0)
+    last_call = read_last_bridge_call(
+        state_dir, jid, attempt=active_attempt if active_attempt > 0 else None
+    )
+    if last_call is None:
+        last_call = read_last_bridge_call(state_dir, jid)
+    if last_call and isinstance(last_call.get("epoch"), (int, float)):
+        return max(0.0, now - float(last_call["epoch"])), last_call
+    dispatched_at = job.get("dispatched_at")
+    if isinstance(dispatched_at, (int, float)) and dispatched_at > 0:
+        return max(0.0, now - float(dispatched_at)), None
+    return None, None
+
+
+def find_rescue_candidates(
+    state_dir: Path | str,
+    *,
+    job_ids: list[str] | None = None,
+    idle_sec: float = DEFAULT_RESCUE_IDLE_SEC,
+    respect_cooldown: bool = False,
+    now_fn: Callable[[], float] = time.time,
+) -> list[dict[str, Any]]:
+    """Pure-filesystem fast filter for running bridge jobs eligible for rescue inspection."""
+    now = now_fn()
+    active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn)
+    if job_ids is not None:
+        jobs = [load_job_record(state_dir, jid) for jid in job_ids]
+    else:
+        jobs = load_all_jobs(state_dir)
+
+    candidates: list[dict[str, Any]] = []
+    check_cooldown = min(45.0, max(5.0, float(idle_sec) * 0.5))
+    for job in jobs:
+        jid = str(job.get("job_id") or "")
+        status = str(job.get("status") or "").lower()
+        backend = str(job.get("backend") or "bridge").lower()
+        if backend != "bridge" or status != "running":
+            continue
+        if not job.get("chat_url"):
+            continue
+        if read_verified_done(job) is not None:
+            continue
+        if active_cmds.get(jid, 0) > 0:
+            continue
+        idle_age, _ = _job_idle_age_sec(job, state_dir, now=now)
+        if idle_age is None or idle_age < float(idle_sec):
+            continue
+        if respect_cooldown:
+            last_rescue = float(job.get("last_rescue_at") or 0.0)
+            if last_rescue > 0.0 and (now - last_rescue) < float(idle_sec):
+                continue
+            last_check = float(job.get("last_rescue_check_at") or 0.0)
+            if last_check > 0.0 and (now - last_check) < check_cooldown:
+                continue
+        candidates.append(job)
+    return candidates
+
+
+def _inspect_and_rescue_one_locked(
+    state_dir: Path,
+    job: dict[str, Any],
+    *,
+    idle_sec: float,
+    max_nudges: int,
+    stale_reap_sec: float,
+    render_timeout_sec: float,
+    runner: OrcaRunner,
+    sleep_fn: Callable[[float], None],
+    now_fn: Callable[[], float],
+    lock_timeout_sec: float = DEFAULT_BROWSER_UI_LOCK_TIMEOUT_SEC,
+) -> dict[str, Any]:
+    """Inspect one idle running job's chat_url in a fresh tab, holding BrowserUILock only for UI work."""
+    jid = job["job_id"]
+    now = now_fn()
+
+    # Pre-check fresh state & active commands BEFORE acquiring BrowserUILock (never hold job_lock here).
+    fresh = load_job_record(state_dir, jid)
+    if str(fresh.get("status") or "").lower() != "running":
+        return {"job_id": jid, "action": "skipped_not_running", "status": fresh.get("status")}
+    if read_verified_done(fresh) is not None:
+        with bridge_server.job_lock(state_dir, jid):
+            cur = load_job_record(state_dir, jid)
+            if read_verified_done(cur) is not None:
+                cur["status"] = "done"
+                cur.setdefault("finished_at", round(now, 3))
+                save_job_record(state_dir, cur)
+        return {"job_id": jid, "action": "already_done", "status": "done"}
+
+    active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn)
+    if active_cmds.get(jid, 0) > 0:
+        return {
+            "job_id": jid,
+            "action": "skipped_active_commands",
+            "active_cmds_count": active_cmds[jid],
+            "status": "running",
+        }
+
+    idle_age, _ = _job_idle_age_sec(fresh, state_dir, now=now)
+    if idle_age is None or idle_age < float(idle_sec):
+        return {
+            "job_id": jid,
+            "action": "skipped_not_idle",
+            "idle_age_sec": round(idle_age, 1) if idle_age is not None else None,
+            "status": "running",
+        }
+
+    chat_url = str(fresh.get("chat_url") or "").strip()
+    if not chat_url:
+        return {"job_id": jid, "action": "skipped_no_chat_url", "status": "running"}
+
+    with BrowserUILock(state_dir, timeout_sec=lock_timeout_sec):
+        # Re-verify state & active commands after acquiring BrowserUILock, before opening any tab.
+        now = now_fn()
+        fresh = load_job_record(state_dir, jid)
+        if str(fresh.get("status") or "").lower() != "running":
+            return {"job_id": jid, "action": "skipped_not_running", "status": fresh.get("status")}
+        if read_verified_done(fresh) is not None:
+            with bridge_server.job_lock(state_dir, jid):
+                cur = load_job_record(state_dir, jid)
+                if read_verified_done(cur) is not None:
+                    cur["status"] = "done"
+                    cur.setdefault("finished_at", round(now, 3))
+                    save_job_record(state_dir, cur)
+            return {"job_id": jid, "action": "already_done", "status": "done"}
+        active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn)
+        if active_cmds.get(jid, 0) > 0:
+            return {
+                "job_id": jid,
+                "action": "skipped_active_commands",
+                "active_cmds_count": active_cmds[jid],
+                "status": "running",
+            }
+        idle_age, _ = _job_idle_age_sec(fresh, state_dir, now=now)
+        if idle_age is None or idle_age < float(idle_sec):
+            return {
+                "job_id": jid,
+                "action": "skipped_not_idle",
+                "idle_age_sec": round(idle_age, 1) if idle_age is not None else None,
+                "status": "running",
+            }
+        chat_url = str(fresh.get("chat_url") or "").strip()
+        if not chat_url:
+            return {"job_id": jid, "action": "skipped_no_chat_url", "status": "running"}
+
+        expected_attempt = int(fresh.get("active_attempt", fresh.get("attempt", 1)) or 1)
+        tab = runner(["tab", "create", "--url", chat_url, "--json"])
+        page_id = tab["result"]["browserPageId"]
+        try:
+            interactive_snap = ""
+            page_text = ""
+            platform_err_text = ""
+            poll_step = 0.5
+            max_polls = max(1, int(round(float(render_timeout_sec) / poll_step)))
+            for idx in range(max_polls):
+                interactive_snap = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
+                eval_text = _eval_string_or_none(runner, page_id, PAGE_BODY_TEXT_DOM_EXPR)
+                page_text = eval_text if eval_text is not None else ""
+                platform_err_text = _collect_platform_error_text(runner, page_id, interactive_snap)
+                has_signal = bool(
+                    _find_enabled_allow_refs(interactive_snap)
+                    or find_ref(interactive_snap, STOP_GENERATING_RE)
+                    or (platform_err_text and HARD_ERROR_TEXT_RE.search(platform_err_text))
+                    or (
+                        find_ref(interactive_snap, PROMPT_TEXTBOX_RE)
+                        and (
+                            _contains_exact_job_id(page_text, jid)
+                            or STOPPED_TURN_EVIDENCE_RE.search(page_text)
+                            or "正在等待你输入" in page_text
+                            or len(page_text.strip()) > 40
+                        )
+                    )
+                )
+                if has_signal:
+                    break
+                if idx < max_polls - 1:
+                    sleep_fn(poll_step)
+
+            now = now_fn()
+            # Re-check DONE.json right after page render.
+            if read_verified_done(load_job_record(state_dir, jid)) is not None:
+                with bridge_server.job_lock(state_dir, jid):
+                    cur = load_job_record(state_dir, jid)
+                    if read_verified_done(cur) is not None:
+                        cur["status"] = "done"
+                        cur.setdefault("finished_at", round(now, 3))
+                        save_job_record(state_dir, cur)
+                return {"job_id": jid, "action": "already_done", "status": "done"}
+
+            # Guard: verify active browser tab URL matches this job's exact chat_url before any action.
+            actual_url = _eval_string_or_none(runner, page_id, "location.href")
+            if not _chat_urls_match(chat_url, actual_url):
+                with bridge_server.job_lock(state_dir, jid):
+                    cur = load_job_record(state_dir, jid)
+                    cur["last_rescue_check_at"] = round(now, 3)
+                    cur["last_rescue_reason"] = "url_mismatch"
+                    save_job_record(state_dir, cur)
+                return {
+                    "job_id": jid,
+                    "action": "url_mismatch",
+                    "expected_url": chat_url,
+                    "actual_url": actual_url,
+                    "status": "running",
+                }
+
+            # Branch 1: Google sensitive-review approval dialog (STRICT single active card, NO page fallback).
+            allow_refs = _find_enabled_allow_refs(interactive_snap)
+            dom_card = _inspect_approval_card_dom(runner, page_id)
+            dom_btn_count = (
+                int(dom_card.get("button_count") or 0)
+                if isinstance(dom_card, dict) and not isinstance(dom_card.get("button_count"), bool)
+                else 0
+            )
+            has_allow_ui = bool(
+                allow_refs
+                or dom_btn_count > 0
+                or (
+                    isinstance(dom_card, dict)
+                    and (dom_card.get("card_found") or dom_card.get("ambiguous"))
+                )
+            )
+            if has_allow_ui:
+                def _block_approval(reason_code: str) -> dict[str, Any]:
+                    with bridge_server.job_lock(state_dir, jid):
+                        cur = load_job_record(state_dir, jid)
+                        cur["last_rescue_check_at"] = round(now, 3)
+                        cur["last_rescue_reason"] = f"approval_blocked:{reason_code}"
+                        save_job_record(state_dir, cur)
+                    return {
+                        "job_id": jid,
+                        "action": "approval_blocked",
+                        "warning": f"Refused to click Allow: {reason_code}",
+                        "reason": reason_code,
+                        "status": "running",
+                    }
+
+                if len(allow_refs) > 1 or (
+                    isinstance(dom_card, dict) and (dom_card.get("ambiguous") or dom_btn_count > 1)
+                ):
+                    return _block_approval("multiple_allow_buttons")
+                if not isinstance(dom_card, dict) or not dom_card.get("card_found"):
+                    return _block_approval("approval_card_not_found")
+
+                card_text = str(dom_card.get("card_text") or "")
+                button_selector = str(dom_card.get("button_selector") or "").strip()
+                if not button_selector:
+                    return _block_approval("missing_card_button_selector")
+
+                ok_approve, reason, matched_tool = verify_sensitive_approval_dialog(
+                    card_text, jid, expected_attempt=expected_attempt
+                )
+                if not ok_approve:
+                    return _block_approval(reason)
+
+                # Pre-action fresh recheck right before clicking Allow.
+                abort_res = _pre_action_recheck(
+                    state_dir, jid, expected_attempt=expected_attempt, now_fn=now_fn
+                )
+                if abort_res is not None:
+                    return abort_res
+
+                runner(["click", "--page", page_id, "--selector", button_selector, "--json"])
+                sleep_fn(3.0)
+                after_dom = _inspect_approval_card_dom(runner, page_id)
+                after_snap = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
+                dialog_cleared = bool(
+                    (
+                        isinstance(after_dom, dict)
+                        and not after_dom.get("card_found")
+                        and int(after_dom.get("button_count") or 0) == 0
+                    )
+                    or not _find_enabled_allow_refs(after_snap)
+                )
+                with bridge_server.job_lock(state_dir, jid):
+                    cur = load_job_record(state_dir, jid)
+                    cur["auto_approvals"] = int(cur.get("auto_approvals", 0) or 0) + 1
+                    cur["last_rescue_at"] = round(now, 3)
+                    cur["last_rescue_check_at"] = round(now, 3)
+                    cur["last_rescue_reason"] = f"auto_approved:{matched_tool}"
+                    save_job_record(state_dir, cur)
+                return {
+                    "job_id": jid,
+                    "action": "approved",
+                    "tool": matched_tool,
+                    "dialog_cleared": dialog_cleared,
+                    "auto_approvals": int(cur["auto_approvals"]),
+                    "status": "running",
+                }
+
+            # Inspect last assistant turn state via DOM (preferred) with fallback to page_text.
+            last_turn_dom = _inspect_last_assistant_turn_dom(runner, page_id)
+            dom_turn_found = bool(isinstance(last_turn_dom, dict) and last_turn_dom.get("found"))
+            dom_turn_busy = bool(dom_turn_found and last_turn_dom.get("busy"))
+            last_turn_text = (
+                str(last_turn_dom.get("text") or "").strip()
+                if dom_turn_found
+                else page_text.strip()
+            )
+            last_turn_tail = last_turn_text[-1500:]
+
+            # Guard: pending human input / confirmation in page or last turn -> NEVER nudge!
+            has_human_confirm_signal = bool(
+                find_ref(interactive_snap, DENY_BUTTON_SNAP_RE)
+                or AWAITING_HUMAN_INPUT_RE.search(last_turn_tail)
+            )
+
+            # Branch 3: Cloud still thinking/generating -> do NOT intervene.
+            stop_ref = find_ref(interactive_snap, STOP_GENERATING_RE)
+            dom_generating = _eval_bool_or_none(runner, page_id, GENERATING_STATE_DOM_EXPR) is True
+            has_thinking_text = bool(THINKING_TEXT_RE.search(last_turn_tail))
+            if stop_ref or dom_generating or dom_turn_busy or (
+                has_thinking_text and not has_human_confirm_signal
+            ):
+                with bridge_server.job_lock(state_dir, jid):
+                    cur = load_job_record(state_dir, jid)
+                    cur["last_rescue_check_at"] = round(now, 3)
+                    cur["last_rescue_reason"] = "still_generating"
+                    save_job_record(state_dir, cur)
+                return {"job_id": jid, "action": "still_generating", "status": "running"}
+
+            # Branch 4a: Explicit unrecoverable platform error widget ONLY (never match conversation body prose!).
+            platform_err_text = _collect_platform_error_text(runner, page_id, interactive_snap)
+            if platform_err_text and HARD_ERROR_TEXT_RE.search(platform_err_text):
+                with bridge_server.job_lock(state_dir, jid):
+                    cur = load_job_record(state_dir, jid)
+                    if (
+                        str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES
+                        and read_verified_done(cur) is None
+                    ):
+                        cur["status"] = "timeout"
+                        cur["finished_at"] = round(now, 3)
+                        cur["last_rescue_check_at"] = round(now, 3)
+                        cur["last_rescue_reason"] = "hard_error_or_rate_limit"
+                        save_job_record(state_dir, cur)
+                return {
+                    "job_id": jid,
+                    "action": "reaped_timeout",
+                    "reason": "hard_error_or_rate_limit",
+                    "status": "timeout",
+                }
+
+            # Branch 2: Stopped early ONLY when last assistant turn itself cleanly closed at completion
+            # AND there is zero pending human input/confirmation/thinking signal.
+            nudges = int(fresh.get("rescue_nudges", 0) or 0)
+            last_nudge_at = float(fresh.get("last_nudge_at") or 0.0)
+            box_ref = find_ref(interactive_snap, PROMPT_TEXTBOX_RE)
+            has_stopped_evidence = (
+                not has_human_confirm_signal
+                and not has_thinking_text
+                and _has_last_turn_completion_stop(last_turn_text)
+            )
+            if box_ref and has_stopped_evidence and nudges < max(0, int(max_nudges)):
+                if last_nudge_at > 0 and (now - last_nudge_at) < float(idle_sec):
+                    with bridge_server.job_lock(state_dir, jid):
+                        cur = load_job_record(state_dir, jid)
+                        cur["last_rescue_check_at"] = round(now, 3)
+                        cur["last_rescue_reason"] = "nudge_cooldown"
+                        save_job_record(state_dir, cur)
+                    return {"job_id": jid, "action": "nudge_cooldown", "status": "running"}
+
+                # Pre-action fresh recheck right before filling/sending nudge.
+                abort_res = _pre_action_recheck(
+                    state_dir, jid, expected_attempt=expected_attempt, now_fn=now_fn
+                )
+                if abort_res is not None:
+                    return abort_res
+
+                nudge_text = (
+                    f"请继续完成剩余步骤；长命令请先 write_file 写脚本再运行，"
+                    f"全部验收通过后请立即调用 submit_done（job_id={jid}, attempt={expected_attempt}）正式交卷。"
+                )
+                fill_res = runner(
+                    ["fill", "--page", page_id, "--element", box_ref, "--value-stdin", "--json"],
+                    stdin_text=nudge_text,
+                )
+                lines = _effects_lines(fill_res)
+                send_ref = find_ref(lines, SEND_BUTTON_RE)
+                if not send_ref:
+                    snap_send = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
+                    send_ref = find_ref(snap_send, SEND_BUTTON_RE)
+                if send_ref:
+                    # Final fresh recheck right before clicking Send.
+                    abort_send = _pre_action_recheck(
+                        state_dir, jid, expected_attempt=expected_attempt, now_fn=now_fn
+                    )
+                    if abort_send is not None:
+                        return abort_send
+                    runner(["click", "--page", page_id, "--element", send_ref, "--json"])
+                    sleep_fn(1.0)
+                    with bridge_server.job_lock(state_dir, jid):
+                        cur = load_job_record(state_dir, jid)
+                        new_nudges = int(cur.get("rescue_nudges", 0) or 0) + 1
+                        cur["rescue_nudges"] = new_nudges
+                        cur["last_nudge_at"] = round(now, 3)
+                        cur["last_rescue_at"] = round(now, 3)
+                        cur["last_rescue_check_at"] = round(now, 3)
+                        cur["last_rescue_reason"] = f"nudged_{new_nudges}_of_{max_nudges}"
+                        save_job_record(state_dir, cur)
+                    return {
+                        "job_id": jid,
+                        "action": "nudged",
+                        "rescue_nudges": new_nudges,
+                        "status": "running",
+                    }
+
+            # Branch 4b: Nudges exhausted or stuck beyond stale_reap_sec -> mark timeout to release account load.
+            if idle_age >= float(stale_reap_sec):
+                reason = f"stale_reaped_idle_{int(idle_age)}s_nudges_{nudges}"
+                with bridge_server.job_lock(state_dir, jid):
+                    cur = load_job_record(state_dir, jid)
+                    if (
+                        str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES
+                        and read_verified_done(cur) is None
+                    ):
+                        cur["status"] = "timeout"
+                        cur["finished_at"] = round(now, 3)
+                        cur["last_rescue_check_at"] = round(now, 3)
+                        cur["last_rescue_reason"] = reason
+                        save_job_record(state_dir, cur)
+                return {
+                    "job_id": jid,
+                    "action": "reaped_timeout",
+                    "reason": reason,
+                    "status": "timeout",
+                }
+
+            if has_human_confirm_signal:
+                noop_reason = "awaiting_human_input_or_confirmation"
+            elif nudges >= max_nudges:
+                noop_reason = "nudges_exhausted_waiting_reap"
+            elif box_ref and not has_stopped_evidence:
+                noop_reason = "no_stopped_turn_evidence"
+            else:
+                noop_reason = "no_actionable_state"
+            with bridge_server.job_lock(state_dir, jid):
+                cur = load_job_record(state_dir, jid)
+                cur["last_rescue_check_at"] = round(now, 3)
+                cur["last_rescue_reason"] = noop_reason
+                save_job_record(state_dir, cur)
+            return {"job_id": jid, "action": "noop", "reason": noop_reason, "status": "running"}
+        finally:
+            try:
+                runner(["tab", "close", "--page", page_id, "--json"])
+            except Exception:
+                pass
+
+
+def rescue_jobs(
+    cfg: dict[str, Any],
+    *,
+    job_ids: list[str] | None = None,
+    idle_sec: float = DEFAULT_RESCUE_IDLE_SEC,
+    max_nudges: int = DEFAULT_RESCUE_MAX_NUDGES,
+    stale_reap_sec: float = DEFAULT_STALE_REAP_SEC,
+    render_timeout_sec: float = DEFAULT_RESCUE_RENDER_TIMEOUT_SEC,
+    runner: OrcaRunner = run_orca,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    now_fn: Callable[[], float] = time.time,
+    lock_timeout_sec: float = DEFAULT_BROWSER_UI_LOCK_TIMEOUT_SEC,
+) -> dict[str, Any]:
+    """Run 4-branch anti-hang rescue across idle running bridge jobs (per-job BrowserUILock)."""
+    state_dir = Path(cfg["state_dir"])
+    now = now_fn()
+    active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn)
+
+    if job_ids is not None:
+        all_targets = [load_job_record(state_dir, jid) for jid in job_ids]
+    else:
+        all_targets = [
+            j
+            for j in load_all_jobs(state_dir)
+            if str(j.get("status") or "").lower() == "running"
+            and str(j.get("backend") or "bridge").lower() == "bridge"
+        ]
+
+    actions: list[dict[str, Any]] = []
+    by_account: dict[int, list[dict[str, Any]]] = defaultdict(list)
+
+    for job in all_targets:
+        jid = job["job_id"]
+        status = str(job.get("status") or "").lower()
+        backend = str(job.get("backend") or "bridge").lower()
+        if backend != "bridge" or status != "running":
+            if job_ids is not None:
+                actions.append({"job_id": jid, "action": "skipped_not_running", "status": status})
+            continue
+        if read_verified_done(job) is not None:
+            with bridge_server.job_lock(state_dir, jid):
+                cur = load_job_record(state_dir, jid)
+                if read_verified_done(cur) is not None:
+                    cur["status"] = "done"
+                    cur.setdefault("finished_at", round(now, 3))
+                    save_job_record(state_dir, cur)
+            actions.append({"job_id": jid, "action": "already_done", "status": "done"})
+            continue
+        if active_cmds.get(jid, 0) > 0:
+            if job_ids is not None:
+                actions.append(
+                    {
+                        "job_id": jid,
+                        "action": "skipped_active_commands",
+                        "active_cmds_count": active_cmds[jid],
+                        "status": "running",
+                    }
+                )
+            continue
+        idle_age, _ = _job_idle_age_sec(job, state_dir, now=now)
+        if idle_age is None or idle_age < float(idle_sec):
+            if job_ids is not None:
+                actions.append(
+                    {
+                        "job_id": jid,
+                        "action": "skipped_not_idle",
+                        "idle_age_sec": round(idle_age, 1) if idle_age is not None else None,
+                        "status": "running",
+                    }
+                )
+            continue
+        acc = job.get("account")
+        if not isinstance(acc, int) or isinstance(acc, bool):
+            actions.append({"job_id": jid, "action": "skipped_no_account", "status": "running"})
+            continue
+        by_account[acc].append(job)
+
+    for _acc, acc_jobs in sorted(by_account.items()):
+        for job in acc_jobs:
+            try:
+                res = _inspect_and_rescue_one_locked(
+                    state_dir,
+                    job,
+                    idle_sec=idle_sec,
+                    max_nudges=max_nudges,
+                    stale_reap_sec=stale_reap_sec,
+                    render_timeout_sec=render_timeout_sec,
+                    runner=runner,
+                    sleep_fn=sleep_fn,
+                    now_fn=now_fn,
+                    lock_timeout_sec=lock_timeout_sec,
+                )
+            except Exception as exc:
+                res = {
+                    "job_id": job["job_id"],
+                    "action": "error",
+                    "error": str(exc),
+                    "status": job.get("status"),
+                }
+            actions.append(res)
+
+    return {
+        "ok": True,
+        "checked": len(actions),
+        "approved": sum(1 for a in actions if a.get("action") == "approved"),
+        "nudged": sum(1 for a in actions if a.get("action") == "nudged"),
+        "reaped": sum(1 for a in actions if a.get("action") == "reaped_timeout"),
+        "blocked": sum(1 for a in actions if a.get("action") == "approval_blocked"),
+        "actions": actions,
+    }
+
+
 def wait_for_jobs(
     job_ids: list[str],
     cfg: dict[str, Any],
@@ -926,23 +2643,33 @@ def wait_for_jobs(
     retries: int = DEFAULT_RETRIES,
     watchdog_sec: float = DEFAULT_WATCHDOG_SEC,
     poll_sec: float = DEFAULT_POLL_SEC,
+    wait_any: bool = False,
+    auto_rescue: bool = True,
+    rescue_idle_sec: float = DEFAULT_RESCUE_IDLE_SEC,
+    rescue_max_nudges: int = DEFAULT_RESCUE_MAX_NUDGES,
+    stale_reap_sec: float = DEFAULT_STALE_REAP_SEC,
     runner: OrcaRunner = run_orca,
     dispatch_fn: Callable[..., list[dict[str, Any]]] = dispatch_jobs,
+    rescue_fn: Callable[..., dict[str, Any]] | None = None,
     now_fn: Callable[[], float] = time.time,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Poll jobs until verified DONE.json exists or timeout, with 35s bridge zero-call retry."""
+    """Poll jobs until verified DONE.json (all or --any) or timeout, with 35s retry and auto-rescue."""
     state_dir = Path(cfg["state_dir"])
     jobs_map: dict[str, dict[str, Any]] = {
         jid: load_job_record(state_dir, jid) for jid in job_ids
     }
     t_start = now_fn()
     deadline = t_start + float(timeout_sec)
+    rescue_cooldown = min(45.0, max(5.0, float(rescue_idle_sec) * 0.5))
 
     while True:
         now = now_fn()
         pending_ids: list[str] = []
+        completed_ids: list[str] = []
         to_retry: list[dict[str, Any]] = []
+        to_rescue_ids: list[str] = []
+        active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn) if auto_rescue else {}
 
         for jid in job_ids:
             job = load_job_record(state_dir, jid)
@@ -960,8 +2687,10 @@ def wait_for_jobs(
                             cur.setdefault("finished_at", round(now, 3))
                             save_job_record(state_dir, cur)
                             jobs_map[jid] = cur
+                completed_ids.append(jid)
                 continue
             if status in TERMINAL_JOB_STATUSES:
+                completed_ids.append(jid)
                 continue
 
             verified_done = read_verified_done(job)
@@ -975,6 +2704,7 @@ def wait_for_jobs(
                         cur["done_sec"] = round(max(0.0, now - dispatched_at), 2)
                         save_job_record(state_dir, cur)
                         jobs_map[jid] = cur
+                completed_ids.append(jid)
                 continue
 
             active_attempt = int(job.get("active_attempt", job.get("attempt", 1)) or 1)
@@ -995,6 +2725,8 @@ def wait_for_jobs(
                         cur["status"] = "running"
                         save_job_record(state_dir, cur)
                         jobs_map[jid] = cur
+                        job = cur
+                        status = "running"
 
             if should_retry_zero_call(
                 job,
@@ -1011,8 +2743,26 @@ def wait_for_jobs(
                         "_retry_max_retries": retries,
                     }
                 )
+            elif (
+                auto_rescue
+                and backend == "bridge"
+                and status == "running"
+                and job.get("chat_url")
+                and active_cmds.get(jid, 0) == 0
+            ):
+                idle_age, _ = _job_idle_age_sec(job, state_dir, now=now)
+                last_check = float(job.get("last_rescue_check_at") or 0.0)
+                if (
+                    idle_age is not None
+                    and idle_age >= float(rescue_idle_sec)
+                    and (last_check <= 0.0 or (now - last_check) >= rescue_cooldown)
+                ):
+                    to_rescue_ids.append(jid)
 
             pending_ids.append(jid)
+
+        if wait_any and completed_ids:
+            break
 
         if to_retry and now < deadline and float(timeout_sec) > 0:
             retried = dispatch_fn(
@@ -1026,6 +2776,22 @@ def wait_for_jobs(
             )
             for updated in retried:
                 jobs_map[updated["job_id"]] = updated
+
+        if to_rescue_ids and now < deadline and float(timeout_sec) > 0:
+            eff_rescue = rescue_fn or rescue_jobs
+            try:
+                eff_rescue(
+                    cfg,
+                    job_ids=to_rescue_ids,
+                    idle_sec=rescue_idle_sec,
+                    max_nudges=rescue_max_nudges,
+                    stale_reap_sec=stale_reap_sec,
+                    runner=runner,
+                    sleep_fn=sleep_fn,
+                    now_fn=now_fn,
+                )
+            except Exception:
+                pass
 
         if not pending_ids:
             break
@@ -1059,36 +2825,88 @@ def wait_for_jobs(
     )
     timeout_count = sum(1 for j in ordered_jobs if j.get("status") == "timeout")
     uncertain_count = sum(1 for j in ordered_jobs if bool(j.get("send_uncertain")))
-    return {
-        "ok": done_count == len(ordered_jobs),
+    terminal_ids = [
+        j["job_id"]
+        for j in ordered_jobs
+        if str(j.get("status") or "").lower() in TERMINAL_JOB_STATUSES
+    ]
+    overall_ok = (done_count >= 1) if wait_any else (done_count == len(ordered_jobs))
+    result_payload: dict[str, Any] = {
+        "ok": overall_ok,
         "total": len(ordered_jobs),
         "done_count": done_count,
         "failed_count": failed_count,
         "timeout_count": timeout_count,
         "uncertain_count": uncertain_count,
         "wall_sec": round(max(0.0, now_fn() - t_start), 2),
-        "jobs": [_summarize_job(j, state_dir) for j in ordered_jobs],
+        "jobs": [_summarize_job(j, state_dir, now_fn=now_fn) for j in ordered_jobs],
     }
+    if wait_any:
+        result_payload["wait_any"] = True
+        result_payload["completed_ids"] = terminal_ids
+    return result_payload
 
 
-def _summarize_job(job: dict[str, Any], state_dir: Path | str) -> dict[str, Any]:
+def _summarize_job(
+    job: dict[str, Any],
+    state_dir: Path | str,
+    *,
+    now_fn: Callable[[], float] = time.time,
+) -> dict[str, Any]:
     jid = job["job_id"]
     done_file = done_file_for_job(job)
     summary_file = summary_file_for_job(job)
+    done_on_disk = done_file.is_file()
     verified = read_verified_done(job) is not None
     status = str(job.get("status") or "unknown")
+    error_msg = job.get("error")
+    done_valid: bool | None = True if verified else None
+    output_cleaned = False
+
     if status in POLLABLE_JOB_STATUSES and verified:
         status = "done"
-    elif status == "done" and not verified:
-        status = "failed"
+        done_valid = True
+    elif status == "done":
+        if verified:
+            done_valid = True
+            output_cleaned = False
+        elif not done_on_disk:
+            # Terminal `done` jobs stay `status: "done"` when their external output dir was cleaned later.
+            done_valid = None
+            output_cleaned = True
+        else:
+            # Existing DONE.json on disk failed JSON/job_id/attempt verification -> MUST report failed!
+            status = "failed"
+            done_valid = False
+            output_cleaned = False
+            if not error_msg:
+                error_msg = (
+                    "DONE.json exists on disk but is invalid JSON or mismatched job_id/attempt"
+                )
+    elif done_on_disk and not verified:
+        done_valid = False
+
+    now = now_fn()
     dispatched_at = job.get("dispatched_at")
     finished_at = job.get("finished_at")
     elapsed_sec = None
     if isinstance(dispatched_at, (int, float)) and dispatched_at > 0:
-        end_t = float(finished_at) if isinstance(finished_at, (int, float)) else time.time()
+        end_t = float(finished_at) if isinstance(finished_at, (int, float)) else now
         elapsed_sec = round(max(0.0, end_t - float(dispatched_at)), 2)
 
-    return {
+    last_call = read_last_bridge_call(state_dir, jid)
+    last_call_epoch = (
+        float(last_call["epoch"])
+        if last_call and isinstance(last_call.get("epoch"), (int, float))
+        else None
+    )
+    last_call_age_sec = (
+        round(max(0.0, now - last_call_epoch), 1) if last_call_epoch is not None else None
+    )
+    last_tool = str(last_call["tool"]) if last_call and last_call.get("tool") else None
+    active_cmds_count = int(read_active_commands_by_job(state_dir, now_fn=now_fn).get(jid, 0))
+
+    summary: dict[str, Any] = {
         "job_id": jid,
         "status": status,
         "send_uncertain": bool(job.get("send_uncertain", False)),
@@ -1101,13 +2919,27 @@ def _summarize_job(job: dict[str, Any], state_dir: Path | str) -> dict[str, Any]
         "output_dir": job.get("output_dir"),
         "done_file": str(done_file),
         "done_exists": verified,
+        "done_valid": done_valid,
+        "output_cleaned": output_cleaned,
         "summary_file": str(summary_file),
         "chat_url": job.get("chat_url"),
         "attempt": int(job.get("active_attempt", job.get("attempt", 0)) or 0),
         "attempts": int(job.get("attempts", 0)),
         "calls_count": count_bridge_calls(state_dir, jid),
+        "last_call_epoch": last_call_epoch,
+        "last_call_age_sec": last_call_age_sec,
+        "last_tool": last_tool,
+        "active_cmds_count": active_cmds_count,
+        "done_sec": job.get("done_sec"),
         "elapsed_sec": elapsed_sec,
+        "auto_approvals": int(job.get("auto_approvals", 0) or 0),
+        "rescue_nudges": int(job.get("rescue_nudges", 0) or 0),
     }
+    if error_msg:
+        summary["error"] = error_msg
+    if job.get("last_rescue_reason"):
+        summary["last_rescue_reason"] = job.get("last_rescue_reason")
+    return summary
 
 
 def prepare_job_record(
@@ -1202,6 +3034,22 @@ def prepare_job_record(
                 f"(enabled accounts: {accounts})"
             )
 
+    # Validate native multimodal attachments (supports `attachments` or alias `files`).
+    raw_attachments = spec.get("attachments")
+    if raw_attachments is None:
+        raw_attachments = spec.get("files")
+    attachments: list[str] = []
+    if raw_attachments is not None:
+        if isinstance(raw_attachments, str):
+            raw_list = [raw_attachments]
+        elif isinstance(raw_attachments, list):
+            raw_list = list(raw_attachments)
+        else:
+            raise ValueError(f"Job {job_id}: attachments/files must be a list of file paths")
+        for item in raw_list:
+            p = validate_attachment_file(item, job_id=job_id)
+            attachments.append(str(p))
+
     record = {
         "job_id": job_id,
         "mode": mode,
@@ -1216,6 +3064,7 @@ def prepare_job_record(
         "done_file": str(done_file),
         "summary_file": str(output_dir / "SUMMARY.md"),
         "task_prompt": task_prompt,
+        "attachments": attachments,
         "status": "queued",
         "created_at": round(time.time(), 3),
         "attempt": 0,
@@ -1484,6 +3333,7 @@ def _cmd_run(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         "account": args.account,
         "backend": args.backend,
         "output_dir": args.output_dir,
+        "attachments": list(args.attach or []),
         "allow_git_push": bool(args.allow_git_push),
         "allow_commands": not bool(args.no_commands),
     }
@@ -1519,6 +3369,7 @@ def _cmd_run(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         timeout_sec=remaining,
         retries=args.retries,
         watchdog_sec=args.watchdog_sec,
+        auto_rescue=not bool(args.no_rescue),
     )
     j0 = result["jobs"][0]
     _emit(
@@ -1533,6 +3384,171 @@ def _cmd_run(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     return 0 if result["ok"] else 1
 
 
+def prepare_batch_records(
+    items: list[Any],
+    cfg: dict[str, Any],
+    *,
+    default_model: str | None = None,
+    default_backend: str | None = None,
+) -> tuple[list[tuple[int, dict[str, Any]]], list[tuple[int, dict[str, Any]]]]:
+    """Prepare manifest jobs while isolating per-item validation/attachment failures."""
+    prepared: list[tuple[int, dict[str, Any]]] = []
+    prep_failed: list[tuple[int, dict[str, Any]]] = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            prep_failed.append(
+                (
+                    idx,
+                    {
+                        "job_id": f"batch_invalid_{idx}",
+                        "status": "failed",
+                        "error": f"Manifest item #{idx} must be a JSON object",
+                        "mode": None,
+                        "model": default_model or cfg.get("default_model"),
+                        "backend": default_backend or cfg.get("default_backend"),
+                        "account": None,
+                        "attempts": 0,
+                        "calls_count": 0,
+                        "chat_url": None,
+                        "done_exists": False,
+                        "done_valid": False,
+                        "output_cleaned": False,
+                    },
+                )
+            )
+            continue
+        try:
+            rec = prepare_job_record(
+                item,
+                cfg,
+                default_model=default_model,
+                default_backend=default_backend,
+            )
+            prepared.append((idx, rec))
+        except Exception as exc:
+            raw_jid = str(item.get("job_id") or "").strip() or f"batch_invalid_{idx}"
+            prep_failed.append(
+                (
+                    idx,
+                    {
+                        "job_id": raw_jid,
+                        "status": "failed",
+                        "error": str(exc),
+                        "mode": item.get("mode") or "coding",
+                        "model": item.get("model") or default_model or cfg.get("default_model"),
+                        "backend": item.get("backend") or default_backend or cfg.get("default_backend"),
+                        "account": item.get("account"),
+                        "attempts": 0,
+                        "calls_count": 0,
+                        "chat_url": None,
+                        "done_exists": False,
+                        "done_valid": False,
+                        "output_cleaned": False,
+                    },
+                )
+            )
+    return prepared, prep_failed
+
+
+def execute_batch_items(
+    items: list[Any],
+    cfg: dict[str, Any],
+    *,
+    default_model: str | None = None,
+    default_backend: str | None = None,
+    async_mode: bool = False,
+    timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+    retries: int = DEFAULT_RETRIES,
+    watchdog_sec: float = DEFAULT_WATCHDOG_SEC,
+    auto_rescue: bool = True,
+    runner: OrcaRunner = run_orca,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    now_fn: Callable[[], float] = time.time,
+) -> dict[str, Any]:
+    """Prepare, dispatch, and optionally wait on batch manifest items with per-item failure isolation."""
+    state_dir = Path(cfg["state_dir"])
+    prepared_indexed, prep_failed_indexed = prepare_batch_records(
+        items, cfg, default_model=default_model, default_backend=default_backend
+    )
+    prepared_records = [rec for _, rec in prepared_indexed]
+    idx_by_jid = {rec["job_id"]: idx for idx, rec in prepared_indexed}
+
+    t_start = now_fn()
+    deadline_at = None if async_mode else (t_start + float(timeout_sec))
+    timeout_opt = None if async_mode else float(timeout_sec)
+
+    dispatched: list[dict[str, Any]] = []
+    if prepared_records:
+        dispatched = dispatch_jobs(
+            prepared_records,
+            cfg,
+            runner=runner,
+            sleep_fn=sleep_fn,
+            now_fn=now_fn,
+            deadline_at=deadline_at,
+            timeout_sec=timeout_opt,
+            isolate_errors=True,
+        )
+
+    if async_mode:
+        combined_indexed: list[tuple[int, dict[str, Any]]] = [
+            (idx_by_jid[j["job_id"]], _summarize_job(j, state_dir, now_fn=now_fn))
+            for j in dispatched
+        ] + list(prep_failed_indexed)
+        combined_indexed.sort(key=lambda pair: pair[0])
+        summaries = [s for _, s in combined_indexed]
+        failed_count = sum(1 for j in summaries if j["status"] == "failed")
+        return {
+            "ok": failed_count == 0,
+            "async": True,
+            "total": len(summaries),
+            "failed_count": failed_count,
+            "jobs": summaries,
+        }
+
+    if dispatched:
+        remaining = max(0.0, (deadline_at - now_fn())) if deadline_at is not None else float(timeout_sec)
+        wait_res = wait_for_jobs(
+            [j["job_id"] for j in dispatched],
+            cfg,
+            timeout_sec=remaining,
+            retries=retries,
+            watchdog_sec=watchdog_sec,
+            auto_rescue=auto_rescue,
+            runner=runner,
+            sleep_fn=sleep_fn,
+            now_fn=now_fn,
+        )
+        wait_summaries = [(idx_by_jid[j["job_id"]], j) for j in wait_res["jobs"]]
+        done_count = int(wait_res["done_count"])
+        failed_count = int(wait_res["failed_count"]) + len(prep_failed_indexed)
+        timeout_count = int(wait_res["timeout_count"])
+        uncertain_count = int(wait_res["uncertain_count"])
+        wall_sec = wait_res["wall_sec"]
+    else:
+        wait_summaries = []
+        done_count = 0
+        failed_count = len(prep_failed_indexed)
+        timeout_count = 0
+        uncertain_count = 0
+        wall_sec = round(max(0.0, now_fn() - t_start), 2)
+
+    merged_indexed = wait_summaries + list(prep_failed_indexed)
+    merged_indexed.sort(key=lambda pair: pair[0])
+    merged_jobs = [s for _, s in merged_indexed]
+    total = len(merged_jobs)
+    return {
+        "ok": (done_count == total and failed_count == 0 and total > 0),
+        "total": total,
+        "done_count": done_count,
+        "failed_count": failed_count,
+        "timeout_count": timeout_count,
+        "uncertain_count": uncertain_count,
+        "wall_sec": wall_sec,
+        "jobs": merged_jobs,
+    }
+
+
 def _cmd_batch(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     manifest_path = Path(args.jobs_file).expanduser()
     raw = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
@@ -1540,43 +3556,27 @@ def _cmd_batch(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     if not isinstance(items, list) or not items:
         raise ValueError(f"Batch manifest must be a non-empty list of jobs: {manifest_path}")
 
-    prepared = [
-        prepare_job_record(
-            item,
-            cfg,
-            default_model=args.model,
-            default_backend=args.backend,
-        )
-        for item in items
-    ]
-    deadline_at = None if args.async_mode else (time.time() + float(args.timeout))
-    timeout_opt = None if args.async_mode else float(args.timeout)
-    dispatched = dispatch_jobs(
-        prepared, cfg, deadline_at=deadline_at, timeout_sec=timeout_opt
-    )
-    state_dir = Path(cfg["state_dir"])
-    if args.async_mode:
-        summary = {
-            "ok": True,
-            "async": True,
-            "total": len(dispatched),
-            "jobs": [_summarize_job(j, state_dir) for j in dispatched],
-        }
-        lines = [f"DISPATCHED {len(dispatched)} jobs (async):"] + [
-            f"  - {j['job_id']} [{j['status']}] u/{j['account']} {j['model']} {j['backend']} {j['chat_url']}"
-            for j in summary["jobs"]
-        ]
-        _emit(summary, args.json, lines)
-        return 0
-
-    remaining = max(0.0, (deadline_at - time.time())) if deadline_at is not None else float(args.timeout)
-    result = wait_for_jobs(
-        [j["job_id"] for j in dispatched],
+    result = execute_batch_items(
+        items,
         cfg,
-        timeout_sec=remaining,
+        default_model=args.model,
+        default_backend=args.backend,
+        async_mode=bool(args.async_mode),
+        timeout_sec=float(args.timeout),
         retries=args.retries,
         watchdog_sec=args.watchdog_sec,
+        auto_rescue=not bool(args.no_rescue),
     )
+    if args.async_mode:
+        summaries = result["jobs"]
+        failed_count = result["failed_count"]
+        lines = [f"DISPATCHED {len(summaries)} jobs (async, failed={failed_count}):"] + [
+            f"  - {j['job_id']} [{j['status']}] u/{j['account']} {j['model']} {j['backend']} {j['chat_url']}"
+            for j in summaries
+        ]
+        _emit(result, args.json, lines)
+        return 0 if result["ok"] else 1
+
     lines = [
         f"BATCH {result['done_count']}/{result['total']} done "
         f"(failed={result['failed_count']} timeout={result['timeout_count']} uncertain={result['uncertain_count']}) "
@@ -1616,9 +3616,12 @@ def _cmd_wait(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         retries=args.retries,
         watchdog_sec=args.watchdog_sec,
         poll_sec=args.poll_sec,
+        wait_any=bool(args.any_mode),
+        auto_rescue=not bool(args.no_rescue),
     )
+    mode_tag = "WAIT --any" if args.any_mode else "WAIT"
     lines = [
-        f"WAIT {result['done_count']}/{result['total']} done "
+        f"{mode_tag} {result['done_count']}/{result['total']} done "
         f"(failed={result['failed_count']} timeout={result['timeout_count']} uncertain={result['uncertain_count']}) "
         f"in {result['wall_sec']}s"
     ] + [
@@ -1627,6 +3630,33 @@ def _cmd_wait(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     ]
     _emit(result, args.json, lines)
     return 0 if result["ok"] else 1
+
+
+def _cmd_rescue(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    ids: list[str] = []
+    for raw in list(args.job_id or []) + list(args.job_ids or []):
+        for part in str(raw).split(","):
+            part = part.strip()
+            if part:
+                ids.append(bridge_server.validate_job_id(part))
+    deduped = list(dict.fromkeys(ids))
+    target_ids = None if (args.all_active or not deduped) else deduped
+    result = rescue_jobs(
+        cfg,
+        job_ids=target_ids,
+        idle_sec=args.idle_sec,
+        max_nudges=args.max_nudges,
+        stale_reap_sec=args.stale_reap_sec,
+    )
+    lines = [
+        f"RESCUE checked={result['checked']} approved={result['approved']} "
+        f"nudged={result['nudged']} reaped={result['reaped']} blocked={result['blocked']}"
+    ] + [
+        f"  - {a['job_id']} [{a['action']}] status={a.get('status')} {a.get('warning') or a.get('reason') or a.get('error') or ''}".rstrip()
+        for a in result["actions"]
+    ]
+    _emit(result, args.json, lines)
+    return 0
 
 
 def _cmd_status(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
@@ -1642,6 +3672,8 @@ def _cmd_status(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     lines = [f"JOBS ({len(summaries)}):"] + [
         f"  - {s['job_id']} [{s['status']}] u/{s['account']} {s['model']} {s['backend']} "
         f"attempts={s['attempts']} calls={s['calls_count']} done={s['done_exists']}"
+        + (" cleaned=true" if s.get("output_cleaned") else "")
+        + (f" active_cmds={s['active_cmds_count']}" if s.get("active_cmds_count") else "")
         for s in summaries
     ]
     _emit(payload, args.json, lines)
@@ -1689,10 +3721,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--account", default="auto", help="auto or configured integer account index.")
     p_run.add_argument("--backend", choices=VALID_BACKENDS, default=None)
     p_run.add_argument("--output-dir", default=None, help="Directory for DONE.json and SUMMARY.md.")
+    p_run.add_argument(
+        "--attach",
+        action="append",
+        default=[],
+        help="Attach local image/video/PDF/doc file(s) via native upload (repeatable).",
+    )
     p_run.add_argument("--async", dest="async_mode", action="store_true", help="Return immediately after firing.")
     p_run.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC)
     p_run.add_argument("--retries", type=int, default=DEFAULT_RETRIES)
     p_run.add_argument("--watchdog-sec", type=int, default=DEFAULT_WATCHDOG_SEC)
+    p_run.add_argument("--no-rescue", action="store_true", help="Disable automatic hang/dialog rescue during wait.")
     p_run.add_argument("--job-id", default=None, help="Optional custom job_id.")
     p_run.add_argument("--allow-git-push", action="store_true", help="Explicitly allow git push for this job.")
     p_run.add_argument("--no-commands", action="store_true", help="Disable run_command entirely for this job.")
@@ -1706,17 +3745,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_batch.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC)
     p_batch.add_argument("--retries", type=int, default=DEFAULT_RETRIES)
     p_batch.add_argument("--watchdog-sec", type=int, default=DEFAULT_WATCHDOG_SEC)
+    p_batch.add_argument("--no-rescue", action="store_true", help="Disable automatic hang/dialog rescue during wait.")
     p_batch.add_argument("--json", action="store_true", help="Emit JSON output.")
 
-    p_wait = sub.add_parser("wait", parents=[common_cfg], help="Wait for async jobs with 35s bridge zero-call retry.")
+    p_wait = sub.add_parser("wait", parents=[common_cfg], help="Wait for async jobs with 35s retry and auto-rescue.")
     p_wait.add_argument("job_ids", nargs="*", help="Optional positional job IDs.")
     p_wait.add_argument("--job-id", action="append", default=[], help="Job ID(s) to wait on (repeatable or comma-separated).")
     p_wait.add_argument("--all-active", action="store_true", help="Wait for all currently active jobs.")
+    p_wait.add_argument("--any", dest="any_mode", action="store_true", help="Return as soon as any monitored job reaches a terminal state.")
     p_wait.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC)
     p_wait.add_argument("--retries", type=int, default=DEFAULT_RETRIES)
     p_wait.add_argument("--watchdog-sec", type=int, default=DEFAULT_WATCHDOG_SEC)
     p_wait.add_argument("--poll-sec", type=float, default=DEFAULT_POLL_SEC)
+    p_wait.add_argument("--no-rescue", action="store_true", help="Disable automatic hang/dialog rescue during wait.")
     p_wait.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_rescue = sub.add_parser(
+        "rescue",
+        parents=[common_cfg],
+        help="Inspect idle running jobs and auto-approve verified bridge dialogs or nudge stalled turns.",
+    )
+    p_rescue.add_argument("job_ids", nargs="*", help="Optional positional job IDs.")
+    p_rescue.add_argument("--job-id", action="append", default=[], help="Job ID(s) to rescue (repeatable or comma-separated).")
+    p_rescue.add_argument("--all-active", action="store_true", help="Inspect all idle running bridge jobs.")
+    p_rescue.add_argument("--idle-sec", type=float, default=DEFAULT_RESCUE_IDLE_SEC)
+    p_rescue.add_argument("--max-nudges", type=int, default=DEFAULT_RESCUE_MAX_NUDGES)
+    p_rescue.add_argument("--stale-reap-sec", type=float, default=DEFAULT_STALE_REAP_SEC)
+    p_rescue.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     p_status = sub.add_parser("status", parents=[common_cfg], help="Inspect registered jobs and telemetry.")
     p_status.add_argument("--job-id", action="append", default=[], help="Filter specific job_id (repeatable).")
@@ -1740,6 +3795,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_batch(args, cfg)
     if args.command == "wait":
         return _cmd_wait(args, cfg)
+    if args.command == "rescue":
+        return _cmd_rescue(args, cfg)
     if args.command == "status":
         return _cmd_status(args, cfg)
     if args.command == "doctor":

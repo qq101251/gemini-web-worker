@@ -8,7 +8,22 @@
 
 1. **为什么能白嫖额外并发**：Google AI Ultra 20x 的**网页版（`gemini.google.com`）额度池与 Antigravity / API 共享池分开计费**，每个 20x 网页账号都有独立的高额配额。
 2. **怎么让网页版安全操作本机文件**：利用 Gemini 网页版官方的「自定义应用（Custom MCP）」把网页版安全连回你本机运行的隔离 MCP 桥，让它直接读文件、改代码、跑测试并交卷。
-3. **怎么实现多账号无上限并发**：通过 Orca 内置浏览器，按账号开启**单标签顺序发射、发完立刻关标签**；多个 20x 账号并行发射，不设任何人工并发上限，工具按各账号在途任务数自动均衡分流，并靠输出目录的 `SUMMARY.md` + `DONE.json` 回收结果。
+3. **怎么实现多账号无上限并发**：通过 Orca 内置浏览器，按账号开启**单标签顺序发射、发完立刻关标签**，并由全局 `browser_ui.lock` 仅在短发射/救援窗口保护浏览器焦点不互抢；多个 20x 账号并行发射，不设任何人工并发上限，工具按各账号在途任务数自动均衡分流，并靠输出目录的 `SUMMARY.md` + `DONE.json` 回收结果。
+
+---
+
+## v2 重大升级特性
+
+- **全局跨进程浏览器 UI 互斥锁（`browser_ui.lock`）**：多账号/多会话同时派单或后台自愈时，仅在单单建页 → 切任务态 → 选模型 → 传附件 → 发送 → 确认跳链关页的几秒窗口内持锁独占 Orca 浏览器焦点，彻底消除多并发抢下拉菜单焦点的问题，云端仍保持 100% 无上限真并发。
+- **4 分支防卡死自愈守护与精确救援（`web-worker rescue`）**：`service_keeper.py` 内置后台轻量巡检（默认每 45 秒扫描空闲 `running` 且无在途命令的任务，可传 `--no-rescue` 关闭），配合 `wait` 与 `web-worker rescue --job-id <id>` 自动处理 4 类现场：
+  1. **精确单卡片安全核验弹窗**：严格要求单活跃确认卡片同时匹配敏感审核文案、精确 `job_id`、当前 `attempt` 与 8 工具白名单且仅有唯一允许按钮后才点击允许（校验不通过则返回 `approval_blocked` 停手留日志）；
+  2. **撞步数自动续推**：确认当前页面匹配目标 `chat_url` 且停在明确完成末轮时，原会话轻续推收卷；
+  3. **云端思考/运行中免打扰**：检测到思考中或仍有在途本地命令时自动跳过；
+  4. **平台错误硬报错回收**：仅识别真实平台错误控件才硬报错回收（正文中普通文本提到限流等词不误杀），且行动前复核在途命令与任务状态。
+- **原生多模态附件上传（`--attach` / `attachments`）**：支持随单上传本地图片、PDF、视频与文档（自动校验可读性与敏感路径黑名单，按图片与 PDF/文档分组执行 `orca upload` 并逐组+总计校验挂载就绪后复检任务态与模型），让 `web-neon` / `web-carbon` 原生直接看原图、读 PDF。
+- **流式回收 `wait --any` 与清理后终态保留**：`wait --any` 支持任意一单先完即返实现流水线即时补位；已完结任务即使外部临时输出目录事后被清理，`status` 仍保留终态 `done` 并标记 `output_cleaned: true`（而现存损坏或代次失配的 `DONE.json` 严格标 `failed` + `done_valid: false`）。
+- **隔离桥性能与安全全面加固（0 第三方依赖、保留 8 工具）**：`grep_files` 优先本机 `rg`（`ripgrep`）、`read_files` 逐文件切片（`items` + 行号 + 符号大纲）、`edit_file` 原子多处编辑与 CRLF/模糊行号纠偏、`run_command` 支持 `background=true` + `cmd_id` / `wait_sec` 异步长轮询突破 120s 断连、**流式先脱敏后截断**防边界泄密、CLIXML/长日志压缩、纯 `sleep` 拦截与 `WinError 206` 预检。
+- **单会话原生并行子代理**：大型只读审计/多文件分析可在任务书中开启单会话并行子代理分头调桥读切片（硬护栏：写码严禁多子代理同时改同一文件，且仅主代理调用 `submit_done`）。
 
 ---
 
@@ -32,7 +47,7 @@
 
 - **环境**：已安装 **Orca**（终端运行 `orca --version` 正常）与 **Python 3.11+**（运行 `python --version` 或 `python3 --version` 确认，无需 `pip install` 任何第三方包）。
 - **登录与账号索引**：在 Orca 内置浏览器里登录你的 1 个或多个 Google AI Ultra 20x 账号，依次打开 `https://gemini.google.com/u/0/app`、`.../u/1/app`、`.../u/2/app`，记下哪些 `/u/<数字>/` 是你的 20x 账号，等会儿填进配置文件的 `"accounts"` 数组里。
-- **网页语言设为「简体中文」**：自动化派单脚本会识别 Gemini 网页上的「任务」「打开模式选择器」「为 Gemini 输入提示」「发送」「发起新对话」等中文按钮，请确保所用 Google 账号的 Gemini 网页版界面语言为**简体中文**。
+- **网页语言建议设为「简体中文」**：自动化派单脚本会优先识别 Gemini 网页上的「任务」「打开模式选择器」「为 Gemini 输入提示」「发送」「发起新对话」等中文控件（内置核心按钮中英文兜底与延迟渲染轮询），建议将所用 Google 账号的 Gemini 网页版界面语言设为**简体中文**。
 
 ---
 
@@ -191,10 +206,10 @@
     ```bash
     ./install.sh --install-skill
     ```
-  - **开机常驻建议**：
+  - **开机常驻建议**（`service_keeper.py` 默认自带每 45 秒后台防卡死自愈巡检，如需关闭可加 `--no-rescue`）：
     - **macOS**：可在 `~/Library/LaunchAgents/` 建一个 plist，把 `ProgramArguments` 设为 `["/usr/bin/env", "python3", "-B", "<仓库克隆目录>/tools/service_keeper.py", "--no-tunnel"]`（路线 B2 去掉 `--no-tunnel`），`KeepAlive` 设为 `true`，用 `launchctl load` 启动；
     - **Linux**：可在 `~/.config/systemd/user/gemini-web-worker.service` 建用户级 unit，执行 `python3 -B <仓库克隆目录>/tools/service_keeper.py`（路线 B1 加 `--no-tunnel`），配合 `systemctl --user enable --now gemini-web-worker`。
-- **如果你用 Magpie 管技能**：可直接从本仓库 `skill/gemini-web-worker` 导入 Magpie 技能库并同步到全部客户端；如果你已有自己的模型路由表，可把 `skill/routing-snippet.md` 里的 10 来行片段直接粘进去。
+- **如果你用 Magpie 管技能**：可直接从本仓库 `skill/gemini-web-worker` 导入 Magpie 技能库并同步到全部客户端；如果你已有自己的模型路由表，可把 `skill/routing-snippet.md`（含“网页版主力档（D 档）”通用路由示例）直接粘进去。
 
 ### 多账号无上限扩容
 
@@ -245,6 +260,13 @@ web-worker run --mode review --readonly --model carbon \
 web-worker run --mode content --model neon \
   --output-dir /path/to/outputs/article-01 \
   --task "撰写一份产品发布说明" --async
+
+# 原生多模态看图 / 审 PDF（--attach 可重复传多个本地文件）
+web-worker run --mode review --readonly --model carbon \
+  --worktree /path/to/worktrees/ui-check \
+  --output-dir /path/to/outputs/ui-review-01 \
+  --attach /path/to/screenshot.png --attach /path/to/spec.pdf \
+  --task "对照附件截图与规格 PDF 核对实现差异" --async
 ```
 
 ### 3. 并发批量派单（`web-worker batch`）
@@ -253,19 +275,25 @@ web-worker run --mode content --model neon \
 web-worker batch --jobs-file examples/batch-jobs.example.json --async
 ```
 
-> **重要区别（别传错参数）**：`batch` 命令行只收批级参数（`--jobs-file`、`--model`、`--backend`、`--async`、`--timeout`、`--json` 等），**不接受** `--mode` / `--worktree` / `--readonly` / `--output-dir`。这些单任务字段必须逐项写在清单 JSON 的每条任务对象内（见 `examples/batch-jobs.example.json`）。
+> **重要区别（别传错参数）**：`batch` 命令行只收批级参数（`--jobs-file`、`--model`、`--backend`、`--async`、`--timeout`、`--json` 等），**不接受** `--mode` / `--worktree` / `--readonly` / `--output-dir`。这些单任务字段（以及可选的 `"attachments": [...]`）必须逐项写在清单 JSON 的每条任务对象内（见 `examples/batch-jobs.example.json`）。
 
-### 4. 等待回收（`wait`）与只读查看（`status`）
+### 4. 等待回收（`wait`）、精确自愈（`rescue`）与只读查看（`status`）
 
 ```bash
-# 追踪所有在途任务直至交卷；默认 bridge 后端若 35 秒零调用会自动重试一次
+# 追踪所有在途任务直至全部交卷；默认 bridge 后端自带 35 秒零调用重试与内置自愈
 web-worker wait --all-active
 
-# 只读查看当前任务状态与调用计数（不触发任何自动重试）
+# 流式回收：任意一单先完立即返回，便于流水线即时补位下一批
+web-worker wait --all-active --any
+
+# 精准排查单个卡在确认弹窗或撞步数停在完成态的任务
+web-worker rescue --job-id <job_id> --json
+
+# 只读查看当前任务状态与调用遥测（不触发任何自动重试或救援）
 web-worker status --active-only --json
 ```
 
-更多子命令细节直接跑 `web-worker --help`、`web-worker run --help`、`web-worker batch --help` 查看。
+更多子命令细节直接跑 `web-worker --help`、`web-worker run --help`、`web-worker batch --help`、`web-worker wait --help`、`web-worker rescue --help` 查看。
 
 ---
 
@@ -283,7 +311,8 @@ web-worker status --active-only --json
 - **发单卡在找按钮 / 报错 `missing 任务 button`**：检查 Orca 内置浏览器里该账号是否已登录、且 Gemini 网页版界面语言是否为**简体中文**。
 - **添加自定义 MCP 时一直转圈或报 OAuth 错误**：检查 Cloudflare Tunnel 或 Caddy 是否已配置 `/.well-known/*` 返回 `404`。
 - **任务状态显示 `uncertain`**：说明点击发送后页面未确认跳转到 `/app/<对话ID>`，先去浏览器历史记录和 `web-worker status` 核对是否已经发出，**不要盲目重发**以免重复执行。
-- **桥服务异常排查**：先跑 `web-worker doctor --json`，再看配置里 `state_dir` 下的 `keeper-status.json`，能一眼定位是本机桥、反向隧道还是公网入口问题。
+- **任务卡在敏感操作确认弹窗或撞步数停在「完成」**：使用 `web-worker rescue --job-id <job_id> --json` 精确救援；若返回 `approval_blocked`，说明当前卡片校验未同时满足敏感审核文案、精确 `job_id`、当前 `attempt` 与 8 工具白名单，工具会安全停手以便人工核查。
+- **桥服务异常排查**：先跑 `web-worker doctor --json`，再看配置里 `state_dir` 下的 `keeper-status.json` 与 `active-cmds.json`，能一眼定位是本机桥、反向隧道还是公网入口问题。
 
 ---
 
@@ -298,12 +327,12 @@ gemini-web-worker/
 ├── install.sh                             # macOS / Linux 幂等一键安装脚本
 ├── tools/
 │   ├── bridge_server.py                   # 本地多线程 StreamableHTTP MCP 隔离桥
-│   ├── web_worker.py                      # 多账号并发派单 CLI（run/batch/wait/status/doctor）
-│   ├── service_keeper.py                  # 本地桥与 SSH 反向隧道常驻守护进程
+│   ├── web_worker.py                      # 多账号并发派单 CLI（run/batch/wait/rescue/status/doctor）
+│   ├── service_keeper.py                  # 本地桥、SSH 反向隧道与后台自愈巡检守护进程
 │   └── README.md                          # 工具组件与配置说明
 ├── skill/
 │   ├── gemini-web-worker/SKILL.md         # 通用 Orca / Magpie AI 技能
-│   └── routing-snippet.md                 # 可选模型路由表片段
+│   └── routing-snippet.md                 # 可选模型路由表片段（含 D 档网页版主力示例）
 ├── examples/
 │   ├── config.example.bridge.json         # 自建隔离桥配置模板
 │   ├── config.example.dc.json             # Desktop Commander 极简配置模板
@@ -311,7 +340,7 @@ gemini-web-worker/
 │   ├── cloudflared-config.example.yml     # Cloudflare Tunnel ingress 示例
 │   └── Caddyfile.example                  # Linux 服务器 Caddyfile 示例
 └── tests/
-    └── test_gemini_web_worker.py          # 零外网依赖离线单元测试（24 条用例）
+    └── test_gemini_web_worker.py          # 零外网依赖离线单元测试（58 条用例）
 ```
 
 在仓库根目录可直接运行全套离线单元测试（无需浏览器、无需公网、零第三方依赖）：

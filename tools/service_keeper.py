@@ -19,6 +19,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable
 import urllib.request
@@ -28,6 +29,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import bridge_server  # noqa: E402
+import web_worker  # noqa: E402
 
 BRIDGE_SCRIPT = _HERE / "bridge_server.py"
 DEFAULT_STATUS_INTERVAL_SEC = 10.0
@@ -36,6 +38,10 @@ DEFAULT_BACKOFF_BASE_SEC = 2.0
 DEFAULT_BACKOFF_CAP_SEC = 60.0
 MAX_BACKOFF_EXPONENT = 20
 HEALTHY_UPTIME_RESET_SEC = 30.0
+DEFAULT_RESCUE_INTERVAL_SEC = 45.0
+DEFAULT_RESCUE_IDLE_SEC = 90.0
+DEFAULT_RESCUE_MAX_NUDGES = 3
+DEFAULT_STALE_REAP_SEC = 3600.0
 
 
 def compute_backoff(
@@ -288,10 +294,11 @@ def build_keeper_status(
     no_tunnel: bool,
     healthz_ok: bool,
     state: str = "running",
+    rescue_status: dict[str, Any] | None = None,
     now_fn: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
     now = now_fn()
-    return {
+    payload: dict[str, Any] = {
         "status": state,
         "pid": os.getpid(),
         "started_at": round(started_at, 3),
@@ -308,6 +315,9 @@ def build_keeper_status(
         if tunnel_proc is not None
         else {"name": "tunnel", "enabled": False, "running": False},
     }
+    if rescue_status is not None:
+        payload["rescue"] = dict(rescue_status)
+    return payload
 
 
 def write_keeper_status(state_dir: Path | str, payload: dict[str, Any]) -> Path:
@@ -323,6 +333,12 @@ def run_keeper(
     status_interval_sec: float = DEFAULT_STATUS_INTERVAL_SEC,
     poll_interval_sec: float = DEFAULT_POLL_INTERVAL_SEC,
     max_loops: int | None = None,
+    enable_rescue: bool = True,
+    rescue_interval_sec: float = DEFAULT_RESCUE_INTERVAL_SEC,
+    rescue_idle_sec: float = DEFAULT_RESCUE_IDLE_SEC,
+    rescue_max_nudges: int = DEFAULT_RESCUE_MAX_NUDGES,
+    stale_reap_sec: float = DEFAULT_STALE_REAP_SEC,
+    rescue_fn: Callable[..., dict[str, Any]] | None = None,
     popen_fn: Callable[..., Any] = subprocess.Popen,
     healthz_fn: Callable[[str, int], bool] = probe_local_healthz,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -343,6 +359,57 @@ def run_keeper(
     if not no_tunnel:
         tunnel_cmd = build_tunnel_command(cfg)
         tunnel_proc = ManagedProcess("tunnel", tunnel_cmd, popen_fn=popen_fn)
+
+    rescue_lock = threading.Lock()
+    rescue_state: dict[str, Any] = {
+        "enabled": bool(enable_rescue),
+        "interval_sec": float(rescue_interval_sec),
+        "idle_sec": float(rescue_idle_sec),
+        "scans": 0,
+        "approved": 0,
+        "nudged": 0,
+        "reaped": 0,
+        "last_scan_at": None,
+        "last_error": None,
+    }
+    rescue_stop = threading.Event()
+    rescue_thread: threading.Thread | None = None
+
+    def _rescue_patrol_loop() -> None:
+        eff_rescue = rescue_fn or web_worker.rescue_jobs
+        wait_interval = max(0.05, float(rescue_interval_sec))
+        while not rescue_stop.wait(timeout=wait_interval):
+            try:
+                candidates = web_worker.find_rescue_candidates(
+                    state_dir, idle_sec=rescue_idle_sec, respect_cooldown=True
+                )
+                with rescue_lock:
+                    rescue_state["scans"] += 1
+                    rescue_state["last_scan_at"] = round(time.time(), 3)
+                    rescue_state["last_error"] = None
+                if not candidates:
+                    continue
+                res = eff_rescue(
+                    cfg,
+                    job_ids=[c["job_id"] for c in candidates],
+                    idle_sec=rescue_idle_sec,
+                    max_nudges=rescue_max_nudges,
+                    stale_reap_sec=stale_reap_sec,
+                )
+                if isinstance(res, dict):
+                    with rescue_lock:
+                        rescue_state["approved"] += int(res.get("approved", 0) or 0)
+                        rescue_state["nudged"] += int(res.get("nudged", 0) or 0)
+                        rescue_state["reaped"] += int(res.get("reaped", 0) or 0)
+            except Exception as exc:
+                with rescue_lock:
+                    rescue_state["last_error"] = str(exc)
+
+    if enable_rescue:
+        rescue_thread = threading.Thread(
+            target=_rescue_patrol_loop, name="gww-rescue-patrol", daemon=True
+        )
+        rescue_thread.start()
 
     stop_requested = False
 
@@ -372,6 +439,8 @@ def run_keeper(
             now = time.time()
             if (now - last_status_write) >= max(0.5, float(status_interval_sec)):
                 healthy = healthz_fn(cfg["local_host"], int(cfg["local_port"]))
+                with rescue_lock:
+                    rescue_snap = dict(rescue_state)
                 status = build_keeper_status(
                     cfg,
                     started_at=started_at,
@@ -380,6 +449,7 @@ def run_keeper(
                     no_tunnel=no_tunnel,
                     healthz_ok=healthy,
                     state="running",
+                    rescue_status=rescue_snap,
                 )
                 write_keeper_status(state_dir, status)
                 last_status_write = now
@@ -389,6 +459,9 @@ def run_keeper(
                 break
             sleep_fn(max(0.05, float(poll_interval_sec)))
     finally:
+        rescue_stop.set()
+        if rescue_thread is not None:
+            rescue_thread.join(timeout=2.0)
         tunnel_stopped = tunnel_proc.stop() if tunnel_proc is not None else True
         bridge_stopped = bridge_proc.stop()
         stop_errors: list[str] = []
@@ -399,6 +472,8 @@ def run_keeper(
         all_stopped = tunnel_stopped and bridge_stopped
         if not all_stopped:
             exit_code = 1
+        with rescue_lock:
+            rescue_snap = dict(rescue_state)
         final_status = build_keeper_status(
             cfg,
             started_at=started_at,
@@ -407,6 +482,7 @@ def run_keeper(
             no_tunnel=no_tunnel,
             healthz_ok=False,
             state="stopped" if all_stopped else "stop_failed",
+            rescue_status=rescue_snap,
         )
         if stop_errors:
             final_status["stop_errors"] = stop_errors
@@ -431,6 +507,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Run only the local MCP bridge without launching the reverse SSH tunnel.",
     )
     parser.add_argument(
+        "--no-rescue",
+        action="store_true",
+        help="Disable background lightweight idle-job rescue patrol.",
+    )
+    parser.add_argument(
+        "--rescue-interval",
+        type=float,
+        default=DEFAULT_RESCUE_INTERVAL_SEC,
+        help="Seconds between background rescue scans for idle running jobs (default: 45).",
+    )
+    parser.add_argument(
+        "--rescue-idle-sec",
+        type=float,
+        default=DEFAULT_RESCUE_IDLE_SEC,
+        help="Minimum idle seconds before inspecting a running job (default: 90).",
+    )
+    parser.add_argument(
         "--status-interval",
         type=float,
         default=DEFAULT_STATUS_INTERVAL_SEC,
@@ -451,6 +544,9 @@ def main(argv: list[str] | None = None) -> int:
     return run_keeper(
         cfg,
         no_tunnel=args.no_tunnel,
+        enable_rescue=not bool(args.no_rescue),
+        rescue_interval_sec=args.rescue_interval,
+        rescue_idle_sec=args.rescue_idle_sec,
         status_interval_sec=args.status_interval,
         poll_interval_sec=args.poll_interval,
     )
