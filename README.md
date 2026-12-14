@@ -27,6 +27,7 @@
 - **分模型默认超时、按单发单计时与活跃宽限**：默认超时按模型与模式区分（`neon` 保持 `900s`、`carbon` 审稿/内容默认 `1800s`、写码默认 `3600s`，显式 `--timeout` 与清单项 `timeout_sec` 优先）；并发批单按每单实际发单时刻 `dispatched_at` 独立计时（`queued` 排队不扣运行时间），到期前先核查在途命令、近期桥调用与网页实时生成态，确认仍在工作即自动宽限直至交卷或停转后再封为 `timeout`，并自动安全清理已退出的孤立排队单。
 - **隔离桥性能、模式围栏与安全全面加固（0 第三方依赖、保留 8 工具）**：`coding` 模式支持向远程推送隔离功能分支并开 PR（`gh pr create` / `edit` / `view` / `checks`），同时从代码层硬拦 `main`/`master` 保护分支、强推、删远程分支、配置隐式目标映射与 `gh pr merge`；新增 **`--mode verify` 验收跑测模式**（硬禁 `write_file`/`edit_file` 与写态 `git`/`gh`，放行单测/构建/只读批验，强制等待在途命令收尾并在 `DONE.json` 记录基线与交卷前后目录对比 `verify_clean`/`newly_dirty_files`）；`review --readonly` 放行无 shell 安全只读 `git` 与只读 `gh` 查询；`grep_files` 优先本机 `rg`（`ripgrep`）、`read_files` 逐文件切片（`items` + 行号 + 符号大纲）、`edit_file` 原子多处编辑与 CRLF/模糊行号纠偏、`run_command` 支持 `background=true` + `cmd_id` / `wait_sec` 异步长轮询突破 120s 断连、**流式先脱敏后截断**防边界泄密、CLIXML/长日志压缩、纯 `sleep` 拦截与 `WinError 206` 预检。
 - **单会话原生并行子代理**：大型只读审计/多文件分析可在任务书中开启单会话并行子代理分头调桥读切片（硬护栏：写码严禁多子代理同时改同一文件，且仅主代理调用 `submit_done`）。
+- **可选规则直注、动态技能索引与只读 `skill://` 通道**：`config.json` 支持可选 `global_rules_file`、`global_skills_dirs` 与 `excluded_skills`（未配置时零开销），`claim_job` 时自动热扫描并直注脱敏后的全局/工作树规则与技能索引（不暴露宿主机绝对路径），`read_files` 支持按需只读 `skill://<skill>[/<rel_path>]`（写/遍历工具一律硬拦）。
 
 ---
 
@@ -381,7 +382,7 @@ gemini-web-worker/
 │   ├── cloudflared-config.example.yml     # Cloudflare Tunnel ingress 示例
 │   └── Caddyfile.example                  # Linux 服务器 Caddyfile 示例
 └── tests/
-    └── test_gemini_web_worker.py          # 零外网依赖离线单元测试（163 条用例）
+    └── test_gemini_web_worker.py          # 零外网依赖离线单元测试（172 条用例）
 ```
 
 在仓库根目录可直接运行全套离线单元测试（无需浏览器、无需公网、零第三方依赖）：
