@@ -32,7 +32,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from urllib.parse import urlparse
 
 if os.name == "nt":
@@ -63,6 +63,13 @@ MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
 MAX_LINE_BYTES = 8 * 1024  # 8 KiB
 
 SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SAFE_BATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SAFE_ORCA_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$")
+ORCA_NOTIFY_TIMEOUT_SEC = 15
+ORCA_NOTIFY_TERMINAL_STATUSES = frozenset({"done", "failed", "timeout"})
+ORCA_NOTIFY_FOOTER = (
+    "[web-worker 自动交卷通知 · 非跨岗对话，无需 orchestration reply，请直接读取上述输出目录验收下一步]"
+)
 SKIP_WALK_DIRS = frozenset({
     ".git",
     "node_modules",
@@ -83,6 +90,7 @@ BLOCKED_PATH_PARTS_LOWER = frozenset({
     ".aws",
     ".gnupg",
     "secrets",
+    "bitwardenmcpdaemon",
 })
 SAFE_ENV_TEMPLATE_NAMES = frozenset({".env.example", ".env.sample", ".env.template"})
 SENSITIVE_FILE_EXTENSIONS = frozenset({".pem", ".key", ".p12", ".pfx", ".kdbx"})
@@ -683,6 +691,499 @@ def job_lock(
     """Return the shared cross-process lock <state_dir>/locks/job_<job_id>.lock."""
     jid = validate_job_id(job_id)
     return PersistentFileLock(Path(state_dir) / "locks" / f"job_{jid}.lock", timeout_sec=timeout_sec)
+
+
+def normalize_orca_session_id(raw: Any) -> str:
+    """Validate and normalize an Orca session ID (strips whitespace and optional 'orca_session_id:' prefix)."""
+    if raw is None or isinstance(raw, bool):
+        raise ValueError(f"Invalid Orca session ID: {raw!r}")
+    sid = str(raw).strip()
+    if sid.lower().startswith("orca_session_id:"):
+        sid = sid.split(":", 1)[1].strip()
+    if not sid or ".." in sid or not SAFE_ORCA_SESSION_ID_RE.match(sid):
+        raise ValueError(
+            f"Invalid Orca session ID {raw!r}: must match {SAFE_ORCA_SESSION_ID_RE.pattern} without '..'"
+        )
+    return sid
+
+
+def validate_batch_id(batch_id: str) -> str:
+    """Validate a batch identifier to prevent path traversal."""
+    bid = str(batch_id or "").strip()
+    if not bid or ".." in bid or not SAFE_BATCH_ID_RE.match(bid):
+        raise ValueError(
+            f"Invalid batch_id {batch_id!r}: must match {SAFE_BATCH_ID_RE.pattern} without '..'"
+        )
+    return bid
+
+
+def batches_dir_path(state_dir: Path | str) -> Path:
+    return Path(state_dir) / "batches"
+
+
+def batch_file_path(state_dir: Path | str, batch_id: str) -> Path:
+    bid = validate_batch_id(batch_id)
+    return batches_dir_path(state_dir) / f"{bid}.json"
+
+
+def batch_lock(
+    state_dir: Path | str, batch_id: str, *, timeout_sec: float = 120.0
+) -> PersistentFileLock:
+    """Return the shared cross-process lock <state_dir>/locks/batch_<batch_id>.lock."""
+    bid = validate_batch_id(batch_id)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", bid)
+    return PersistentFileLock(
+        Path(state_dir) / "locks" / f"batch_{safe_name}.lock", timeout_sec=timeout_sec
+    )
+
+
+def _resolve_orca_notify_executable(
+    saved_cli: Any = None, *, allow_unresolved: bool = False
+) -> str | None:
+    """Resolve Orca CLI executable: saved orca_cli -> ORCA_CLI_COMMAND -> PATH orca."""
+    candidates: list[str] = []
+    if isinstance(saved_cli, str) and saved_cli.strip():
+        candidates.append(saved_cli.strip())
+    env_cmd = os.environ.get("ORCA_CLI_COMMAND", "").strip()
+    if env_cmd:
+        candidates.append(env_cmd)
+    for cand in candidates:
+        found = shutil.which(cand)
+        if found:
+            return found
+        if os.path.isfile(cand):
+            return cand
+        if allow_unresolved:
+            return cand
+    which_orca = shutil.which("orca")
+    if which_orca:
+        return which_orca
+    return None
+
+
+def _build_orca_notify_env() -> dict[str, str]:
+    """Copy os.environ and strip all ORCA_* variables (case-insensitive)."""
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith("ORCA_")}
+
+
+def _format_single_job_notify_message(
+    job: Mapping[str, Any], *, secret_path: str = ""
+) -> tuple[str, str]:
+    jid = str(job.get("job_id") or "")
+    status = str(job.get("status") or "unknown").lower()
+    model = str(job.get("model") or "")
+    account = job.get("account")
+    done_sec = job.get("done_sec")
+    output_dir = str(job.get("output_dir") or "")
+    done_file = str(job.get("done_file") or (Path(output_dir) / "DONE.json" if output_dir else ""))
+    summary_file = str(
+        job.get("summary_file") or (Path(output_dir) / "SUMMARY.md" if output_dir else "")
+    )
+    subject = redact_output_secrets(
+        f"[web-worker] {status.upper()} {jid}", secret_path=secret_path
+    )
+    lines = [
+        f"job_id: {jid}",
+        f"status: {status}",
+        f"model: {model}",
+        f"account: {account}",
+        f"done_sec: {done_sec if done_sec is not None else 'n/a'}",
+        f"output_dir: {output_dir}",
+        f"DONE.json: {done_file}",
+        f"SUMMARY.md: {summary_file}",
+    ]
+    raw_err = job.get("error") or job.get("last_rescue_reason")
+    if raw_err and status != "done":
+        safe_err = redact_output_secrets(str(raw_err), secret_path=secret_path).strip()
+        if len(safe_err) > 300:
+            safe_err = safe_err[:300] + "..."
+        lines.append(f"error: {safe_err}")
+    lines.append("")
+    lines.append(ORCA_NOTIFY_FOOTER)
+    body = redact_output_secrets("\n".join(lines), secret_path=secret_path)
+    return subject, body
+
+
+def _format_batch_notify_message(
+    batch_id: str,
+    job_records: list[Mapping[str, Any]],
+    *,
+    prep_failed: list[Mapping[str, Any]] | None = None,
+    secret_path: str = "",
+) -> tuple[str, str]:
+    all_records: list[Mapping[str, Any]] = list(job_records)
+    if prep_failed:
+        all_records.extend(r for r in prep_failed if isinstance(r, Mapping))
+    total = len(all_records)
+    done_count = sum(1 for j in all_records if str(j.get("status") or "").lower() == "done")
+    failed_count = sum(1 for j in all_records if str(j.get("status") or "").lower() == "failed")
+    timeout_count = sum(1 for j in all_records if str(j.get("status") or "").lower() == "timeout")
+    subject = redact_output_secrets(
+        f"[web-worker] BATCH {batch_id}: {done_count}/{total} done "
+        f"(failed={failed_count}, timeout={timeout_count})",
+        secret_path=secret_path,
+    )
+    lines = [
+        f"batch_id: {batch_id}",
+        f"total: {total} | done: {done_count} | failed: {failed_count} | timeout: {timeout_count}",
+        "",
+    ]
+    for j in all_records:
+        jid = str(j.get("job_id") or "")
+        st = str(j.get("status") or "unknown").lower()
+        model = str(j.get("model") or "")
+        account = j.get("account")
+        done_sec = j.get("done_sec")
+        output_dir = str(j.get("output_dir") or "")
+        summary_file = str(
+            j.get("summary_file") or (Path(output_dir) / "SUMMARY.md" if output_dir else "")
+        )
+        done_file = str(
+            j.get("done_file") or (Path(output_dir) / "DONE.json" if output_dir else "")
+        )
+        entry = (
+            f"- {jid} | status={st} | model={model} | account={account} | "
+            f"done_sec={done_sec if done_sec is not None else 'n/a'} | "
+            f"output_dir={output_dir} | DONE.json={done_file} | SUMMARY.md={summary_file}"
+        )
+        raw_err = j.get("error") or j.get("last_rescue_reason")
+        if raw_err and st != "done":
+            safe_err = redact_output_secrets(str(raw_err), secret_path=secret_path).strip()
+            if len(safe_err) > 200:
+                safe_err = safe_err[:200] + "..."
+            entry += f" | error={safe_err}"
+        lines.append(entry)
+    lines.append("")
+    lines.append(ORCA_NOTIFY_FOOTER)
+    body = redact_output_secrets("\n".join(lines), secret_path=secret_path)
+    return subject, body
+
+
+def _record_notify_error(
+    state_dir: Path | str,
+    *,
+    job_id: str | None = None,
+    batch_id: str | None = None,
+    error_msg: str,
+) -> None:
+    """Best-effort persist non-sensitive notify_error onto job or batch manifest."""
+    try:
+        if batch_id:
+            with batch_lock(state_dir, batch_id, timeout_sec=5.0):
+                bpath = batch_file_path(state_dir, batch_id)
+                if bpath.is_file():
+                    brec = json.loads(bpath.read_text(encoding="utf-8"))
+                    if isinstance(brec, dict):
+                        brec["error"] = error_msg
+                        atomic_write_json(bpath, brec)
+        elif job_id:
+            with job_lock(state_dir, job_id, timeout_sec=5.0):
+                jpath = job_file_path(state_dir, job_id)
+                if jpath.is_file():
+                    jrec = json.loads(jpath.read_text(encoding="utf-8"))
+                    if isinstance(jrec, dict):
+                        no = jrec.get("notify_orca")
+                        if isinstance(no, dict):
+                            no["error"] = error_msg
+                            jrec["notify_orca"] = no
+                        jrec["notify_error"] = error_msg
+                        atomic_write_json(jpath, jrec)
+    except Exception:
+        pass
+
+
+def _execute_orca_notify_command(
+    orca_exe: str,
+    session_id: str,
+    sender_tag: str,
+    subject: str,
+    body: str,
+    *,
+    state_dir: Path | str,
+    job_id: str | None = None,
+    batch_id: str | None = None,
+    runner: Callable[..., Any] | None = None,
+    secret_path: str = "",
+) -> dict[str, Any]:
+    cmd = [
+        orca_exe,
+        "orchestration",
+        "send",
+        "--to",
+        f"orca_session_id:{session_id}",
+        "--from",
+        f"orca:gemini-web-worker:{sender_tag}",
+        "--type",
+        "handoff",
+        "--subject",
+        subject,
+        "--body",
+        body,
+        "--json",
+    ]
+    notify_env = _build_orca_notify_env()
+    try:
+        if runner is not None:
+            proc = runner(cmd, env=notify_env, timeout=ORCA_NOTIFY_TIMEOUT_SEC)
+        else:
+            kwargs: dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": ORCA_NOTIFY_TIMEOUT_SEC,
+                "env": notify_env,
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(cmd, **kwargs)
+
+        if isinstance(proc, dict):
+            if proc.get("ok", True) is False:
+                err = redact_output_secrets(
+                    str(proc.get("error") or proc), secret_path=secret_path
+                )[:300]
+                _record_notify_error(state_dir, job_id=job_id, batch_id=batch_id, error_msg=err)
+                return {"notified": False, "reason": "send_failed", "notify_error": err}
+            return {"notified": True, "session_id": session_id, "sender": sender_tag}
+
+        rc = getattr(proc, "returncode", 0)
+        if rc != 0:
+            raw_out = f"{getattr(proc, 'stderr', '') or ''} {getattr(proc, 'stdout', '') or ''}".strip()
+            err = redact_output_secrets(
+                f"orca orchestration send exited rc={rc}: {raw_out}", secret_path=secret_path
+            )[:300]
+            _record_notify_error(state_dir, job_id=job_id, batch_id=batch_id, error_msg=err)
+            return {"notified": False, "reason": "send_failed", "notify_error": err}
+        return {"notified": True, "session_id": session_id, "sender": sender_tag}
+    except FileNotFoundError:
+        err = "orca_cli_not_found"
+        _record_notify_error(state_dir, job_id=job_id, batch_id=batch_id, error_msg=err)
+        return {"notified": False, "reason": "orca_cli_not_found", "notify_error": err}
+    except Exception as exc:
+        err = redact_output_secrets(str(exc), secret_path=secret_path)[:300]
+        _record_notify_error(state_dir, job_id=job_id, batch_id=batch_id, error_msg=err)
+        return {"notified": False, "reason": "send_error", "notify_error": err}
+
+
+def notify_orca_job_terminal(
+    state_dir: Path | str,
+    job_id: str,
+    *,
+    async_dispatch: bool = False,
+    runner: Callable[..., Any] | None = None,
+    secret_path: str | None = None,
+) -> dict[str, Any]:
+    """SSOT terminal notification helper shared by bridge_server and web_worker.
+
+    Silent zero-overhead by default when neither `notify_orca.session_id` nor `notify_batch_id`
+    is configured. Never raises exceptions to callers.
+    """
+    sec = str(secret_path or "")
+    try:
+        jpath = job_file_path(state_dir, job_id)
+        if not jpath.is_file():
+            return {"notified": False, "reason": "job_not_found"}
+        job_data = json.loads(jpath.read_text(encoding="utf-8"))
+        if not isinstance(job_data, dict):
+            return {"notified": False, "reason": "invalid_job_record"}
+
+        raw_batch_id = job_data.get("notify_batch_id")
+        notify_orca = job_data.get("notify_orca")
+        has_batch = isinstance(raw_batch_id, str) and bool(raw_batch_id.strip())
+        has_single = isinstance(notify_orca, dict) and bool(
+            str(notify_orca.get("session_id") or "").strip()
+        )
+        if not has_batch and not has_single:
+            return {"notified": False, "reason": "not_configured"}
+
+        if has_batch:
+            bid = validate_batch_id(str(raw_batch_id))
+            batch_records: list[dict[str, Any]] = []
+            prep_failed_records: list[dict[str, Any]] = []
+            session_id = ""
+            orca_exe: str | None = None
+            with batch_lock(state_dir, bid):
+                bpath = batch_file_path(state_dir, bid)
+                if not bpath.is_file():
+                    return {"notified": False, "reason": "batch_not_found", "batch_id": bid}
+                brec = json.loads(bpath.read_text(encoding="utf-8"))
+                if not isinstance(brec, dict):
+                    return {"notified": False, "reason": "invalid_batch_record", "batch_id": bid}
+                if brec.get("sent_at"):
+                    return {"notified": False, "reason": "already_sent", "batch_id": bid}
+
+                raw_ids = brec.get("job_ids")
+                if not isinstance(raw_ids, list) or not raw_ids:
+                    return {
+                        "notified": False,
+                        "reason": "batch_incomplete",
+                        "batch_id": bid,
+                        "pending_count": 0,
+                    }
+
+                pending_count = 0
+                for item_jid in raw_ids:
+                    try:
+                        item_path = job_file_path(state_dir, str(item_jid))
+                        if not item_path.is_file():
+                            pending_count += 1
+                            continue
+                        item_rec = json.loads(item_path.read_text(encoding="utf-8"))
+                        if not isinstance(item_rec, dict):
+                            pending_count += 1
+                            continue
+                    except (OSError, ValueError, json.JSONDecodeError):
+                        pending_count += 1
+                        continue
+                    item_st = str(item_rec.get("status") or "").lower()
+                    if item_st not in ORCA_NOTIFY_TERMINAL_STATUSES:
+                        pending_count += 1
+                    else:
+                        batch_records.append(item_rec)
+
+                if pending_count > 0:
+                    return {
+                        "notified": False,
+                        "reason": "batch_incomplete",
+                        "batch_id": bid,
+                        "pending_count": pending_count,
+                    }
+
+                session_id = normalize_orca_session_id(brec.get("session_id"))
+                orca_exe = _resolve_orca_notify_executable(
+                    brec.get("orca_cli"), allow_unresolved=(runner is not None)
+                )
+                if not orca_exe:
+                    brec["error"] = "orca_cli_not_found"
+                    atomic_write_json(bpath, brec)
+                    return {
+                        "notified": False,
+                        "reason": "orca_cli_not_found",
+                        "batch_id": bid,
+                    }
+
+                brec["sent_at"] = round(time.time(), 3)
+                brec["error"] = None
+                raw_pf = brec.get("prep_failed")
+                if isinstance(raw_pf, list):
+                    prep_failed_records = [dict(r) for r in raw_pf if isinstance(r, dict)]
+                atomic_write_json(bpath, brec)
+
+            subject, body = _format_batch_notify_message(
+                bid, batch_records, prep_failed=prep_failed_records, secret_path=sec
+            )
+            if async_dispatch:
+                t = threading.Thread(
+                    target=_execute_orca_notify_command,
+                    args=(orca_exe, session_id, bid, subject, body),
+                    kwargs={
+                        "state_dir": state_dir,
+                        "batch_id": bid,
+                        "runner": runner,
+                        "secret_path": sec,
+                    },
+                    daemon=True,
+                )
+                t.start()
+                return {
+                    "notified": True,
+                    "async": True,
+                    "mode": "batch",
+                    "batch_id": bid,
+                    "session_id": session_id,
+                }
+            res = _execute_orca_notify_command(
+                orca_exe,
+                session_id,
+                bid,
+                subject,
+                body,
+                state_dir=state_dir,
+                batch_id=bid,
+                runner=runner,
+                secret_path=sec,
+            )
+            res.setdefault("mode", "batch")
+            res.setdefault("batch_id", bid)
+            return res
+
+        # Single-job notification mode
+        job_snapshot: dict[str, Any] = {}
+        session_id = ""
+        orca_exe = None
+        with job_lock(state_dir, job_id):
+            fresh_path = job_file_path(state_dir, job_id)
+            if not fresh_path.is_file():
+                return {"notified": False, "reason": "job_not_found"}
+            fresh = json.loads(fresh_path.read_text(encoding="utf-8"))
+            if not isinstance(fresh, dict):
+                return {"notified": False, "reason": "invalid_job_record"}
+            st = str(fresh.get("status") or "").lower()
+            if st not in ORCA_NOTIFY_TERMINAL_STATUSES:
+                return {"notified": False, "reason": "not_terminal", "status": st}
+            no = fresh.get("notify_orca")
+            if not isinstance(no, dict) or not str(no.get("session_id") or "").strip():
+                return {"notified": False, "reason": "not_configured"}
+            if no.get("sent_at"):
+                return {"notified": False, "reason": "already_sent", "job_id": job_id}
+
+            session_id = normalize_orca_session_id(no.get("session_id"))
+            orca_exe = _resolve_orca_notify_executable(
+                no.get("orca_cli"), allow_unresolved=(runner is not None)
+            )
+            if not orca_exe:
+                no["error"] = "orca_cli_not_found"
+                fresh["notify_orca"] = no
+                fresh["notify_error"] = "orca_cli_not_found"
+                atomic_write_json(fresh_path, fresh)
+                return {"notified": False, "reason": "orca_cli_not_found", "job_id": job_id}
+
+            no["sent_at"] = round(time.time(), 3)
+            no["error"] = None
+            fresh["notify_orca"] = no
+            fresh.pop("notify_error", None)
+            atomic_write_json(fresh_path, fresh)
+            job_snapshot = dict(fresh)
+
+        subject, body = _format_single_job_notify_message(job_snapshot, secret_path=sec)
+        if async_dispatch:
+            t = threading.Thread(
+                target=_execute_orca_notify_command,
+                args=(orca_exe, session_id, job_id, subject, body),
+                kwargs={
+                    "state_dir": state_dir,
+                    "job_id": job_id,
+                    "runner": runner,
+                    "secret_path": sec,
+                },
+                daemon=True,
+            )
+            t.start()
+            return {
+                "notified": True,
+                "async": True,
+                "mode": "single",
+                "job_id": job_id,
+                "session_id": session_id,
+            }
+        res = _execute_orca_notify_command(
+            orca_exe,
+            session_id,
+            job_id,
+            subject,
+            body,
+            state_dir=state_dir,
+            job_id=job_id,
+            runner=runner,
+            secret_path=sec,
+        )
+        res.setdefault("mode", "single")
+        res.setdefault("job_id", job_id)
+        return res
+    except Exception as exc:
+        err = redact_output_secrets(str(exc), secret_path=sec)[:300]
+        return {"notified": False, "reason": "error", "notify_error": err}
 
 def _get_file_write_lock(path: Path) -> threading.Lock:
     """Return an in-process mutex keyed by canonical normalized file path."""
@@ -6052,6 +6553,15 @@ class BridgeService:
                 atomic_write_json(job_file_path(self.state_dir, job_id), fresh_job)
 
             self._reap_job_commands(job_id, release_terminal=True)
+            try:
+                notify_orca_job_terminal(
+                    self.state_dir,
+                    job_id,
+                    async_dispatch=True,
+                    secret_path=self.secret_path,
+                )
+            except Exception:
+                pass
             telemetry_extra["truncated"] = False
             resp_payload: dict[str, Any] = {
                 "ok": True,

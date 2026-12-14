@@ -76,7 +76,7 @@ DEFAULT_PRESEND_VERIFY_POLL_SEC = 0.4
 DEFAULT_RESCUE_IDLE_SEC = 120.0
 DEFAULT_RESCUE_MAX_NUDGES = 3
 DEFAULT_STALE_REAP_SEC = 3600.0
-DEFAULT_RESCUE_RENDER_TIMEOUT_SEC = 8.0
+DEFAULT_RESCUE_RENDER_TIMEOUT_SEC = 12.0
 DEFAULT_RESCUE_YIELD_LOCK_TIMEOUT_SEC = 2.0
 DEFAULT_CDP_RESCUE_FAST_PROBE_SEC = 0.15
 DEFAULT_WAIT_RESCUE_MAX_JOBS = 2
@@ -461,6 +461,57 @@ def generate_job_id(mode: str = "coding") -> str:
     suffix = uuid.uuid4().hex[:6]
     clean_mode = re.sub(r"[^a-z0-9]+", "", (mode or "job").lower()) or "job"
     return f"gww_{clean_mode}_{stamp}_{suffix}"
+
+
+def generate_batch_id() -> str:
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    suffix = uuid.uuid4().hex[:6]
+    return f"gww_batch_{stamp}_{suffix}"
+
+
+def resolve_orca_notify_target(
+    *,
+    notify_orca: bool = False,
+    notify_session: str | None = None,
+) -> dict[str, Any] | None:
+    """Resolve optional Orca terminal notification config; fail-fast if enabled without session ID."""
+    if notify_session is not None:
+        raw_session = str(notify_session).strip()
+        if not raw_session:
+            raise ValueError("Invalid Orca session ID: empty string")
+    else:
+        raw_session = ""
+    if not notify_orca and not raw_session:
+        return None
+    if not raw_session:
+        raw_session = os.environ.get("ORCA_AGENT_SESSION_ID", "").strip()
+    if not raw_session:
+        raise ValueError(
+            "--notify-orca requires --notify-session <id> or environment variable ORCA_AGENT_SESSION_ID"
+        )
+    session_id = bridge_server.normalize_orca_session_id(raw_session)
+    resolved_cli = bridge_server._resolve_orca_notify_executable()
+    return {
+        "session_id": session_id,
+        "orca_cli": resolved_cli,
+        "sent_at": None,
+    }
+
+
+def _notify_orca_terminal_safe(
+    state_dir: Path | str, job_id: str, cfg: dict[str, Any] | None = None
+) -> None:
+    """Best-effort synchronous Orca terminal notification; never raises or blocks caller flow."""
+    try:
+        secret_path = str((cfg or {}).get("secret_path") or "") or None
+        bridge_server.notify_orca_job_terminal(
+            state_dir,
+            job_id,
+            async_dispatch=False,
+            secret_path=secret_path,
+        )
+    except Exception:
+        pass
 
 
 def load_all_jobs(state_dir: Path | str) -> list[dict[str, Any]]:
@@ -1733,84 +1784,92 @@ def _reserve_job_attempt(
     timeout_sec: float | None,
     expected_attempt: int | None = None,
     max_retries: int | None = None,
+    cfg: dict[str, Any] | None = None,
 ) -> tuple[bool, dict[str, Any], int]:
     """Under shared per-job lock, verify state/deadline/activity and atomically bump attempt."""
-    with bridge_server.job_lock(state_dir, job_id):
-        latest = load_job_record(state_dir, job_id)
-        cur_status = str(latest.get("status") or "").lower()
-        if cur_status in TERMINAL_JOB_STATUSES:
-            return False, latest, 0
-        if read_verified_done(latest) is not None:
-            latest["status"] = "done"
-            latest.setdefault("finished_at", round(now_fn(), 3))
-            save_job_record(state_dir, latest)
-            return False, latest, 0
-
-        now_pre = now_fn()
-        cur_attempt = int(latest.get("active_attempt", latest.get("attempt", 0)) or 0)
-        if expected_attempt is not None:
-            if cur_attempt != int(expected_attempt):
+    notify_after_unlock = False
+    try:
+        with bridge_server.job_lock(state_dir, job_id):
+            latest = load_job_record(state_dir, job_id)
+            cur_status = str(latest.get("status") or "").lower()
+            if cur_status in TERMINAL_JOB_STATUSES:
                 return False, latest, 0
-            if str(latest.get("backend") or "bridge").lower() != "bridge":
-                return False, latest, 0
-            calls_now = count_bridge_calls(state_dir, job_id, attempt=cur_attempt)
-            active_cmds_now = read_active_commands_by_job(state_dir, now_fn=now_fn)
-            if calls_now > int(latest.get("baseline_calls", 0)) or active_cmds_now.get(job_id, 0) > 0:
-                if cur_status != "running":
-                    latest["status"] = "running"
-                    save_job_record(state_dir, latest)
-                return False, latest, 0
-            if max_retries is not None and cur_attempt > max(0, int(max_retries)):
+            if read_verified_done(latest) is not None:
+                latest["status"] = "done"
+                latest.setdefault("finished_at", round(now_fn(), 3))
+                save_job_record(state_dir, latest)
+                notify_after_unlock = True
                 return False, latest, 0
 
-        eff_deadline = deadline_at if deadline_at is not None else latest.get("deadline_at")
-        eff_timeout_sec = timeout_sec if timeout_sec is not None else latest.get("timeout_sec")
-        if (
-            eff_timeout_sec is not None
-            and not isinstance(eff_timeout_sec, bool)
-            and float(eff_timeout_sec) <= 0
-        ) or (eff_deadline is not None and now_pre >= float(eff_deadline)):
+            now_pre = now_fn()
+            cur_attempt = int(latest.get("active_attempt", latest.get("attempt", 0)) or 0)
             if expected_attempt is not None:
-                # Retry expired before firing: abort retry without bypassing wait_for_jobs's active-grace check.
-                return False, latest, 0
-            latest["status"] = "timeout"
-            latest["finished_at"] = round(now_pre, 3)
-            save_job_record(state_dir, latest)
-            return False, latest, 0
+                if cur_attempt != int(expected_attempt):
+                    return False, latest, 0
+                if str(latest.get("backend") or "bridge").lower() != "bridge":
+                    return False, latest, 0
+                calls_now = count_bridge_calls(state_dir, job_id, attempt=cur_attempt)
+                active_cmds_now = read_active_commands_by_job(state_dir, now_fn=now_fn)
+                if calls_now > int(latest.get("baseline_calls", 0)) or active_cmds_now.get(job_id, 0) > 0:
+                    if cur_status != "running":
+                        latest["status"] = "running"
+                        save_job_record(state_dir, latest)
+                    return False, latest, 0
+                if max_retries is not None and cur_attempt > max(0, int(max_retries)):
+                    return False, latest, 0
 
-        next_attempt = cur_attempt + 1
-        history = list(latest.get("history") or [])
-        if latest.get("chat_url") or latest.get("dispatched_at"):
-            history.append(
-                {
-                    "attempt": cur_attempt,
-                    "chat_url": latest.get("chat_url"),
-                    "dispatched_at": latest.get("dispatched_at"),
-                }
-            )
-        latest["status"] = "queued"
-        latest["chat_url"] = None
-        latest["dispatched_at"] = None
-        latest["dispatcher_pid"] = os.getpid()
-        latest["active_attempt"] = next_attempt
-        latest["attempt"] = next_attempt
-        latest["attempts"] = next_attempt
-        latest["account"] = account
-        latest["history"] = history
-        for stale_key in (
-            "last_rescue_check_at",
-            "last_rescue_reason",
-            "last_rescue_at",
-            "grace_started_at",
-            "grace_reason",
-            "deadline_probe_deferred_reason",
-        ):
-            latest.pop(stale_key, None)
-        if eff_deadline is not None:
-            latest["deadline_at"] = round(float(eff_deadline), 3)
-        save_job_record(state_dir, latest)
-        baseline_calls = count_bridge_calls(state_dir, job_id, attempt=next_attempt)
-        return True, latest, baseline_calls
+            eff_deadline = deadline_at if deadline_at is not None else latest.get("deadline_at")
+            eff_timeout_sec = timeout_sec if timeout_sec is not None else latest.get("timeout_sec")
+            if (
+                eff_timeout_sec is not None
+                and not isinstance(eff_timeout_sec, bool)
+                and float(eff_timeout_sec) <= 0
+            ) or (eff_deadline is not None and now_pre >= float(eff_deadline)):
+                if expected_attempt is not None:
+                    # Retry expired before firing: abort retry without bypassing wait_for_jobs's active-grace check.
+                    return False, latest, 0
+                latest["status"] = "timeout"
+                latest["finished_at"] = round(now_pre, 3)
+                save_job_record(state_dir, latest)
+                notify_after_unlock = True
+                return False, latest, 0
+
+            next_attempt = cur_attempt + 1
+            history = list(latest.get("history") or [])
+            if latest.get("chat_url") or latest.get("dispatched_at"):
+                history.append(
+                    {
+                        "attempt": cur_attempt,
+                        "chat_url": latest.get("chat_url"),
+                        "dispatched_at": latest.get("dispatched_at"),
+                    }
+                )
+            latest["status"] = "queued"
+            latest["chat_url"] = None
+            latest["dispatched_at"] = None
+            latest["dispatcher_pid"] = os.getpid()
+            latest["active_attempt"] = next_attempt
+            latest["attempt"] = next_attempt
+            latest["attempts"] = next_attempt
+            latest["account"] = account
+            latest["history"] = history
+            for stale_key in (
+                "last_rescue_check_at",
+                "last_rescue_reason",
+                "last_rescue_at",
+                "grace_started_at",
+                "grace_reason",
+                "deadline_probe_deferred_reason",
+            ):
+                latest.pop(stale_key, None)
+            if eff_deadline is not None:
+                latest["deadline_at"] = round(float(eff_deadline), 3)
+            save_job_record(state_dir, latest)
+            baseline_calls = count_bridge_calls(state_dir, job_id, attempt=next_attempt)
+            return True, latest, baseline_calls
+    finally:
+        if notify_after_unlock:
+            _notify_orca_terminal_safe(state_dir, job_id, cfg)
 
 
 def fire_account_batch(
@@ -1877,6 +1936,7 @@ def fire_account_batch(
                 timeout_sec=timeout_sec,
                 expected_attempt=job.get("_retry_expected_attempt"),
                 max_retries=job.get("_retry_max_retries"),
+                cfg=cfg,
             )
             if not should_fire:
                 results.append(latest)
@@ -1900,17 +1960,22 @@ def fire_account_batch(
             if eff_deadline is not None:
                 rem_lock = float(eff_deadline) - t0
                 if rem_lock <= 0:
+                    became_timeout = False
                     with bridge_server.job_lock(state_dir, jid):
                         cur_rec = load_job_record(state_dir, jid)
                         if str(cur_rec.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
                             cur_rec["status"] = "timeout"
                             cur_rec["finished_at"] = round(t0, 3)
                             save_job_record(state_dir, cur_rec)
+                            became_timeout = True
                         results.append(cur_rec)
+                    if became_timeout:
+                        _notify_orca_terminal_safe(state_dir, jid, cfg)
                     continue
                 eff_lock_timeout = min(eff_lock_timeout, max(0.05, rem_lock))
 
             send_clicked = False
+            notify_after_ui_lock = False
             try:
                 with acquire_ui_lock(state_dir, job_driver, account, timeout_sec=eff_lock_timeout) as ui_lock:
                     ui_lock.touch()
@@ -1936,6 +2001,7 @@ def fire_account_batch(
                             pre_rec["status"] = "timeout"
                             pre_rec["finished_at"] = round(now_locked, 3)
                             save_job_record(state_dir, pre_rec)
+                            notify_after_ui_lock = True
                             results.append(pre_rec)
                             continue
 
@@ -1947,7 +2013,18 @@ def fire_account_batch(
                         page_id = tab["result"]["browserPageId"]
 
                         target_model = str(latest.get("model") or cfg.get("default_model") or "neon")
-                        snap = _activate_task_mode(active_runner, page_id, jid, sleep_fn)
+                        try:
+                            snap = _activate_task_mode(active_runner, page_id, jid, sleep_fn)
+                        except RuntimeError as task_exc:
+                            if "missing 任务/Tasks button" not in str(task_exc):
+                                raise
+                            _safe_close_tab(active_runner, page_id)
+                            page_id = None
+                            sleep_fn(1.0)
+                            ui_lock.touch()
+                            tab = active_runner(["tab", "create", "--url", base_url, "--json"])
+                            page_id = tab["result"]["browserPageId"]
+                            snap = _activate_task_mode(active_runner, page_id, jid, sleep_fn)
                         _ensure_model_selected(active_runner, page_id, jid, snap, target_model, sleep_fn)
                         # Single latest snapshot must simultaneously confirm Task mode + target model.
                         _, box_ref = _verify_ready_before_send(
@@ -2012,6 +2089,7 @@ def fire_account_batch(
                                 cur_rec["status"] = "timeout"
                                 cur_rec["finished_at"] = round(now_before_send, 3)
                                 save_job_record(state_dir, cur_rec)
+                                notify_after_ui_lock = True
                                 results.append(cur_rec)
                                 continue
 
@@ -2091,13 +2169,17 @@ def fire_account_batch(
             except Exception as exc:
                 now_err = now_fn()
                 if isinstance(exc, TimeoutError) and eff_deadline is not None and now_err >= float(eff_deadline):
+                    became_timeout = False
                     with bridge_server.job_lock(state_dir, jid):
                         cur_rec = load_job_record(state_dir, jid)
                         if str(cur_rec.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
                             cur_rec["status"] = "timeout"
                             cur_rec["finished_at"] = round(now_err, 3)
                             save_job_record(state_dir, cur_rec)
+                            became_timeout = True
                         results.append(cur_rec)
+                    if became_timeout:
+                        _notify_orca_terminal_safe(state_dir, jid, cfg)
                     continue
                 extra_urls: list[str] = []
                 try:
@@ -2120,6 +2202,7 @@ def fire_account_batch(
                         first_exc = clean_exc
                     else:
                         first_exc = exc
+                became_failed = False
                 with bridge_server.job_lock(state_dir, jid):
                     cur_rec = load_job_record(state_dir, jid)
                     if str(cur_rec.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
@@ -2142,8 +2225,14 @@ def fire_account_batch(
                             cur_rec["status"] = "failed"
                             cur_rec["error"] = safe_err
                             cur_rec["finished_at"] = round(now_err, 3)
+                            became_failed = True
                         save_job_record(state_dir, cur_rec)
                     results.append(cur_rec)
+                if became_failed:
+                    _notify_orca_terminal_safe(state_dir, jid, cfg)
+            finally:
+                if notify_after_ui_lock:
+                    _notify_orca_terminal_safe(state_dir, jid, cfg)
     finally:
         if owned_cdp_runner is not None and hasattr(owned_cdp_runner, "close"):
             try:
@@ -3309,6 +3398,7 @@ def _inspect_and_rescue_one_locked(
     deadline_probe: bool = False,
     allow_stale_reap: bool = True,
     expected_attempt: int | None = None,
+    cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Inspect one idle running job's chat_url in a fresh tab, holding AccountLock (cdp) or BrowserUILock (orca)."""
     jid = job["job_id"]
@@ -3333,12 +3423,16 @@ def _inspect_and_rescue_one_locked(
         return {"job_id": jid, "action": "skipped_not_running", "status": fresh.get("status")}
     fresh_status = str(fresh.get("status") or "running")
     if read_verified_done(fresh) is not None:
+        became_done_pre = False
         with bridge_server.job_lock(state_dir, jid):
             cur = load_job_record(state_dir, jid)
             if read_verified_done(cur) is not None:
                 cur["status"] = "done"
                 cur.setdefault("finished_at", round(now, 3))
                 save_job_record(state_dir, cur)
+                became_done_pre = True
+        if became_done_pre:
+            _notify_orca_terminal_safe(state_dir, jid, cfg)
         return {"job_id": jid, "action": "already_done", "status": "done"}
 
     active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn)
@@ -3391,6 +3485,7 @@ def _inspect_and_rescue_one_locked(
                 res_busy["account"] = account_int
             return res_busy
         raise
+    notify_terminal_after_unlock = False
     try:
         # Re-verify state & active commands after acquiring UI/AccountLock, before opening any tab.
         now = now_fn()
@@ -3417,6 +3512,7 @@ def _inspect_and_rescue_one_locked(
                     cur["status"] = "done"
                     cur.setdefault("finished_at", round(now, 3))
                     save_job_record(state_dir, cur)
+                    notify_terminal_after_unlock = True
             return {"job_id": jid, "action": "already_done", "status": "done"}
         active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn)
         if active_cmds.get(jid, 0) > 0:
@@ -3506,21 +3602,19 @@ def _inspect_and_rescue_one_locked(
                 page_text, platform_err_text, dom_generating_polled = _poll_rescue_page_state(
                     active_runner, page_id, interactive_snap
                 )
+                has_turn_hydrated = bool(
+                    _contains_exact_job_id(page_text, jid)
+                    or STOPPED_TURN_EVIDENCE_RE.search(page_text)
+                    or "正在等待你输入" in page_text
+                    or AWAITING_HUMAN_INPUT_RE.search(page_text)
+                )
                 has_signal = bool(
                     _find_enabled_allow_refs(interactive_snap)
                     or any(_find_enabled_tool_perm_refs(interactive_snap))
                     or find_ref(interactive_snap, STOP_GENERATING_RE)
-                    or bool(dom_generating_polled)
+                    or (bool(dom_generating_polled) and has_turn_hydrated)
                     or (platform_err_text and HARD_ERROR_TEXT_RE.search(platform_err_text))
-                    or (
-                        find_ref(interactive_snap, PROMPT_TEXTBOX_RE)
-                        and (
-                            _contains_exact_job_id(page_text, jid)
-                            or STOPPED_TURN_EVIDENCE_RE.search(page_text)
-                            or "正在等待你输入" in page_text
-                            or len(page_text.strip()) > 40
-                        )
-                    )
+                    or (find_ref(interactive_snap, PROMPT_TEXTBOX_RE) and has_turn_hydrated)
                 )
                 if has_signal:
                     break
@@ -3537,6 +3631,7 @@ def _inspect_and_rescue_one_locked(
                         cur["status"] = "done"
                         cur.setdefault("finished_at", round(now, 3))
                         save_job_record(state_dir, cur)
+                        notify_terminal_after_unlock = True
                 return {"job_id": jid, "action": "already_done", "status": "done"}
             cur_att_render = int(after_render.get("active_attempt", after_render.get("attempt", 1)) or 1)
             if cur_att_render != target_attempt:
@@ -3685,6 +3780,8 @@ def _inspect_and_rescue_one_locked(
                     allow_dispatched=approval_only,
                 )
                 if abort_res is not None:
+                    if abort_res.get("action") == "already_done":
+                        notify_terminal_after_unlock = True
                     return abort_res
 
                 active_runner(["click", "--page", page_id, "--selector", button_selector, "--json"])
@@ -3839,6 +3936,7 @@ def _inspect_and_rescue_one_locked(
                         cur["status"] = "done"
                         cur.setdefault("finished_at", round(now_lock, 3))
                         save_job_record(state_dir, cur)
+                        notify_terminal_after_unlock = True
                         reap_abort = {"job_id": jid, "action": "already_done", "status": "done"}
                     elif str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
                         lock_active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn)
@@ -3885,6 +3983,7 @@ def _inspect_and_rescue_one_locked(
                             cur["last_rescue_reason"] = "hard_error_or_rate_limit"
                             cur.pop("deadline_probe_deferred_reason", None)
                             save_job_record(state_dir, cur)
+                            notify_terminal_after_unlock = True
                 if reap_abort is not None:
                     return reap_abort
                 return {
@@ -3914,6 +4013,8 @@ def _inspect_and_rescue_one_locked(
                     state_dir, jid, expected_attempt=target_attempt, now_fn=now_fn
                 )
                 if abort_res is not None:
+                    if abort_res.get("action") == "already_done":
+                        notify_terminal_after_unlock = True
                     return abort_res
 
                 nudge_text = (
@@ -3935,6 +4036,8 @@ def _inspect_and_rescue_one_locked(
                         state_dir, jid, expected_attempt=target_attempt, now_fn=now_fn
                     )
                     if abort_send is not None:
+                        if abort_send.get("action") == "already_done":
+                            notify_terminal_after_unlock = True
                         return abort_send
                     active_runner(["click", "--page", page_id, "--element", send_ref, "--json"])
                     sleep_fn(1.0)
@@ -3980,6 +4083,7 @@ def _inspect_and_rescue_one_locked(
                         cur["status"] = "done"
                         cur.setdefault("finished_at", round(now_lock, 3))
                         save_job_record(state_dir, cur)
+                        notify_terminal_after_unlock = True
                         stale_abort = {"job_id": jid, "action": "already_done", "status": "done"}
                     elif str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
                         lock_active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn)
@@ -4015,6 +4119,7 @@ def _inspect_and_rescue_one_locked(
                             cur["last_rescue_reason"] = reason
                             cur.pop("deadline_probe_deferred_reason", None)
                             save_job_record(state_dir, cur)
+                            notify_terminal_after_unlock = True
                 if stale_abort is not None:
                     return stale_abort
                 return {
@@ -4041,6 +4146,8 @@ def _inspect_and_rescue_one_locked(
                 pass
     finally:
         ui_lock.release()
+        if notify_terminal_after_unlock:
+            _notify_orca_terminal_safe(state_dir, jid, cfg)
 
 
 def rescue_jobs(
@@ -4108,12 +4215,16 @@ def rescue_jobs(
                 actions.append({"job_id": jid, "action": "skipped_not_running", "status": status})
             continue
         if read_verified_done(job) is not None:
+            became_done = False
             with bridge_server.job_lock(state_dir, jid):
                 cur = load_job_record(state_dir, jid)
                 if read_verified_done(cur) is not None:
                     cur["status"] = "done"
                     cur.setdefault("finished_at", round(now, 3))
                     save_job_record(state_dir, cur)
+                    became_done = True
+            if became_done:
+                _notify_orca_terminal_safe(state_dir, jid, cfg)
             actions.append({"job_id": jid, "action": "already_done", "status": "done"})
             continue
         if active_cmds.get(jid, 0) > 0:
@@ -4193,6 +4304,7 @@ def rescue_jobs(
                     if expected_attempts is not None
                     else None
                 ),
+                cfg=cfg,
             )
         except Exception as exc:
             err_msg = cdp_driver.redact_urls_in_text(str(exc))
@@ -4323,6 +4435,7 @@ def wait_for_jobs(
     cfg: dict[str, Any],
     *,
     timeout_sec: float | None = None,
+    observe_only_timeout: bool = False,
     retries: int = DEFAULT_RETRIES,
     watchdog_sec: float = DEFAULT_WATCHDOG_SEC,
     poll_sec: float = DEFAULT_POLL_SEC,
@@ -4347,11 +4460,19 @@ def wait_for_jobs(
         (falling back to model/mode default: neon=900s, carbon/review|verify|content=1800s,
         carbon/coding=3600s); `queued` jobs do not start ticking until dispatched (unless their
         dispatcher process has exited / orphaned).
-      - When `timeout_sec` is explicitly > 0 (e.g., `wait --timeout <N>`), already-dispatched
-        jobs are anchored at `t_start + timeout_sec` so reattaching to an old running job never
-        causes an instant 0-second kill or stale reap, while newly dispatched jobs start from
+      - When `observe_only_timeout=True` and `timeout_sec` is explicitly provided (default for
+        CLI `wait --timeout <N>`), `timeout_sec` acts as a non-destructive observe-only window
+        (`observer_deadline = t_start + timeout_sec`): each job retains its own per-job deadline
+        (`dispatched_at + job["timeout_sec"]`) and normal active-work grace / rescue, and when the
+        observe window elapses with jobs still active, `wait_for_jobs` exits cleanly with
+        `wait_window_elapsed=True` without sealing running/queued jobs as `timeout` on disk.
+      - When `observe_only_timeout=False` and `timeout_sec` is explicitly > 0 (e.g., `wait
+        --timeout <N> --seal-on-timeout` or direct programmatic callers), already-dispatched jobs
+        are anchored at `t_start + timeout_sec` so reattaching to an old running job never causes
+        an instant 0-second kill or stale reap, while newly dispatched jobs start from
         `dispatched_at`.
-      - When `timeout_sec` is explicitly 0, immediate timeout check applies without grace.
+      - When `observe_only_timeout=False` and `timeout_sec` is explicitly 0, immediate timeout
+        check applies without grace.
       - Negative / NaN / inf `timeout_sec` raises `ValueError` (matching `run`/`batch`).
 
     Active-work grace:
@@ -4367,9 +4488,14 @@ def wait_for_jobs(
         jid: load_job_record(state_dir, jid) for jid in job_ids
     }
     t_start = now_fn()
-    explicit_timeout_mode = parsed_timeout is not None
+    observe_window_mode = bool(observe_only_timeout) and parsed_timeout is not None
+    observer_deadline: float | None = (
+        (t_start + float(parsed_timeout)) if observe_window_mode else None
+    )
+    explicit_timeout_mode = (parsed_timeout is not None) and not observe_window_mode
     explicit_timeout_val = float(parsed_timeout) if explicit_timeout_mode else None
     immediate_timeout = explicit_timeout_mode and float(parsed_timeout) <= 0
+    wait_window_elapsed = False
     rescue_cooldown = min(120.0, max(15.0, float(rescue_idle_sec) * 0.6))
     probe_fresh_sec = (
         min(float(rescue_idle_sec), rescue_cooldown) if float(rescue_idle_sec) > 0 else 0.0
@@ -4455,6 +4581,7 @@ def wait_for_jobs(
             jobs_map[jid] = cur
 
     def _finalize_done_locked(jid: str, now_ts: float) -> dict[str, Any]:
+        became_done = False
         with bridge_server.job_lock(state_dir, jid):
             cur = load_job_record(state_dir, jid)
             if read_verified_done(cur) is not None:
@@ -4465,8 +4592,11 @@ def wait_for_jobs(
                 if cur.get("done_sec") is None:
                     cur["done_sec"] = round(max(0.0, now_ts - disp_at), 2)
                 save_job_record(state_dir, cur)
+                became_done = True
             jobs_map[jid] = cur
-            return cur
+        if became_done:
+            _notify_orca_terminal_safe(state_dir, jid, cfg)
+        return cur
 
     while True:
         now = now_fn()
@@ -4486,6 +4616,7 @@ def wait_for_jobs(
             status = str(job.get("status") or "").lower()
             if status == "done":
                 if read_verified_done(job) is None:
+                    became_failed = False
                     with bridge_server.job_lock(state_dir, jid):
                         cur = load_job_record(state_dir, jid)
                         if read_verified_done(cur) is None:
@@ -4496,6 +4627,9 @@ def wait_for_jobs(
                             cur.setdefault("finished_at", round(now, 3))
                             save_job_record(state_dir, cur)
                             jobs_map[jid] = cur
+                            became_failed = True
+                    if became_failed:
+                        _notify_orca_terminal_safe(state_dir, jid, cfg)
                 completed_ids.append(jid)
                 continue
             if status in TERMINAL_JOB_STATUSES:
@@ -4563,6 +4697,7 @@ def wait_for_jobs(
                             job = cur
                             status = cur_st
                     if closed_orphan:
+                        _notify_orca_terminal_safe(state_dir, jid, cfg)
                         completed_ids.append(jid)
                         continue
 
@@ -4593,7 +4728,12 @@ def wait_for_jobs(
             )
 
             if not is_expired:
-                if should_retry_zero_call(
+                observer_elapsed_now = (
+                    observe_window_mode
+                    and observer_deadline is not None
+                    and now >= observer_deadline
+                )
+                if not observer_elapsed_now and should_retry_zero_call(
                     job,
                     now=now,
                     watchdog_sec=watchdog_sec,
@@ -4611,7 +4751,8 @@ def wait_for_jobs(
                         }
                     )
                 elif (
-                    auto_rescue
+                    not observer_elapsed_now
+                    and auto_rescue
                     and str(job.get("chat_url") or "").strip()
                     and active_cmds.get(jid, 0) == 0
                     and _is_rescue_eligible_status(job, state_dir)[0]
@@ -4879,6 +5020,7 @@ def wait_for_jobs(
 
         if expired_to_timeout:
             for jid, is_zero, exp_att in expired_to_timeout:
+                became_terminal = False
                 with bridge_server.job_lock(state_dir, jid):
                     cur = load_job_record(state_dir, jid)
                     now_lock = now_fn()
@@ -4898,12 +5040,12 @@ def wait_for_jobs(
                         cur["done_sec"] = round(max(0.0, now_lock - disp_at), 2)
                         save_job_record(state_dir, cur)
                         jobs_map[jid] = cur
+                        became_terminal = True
                         if jid in pending_ids:
                             pending_ids.remove(jid)
                         if jid not in completed_ids:
                             completed_ids.append(jid)
-                        continue
-                    if not is_zero:
+                    elif not is_zero:
                         cur_att = int(cur.get("active_attempt", cur.get("attempt", 1)) or 1)
                         if exp_att is not None and cur_att != int(exp_att):
                             jobs_map[jid] = cur
@@ -4932,11 +5074,21 @@ def wait_for_jobs(
                             save_job_record(state_dir, cur)
                             jobs_map[jid] = cur
                             continue
-                    cur["status"] = "timeout"
-                    cur["finished_at"] = round(now_lock, 3)
-                    cur.pop("deadline_probe_deferred_reason", None)
-                    save_job_record(state_dir, cur)
-                    jobs_map[jid] = cur
+                        cur["status"] = "timeout"
+                        cur["finished_at"] = round(now_lock, 3)
+                        cur.pop("deadline_probe_deferred_reason", None)
+                        save_job_record(state_dir, cur)
+                        jobs_map[jid] = cur
+                        became_terminal = True
+                    else:
+                        cur["status"] = "timeout"
+                        cur["finished_at"] = round(now_lock, 3)
+                        cur.pop("deadline_probe_deferred_reason", None)
+                        save_job_record(state_dir, cur)
+                        jobs_map[jid] = cur
+                        became_terminal = True
+                if became_terminal:
+                    _notify_orca_terminal_safe(state_dir, jid, cfg)
                 if jid in pending_ids:
                     pending_ids.remove(jid)
                 if jid not in completed_ids:
@@ -4949,12 +5101,18 @@ def wait_for_jobs(
             break
 
         now_end = now_fn()
+        if observe_window_mode and observer_deadline is not None and now_end >= observer_deadline:
+            wait_window_elapsed = True
+            break
+
         positive_rem = [
             float(d) - now_end
             for jid in pending_ids
             for d in (pending_deadlines.get(jid),)
             if d is not None and float(d) > now_end
         ]
+        if observe_window_mode and observer_deadline is not None and observer_deadline > now_end:
+            positive_rem.append(observer_deadline - now_end)
         if positive_rem:
             sleep_dur = min(max(0.01, float(poll_sec)), max(0.01, min(positive_rem)))
         else:
@@ -4994,6 +5152,12 @@ def wait_for_jobs(
             summary_item["wait_diagnostic"] = "unverified_ownerless_queued"
         job_summaries.append(summary_item)
 
+    still_active_ids = [
+        s["job_id"]
+        for s in job_summaries
+        if str(s.get("status") or "").lower() not in TERMINAL_JOB_STATUSES
+    ]
+
     overall_ok = (done_count >= 1) if wait_any else (done_count == len(ordered_jobs))
     result_payload: dict[str, Any] = {
         "ok": overall_ok,
@@ -5005,6 +5169,10 @@ def wait_for_jobs(
         "wall_sec": round(max(0.0, now_fn() - t_start), 2),
         "jobs": job_summaries,
     }
+    if wait_window_elapsed and still_active_ids:
+        result_payload["wait_window_elapsed"] = True
+        result_payload["still_active_count"] = len(still_active_ids)
+        result_payload["still_active_ids"] = still_active_ids
     if final_ownerless_ids:
         result_payload["unverified_ownerless_queued_count"] = len(final_ownerless_ids)
         result_payload["unverified_ownerless_queued_ids"] = final_ownerless_ids
@@ -5151,6 +5319,8 @@ def prepare_job_record(
     default_backend: str | None = None,
     cli_driver_override: str | None = None,
     default_timeout_sec: float | None = None,
+    notify_orca: dict[str, Any] | None = None,
+    notify_batch_id: str | None = None,
 ) -> dict[str, Any]:
     """Validate and exclusively create a job record in <state_dir>/jobs/<job_id>.json."""
     state_dir = Path(cfg["state_dir"])
@@ -5340,6 +5510,16 @@ def prepare_job_record(
         "active_attempt": 0,
         "attempts": 0,
     }
+    eff_batch_id = notify_batch_id if notify_batch_id is not None else spec.get("notify_batch_id")
+    eff_notify_orca = notify_orca if notify_orca is not None else spec.get("notify_orca")
+    if eff_batch_id:
+        record["notify_batch_id"] = bridge_server.validate_batch_id(str(eff_batch_id))
+    elif isinstance(eff_notify_orca, dict) and eff_notify_orca.get("session_id"):
+        record["notify_orca"] = {
+            "session_id": bridge_server.normalize_orca_session_id(eff_notify_orca["session_id"]),
+            "orca_cli": eff_notify_orca.get("orca_cli"),
+            "sent_at": None,
+        }
     if mode == "verify" and root_dir.is_dir():
         base_snap = bridge_server.inspect_git_worktree_dirty_full(
             root_dir, secret_path=str(cfg.get("secret_path") or "")
@@ -5960,7 +6140,7 @@ def _check_cdp_accounts(
             "ok": False,
             "latency_ms": int(probe.get("latency_ms") or 0),
         }
-        login_hint = f"python -B tools/gemini-web-worker/web_worker.py login --account {acc}"
+        login_hint = f"python -B tools/web_worker.py login --account {acc}"
 
         if entry["login_active"]:
             entry["login_state"] = "login_in_progress"
@@ -6170,6 +6350,10 @@ def _is_async_dispatch_ok(summary: dict[str, Any]) -> bool:
 def _cmd_run(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     if args.timeout is not None:
         _parse_timeout_sec(args.timeout, field_name="--timeout")
+    notify_target = resolve_orca_notify_target(
+        notify_orca=bool(getattr(args, "notify_orca", False)),
+        notify_session=getattr(args, "notify_session", None),
+    )
     spec: dict[str, Any] = {
         "job_id": args.job_id,
         "mode": args.mode,
@@ -6186,7 +6370,7 @@ def _cmd_run(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         "allow_commands": not bool(args.no_commands),
         "timeout_sec": args.timeout,
     }
-    job = prepare_job_record(spec, cfg)
+    job = prepare_job_record(spec, cfg, notify_orca=notify_target)
     timeout_opt = None if args.async_mode else float(job["timeout_sec"])
     dispatched = dispatch_jobs([job], cfg, timeout_sec=timeout_opt)
     if args.async_mode:
@@ -6239,6 +6423,7 @@ def prepare_batch_records(
     default_backend: str | None = None,
     cli_driver_override: str | None = None,
     default_timeout_sec: float | None = None,
+    notify_batch_id: str | None = None,
 ) -> tuple[list[tuple[int, dict[str, Any]]], list[tuple[int, dict[str, Any]]]]:
     """Prepare manifest jobs while isolating per-item validation/attachment failures."""
     prepared: list[tuple[int, dict[str, Any]]] = []
@@ -6274,6 +6459,7 @@ def prepare_batch_records(
                 default_backend=default_backend,
                 cli_driver_override=cli_driver_override,
                 default_timeout_sec=default_timeout_sec,
+                notify_batch_id=notify_batch_id,
             )
             prepared.append((idx, rec))
         except Exception as exc:
@@ -6313,6 +6499,8 @@ def execute_batch_items(
     retries: int = DEFAULT_RETRIES,
     watchdog_sec: float = DEFAULT_WATCHDOG_SEC,
     auto_rescue: bool = True,
+    notify_orca: bool = False,
+    notify_session: str | None = None,
     runner: OrcaRunner | None = None,
     cdp_runner_factory: Callable[[int], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -6320,6 +6508,11 @@ def execute_batch_items(
 ) -> dict[str, Any]:
     """Prepare, dispatch, and optionally wait on batch manifest items with per-item failure isolation."""
     state_dir = Path(cfg["state_dir"])
+    notify_target = resolve_orca_notify_target(
+        notify_orca=notify_orca,
+        notify_session=notify_session,
+    )
+    batch_id = generate_batch_id() if notify_target is not None else None
     prepared_indexed, prep_failed_indexed = prepare_batch_records(
         items,
         cfg,
@@ -6327,9 +6520,35 @@ def execute_batch_items(
         default_backend=default_backend,
         cli_driver_override=cli_driver_override,
         default_timeout_sec=timeout_sec,
+        notify_batch_id=batch_id,
     )
     prepared_records = [rec for _, rec in prepared_indexed]
     idx_by_jid = {rec["job_id"]: idx for idx, rec in prepared_indexed}
+    if notify_target is not None and batch_id is not None and prepared_records:
+        batch_manifest = {
+            "batch_id": batch_id,
+            "session_id": notify_target["session_id"],
+            "orca_cli": notify_target.get("orca_cli"),
+            "job_ids": [rec["job_id"] for rec in prepared_records],
+            "prep_failed": [
+                {
+                    "job_id": str(pf.get("job_id") or ""),
+                    "status": "failed",
+                    "error": bridge_server.redact_output_secrets(
+                        str(pf.get("error") or ""),
+                        secret_path=str(cfg.get("secret_path") or ""),
+                    )[:200],
+                }
+                for _, pf in prep_failed_indexed
+            ],
+            "created_at": round(now_fn(), 3),
+            "sent_at": None,
+            "error": None,
+        }
+        bridge_server.atomic_write_json(
+            bridge_server.batch_file_path(state_dir, batch_id),
+            batch_manifest,
+        )
 
     t_start = now_fn()
 
@@ -6435,6 +6654,8 @@ def _cmd_batch(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         retries=args.retries,
         watchdog_sec=args.watchdog_sec,
         auto_rescue=not bool(args.no_rescue),
+        notify_orca=bool(getattr(args, "notify_orca", False)),
+        notify_session=getattr(args, "notify_session", None),
     )
     if args.async_mode:
         summaries = result["jobs"]
@@ -6482,10 +6703,12 @@ def _cmd_wait(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         _parse_timeout_sec(args.timeout, field_name="--timeout")
     state_dir = Path(cfg["state_dir"])
     job_ids = _collect_wait_job_ids(args, state_dir)
+    seal_on_timeout = bool(getattr(args, "seal_on_timeout", False))
     result = wait_for_jobs(
         job_ids,
         cfg,
         timeout_sec=args.timeout,
+        observe_only_timeout=(args.timeout is not None and not seal_on_timeout),
         retries=args.retries,
         watchdog_sec=args.watchdog_sec,
         poll_sec=args.poll_sec,
@@ -6495,9 +6718,15 @@ def _cmd_wait(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     mode_tag = "WAIT --any" if args.any_mode else "WAIT"
     unverified_q = int(result.get("unverified_ownerless_queued_count", 0) or 0)
     extra_uq = f" unverified_ownerless_queued={unverified_q}" if unverified_q else ""
+    still_active = int(result.get("still_active_count", 0) or 0)
+    extra_sa = (
+        f" still_active={still_active} (wait window elapsed; jobs left running)"
+        if result.get("wait_window_elapsed")
+        else ""
+    )
     lines = [
         f"{mode_tag} {result['done_count']}/{result['total']} done "
-        f"(failed={result['failed_count']} timeout={result['timeout_count']} uncertain={result['uncertain_count']}{extra_uq}) "
+        f"(failed={result['failed_count']} timeout={result['timeout_count']} uncertain={result['uncertain_count']}{extra_uq}{extra_sa}) "
         f"in {result['wall_sec']}s"
     ] + [
         f"  - {j['job_id']} [{j['status']}] u/{j['account']} attempts={j['attempts']} calls={j['calls_count']}"
@@ -6690,6 +6919,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Explicitly forbid git push for this job (even in mode=coding).",
     )
     p_run.add_argument("--no-commands", action="store_true", help="Disable run_command entirely for this job.")
+    p_run.add_argument(
+        "--notify-orca",
+        action="store_true",
+        default=False,
+        help="Send an Orca handoff notification to the originating session upon terminal state (uses --notify-session or ORCA_AGENT_SESSION_ID).",
+    )
+    p_run.add_argument(
+        "--notify-session",
+        default=None,
+        help="Explicit target Orca session ID for terminal notification (automatically enables notification).",
+    )
     p_run.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     p_batch = sub.add_parser("batch", parents=[common_cfg], help="Dispatch a concurrent batch from manifest JSON.")
@@ -6706,6 +6946,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_batch.add_argument("--retries", type=int, default=DEFAULT_RETRIES)
     p_batch.add_argument("--watchdog-sec", type=int, default=DEFAULT_WATCHDOG_SEC)
     p_batch.add_argument("--no-rescue", action="store_true", help="Disable automatic hang/dialog rescue during wait.")
+    p_batch.add_argument(
+        "--notify-orca",
+        action="store_true",
+        default=False,
+        help="Send one aggregated Orca handoff notification once all batch jobs reach terminal states (uses --notify-session or ORCA_AGENT_SESSION_ID).",
+    )
+    p_batch.add_argument(
+        "--notify-session",
+        default=None,
+        help="Explicit target Orca session ID for batch aggregate terminal notification (automatically enables notification).",
+    )
     p_batch.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     p_wait = sub.add_parser("wait", parents=[common_cfg], help="Wait for async jobs with 35s retry and auto-rescue.")
@@ -6717,7 +6968,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--timeout",
         type=int,
         default=None,
-        help="Explicit wait timeout in seconds from now (default: honor each job's timeout_sec from dispatched_at).",
+        help=(
+            "Observe-only wait window in seconds from now: observe up to N seconds and return "
+            "latest status without modifying on-disk job state or killing running/queued jobs "
+            "(default: honor each job's timeout_sec from dispatched_at)."
+        ),
+    )
+    p_wait.add_argument(
+        "--seal-on-timeout",
+        action="store_true",
+        default=False,
+        help="Explicitly seal still-active jobs as 'timeout' on disk when --timeout elapses (legacy destructive behavior).",
     )
     p_wait.add_argument("--retries", type=int, default=DEFAULT_RETRIES)
     p_wait.add_argument("--watchdog-sec", type=int, default=DEFAULT_WATCHDOG_SEC)
