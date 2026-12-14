@@ -40,6 +40,10 @@
 - `browser_driver`：默认 `"orca"`（随时可通过 `--driver cdp` / `--driver orca` 临时切换，或在配置中置为 `"cdp"` 启用按账号独立后台 Chrome 多号真并行）。
 - 可选 CDP 配置项：`browser_exe`（显式指定 Chrome 或 Edge 可执行文件）、`cdp_port_base`（默认 `19220`，账号 `N` 使用 `127.0.0.1:(19220 + N)`）、`chrome_profiles_dir`（默认 `<state_dir>/chrome-profiles`，按账号隔离 `acct-<N>`）、`cdp_endpoints`（按账号映射外部 CDP HTTP/WS 地址，例如 `{"1": "http://127.0.0.1:19221"}`，兼容 Edge/AdsPower，只接管不擅杀）。
 - `accounts` 同时兼容整数列表（如 `[1, 2]`）或对象列表（每项含 `index`，可选 `label` 与 `enabled`）；可选 `allowed_origins` 用于追加允许的浏览器 `Origin`。
+- 可选规则与技能挂载配置（均未配置时零开销、完全向后兼容，动态现扫无需重启）：
+  - `global_rules_file`：可选全局规则 Markdown 路径（如 `"/path/to/global-rules.md"`），`claim_job` 时经安全校验与脱敏后直注正文（不暴露宿主机绝对路径）；同时自动扫描当前工作树 `AGENTS.md`/`CLAUDE.md`（正文去重）与 `.agents/skills`、`.claude/skills`。
+  - `global_skills_dirs`：可选全局技能根目录列表（如 `["/path/to/skills"]`，亦兼容单字符串），`claim_job` 动态汇总目录内 `<skill>/SKILL.md` 索引并以虚拟路径 `skill://<skill>/SKILL.md` 暴露；`read_files` 支持按需只读 `skill://<skill>[/<rel_path>]`（省略文件名默认 `SKILL.md`，支持 `references/...` 附属文档并记录非敏 `skills_read` 遥测），写工具（`write_file`/`edit_file`）与遍历工具一律硬拦 `skill://`。
+  - `excluded_skills`：可选排除技能名或大小写无关通配符列表（如 `["internal-*"]`），同时作用于 `claim_job` 索引过滤与 `read_files` 访问拦截。
 
 ## 常用入口与参数说明
 

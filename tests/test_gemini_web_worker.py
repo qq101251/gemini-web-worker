@@ -17784,5 +17784,496 @@ class WaitObserveOnlyTimeoutTests(unittest.TestCase):
         self.assertEqual(web_worker.load_job_record(self.state_dir, jid_own)["status"], "timeout")
 
 
+class BridgeRulesAndSkillsMountTests(unittest.TestCase):
+    """Offline tests for global/project rules injection, dynamic skill catalog, and read-only skill:// channel."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.base = Path(self._tmp.name)
+        self.state_dir = self.base / "state"
+        self.work_dir = self.base / "worktree"
+        self.output_dir = self.base / "output"
+        self.skills_dir_1 = self.base / "global_skills_1"
+        self.skills_dir_2 = self.base / "global_skills_2"
+        self.rules_file = self.base / "global_rules.md"
+
+        for d in (self.work_dir, self.output_dir, self.skills_dir_1, self.skills_dir_2):
+            d.mkdir(parents=True, exist_ok=True)
+        (self.work_dir / "src").mkdir()
+        (self.work_dir / "src" / "main.py").write_text("print('ok')\n", encoding="utf-8", newline="\n")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _register(
+        self,
+        service: Any,
+        job_id: str,
+        *,
+        mode: str = "coding",
+        readonly: bool = False,
+    ) -> None:
+        service.register_job(
+            {
+                "job_id": job_id,
+                "mode": mode,
+                "readonly": readonly,
+                "root_dir": str(self.work_dir),
+                "output_dir": str(self.output_dir / job_id),
+                "task_prompt": "Inspect and execute task.",
+            }
+        )
+
+    def _seed_global_skill(
+        self,
+        base_dir: Path,
+        dir_name: str,
+        skill_md: str,
+        extra_files: dict[str, str] | None = None,
+    ) -> Path:
+        sdir = base_dir / dir_name
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "SKILL.md").write_text(skill_md, encoding="utf-8", newline="\n")
+        for rel, body in (extra_files or {}).items():
+            fp = sdir / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(body, encoding="utf-8", newline="\n")
+        return sdir
+
+    def test_1_tools_schema_zero_regression(self) -> None:
+        """TOOLS schema keeps exact 8 tools and names unchanged."""
+        self.assertEqual(len(bridge_server.TOOLS), 8)
+        self.assertEqual(
+            [t["name"] for t in bridge_server.TOOLS],
+            [
+                "claim_job",
+                "list_files",
+                "read_files",
+                "grep_files",
+                "write_file",
+                "edit_file",
+                "run_command",
+                "submit_done",
+            ],
+        )
+
+    def test_2_unconfigured_backward_compatible_no_empty_keys(self) -> None:
+        """Unconfigured service + clean worktree injects no extra empty rule/skill keys."""
+        service = bridge_server.BridgeService(self.state_dir, secret_path=VALID_TEST_SECRET)
+        self._register(service, "job_plain_compat")
+        claimed = json.loads(service.handle_tool("claim_job", {"job_id": "job_plain_compat"}))
+        for key in (
+            "global_rules",
+            "project_rules",
+            "project_skills",
+            "global_skills",
+            "rules_and_skills_guidance",
+        ):
+            self.assertNotIn(key, claimed)
+
+    def test_3_claim_job_injects_rules_dedupes_claude_filters_skills_and_review_required(self) -> None:
+        """claim_job injects global/project rules (deduping identical CLAUDE.md), skills, redacts secrets, and marks review required skill."""
+        self.rules_file.write_text(
+            "# Global Rules\nAlways verify facts.\ntoken=ghp_1234567890abcdefghij123456\n",  # gitleaks:allow
+            encoding="utf-8",
+            newline="\n",
+        )
+        same_rule = "# Project Rules\nRun tests before PR.\n"
+        (self.work_dir / "AGENTS.md").write_text(same_rule, encoding="utf-8", newline="\n")
+        (self.work_dir / "CLAUDE.md").write_text(same_rule, encoding="utf-8", newline="\n")
+
+        # Project skills: .agents/skills takes priority over .claude/skills on same name
+        p1 = self.work_dir / ".agents" / "skills" / "proj-lint"
+        p1.mkdir(parents=True)
+        (p1 / "SKILL.md").write_text(
+            "---\nname: proj-lint\ndescription: Primary project lint skill\n---\n# Lint\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        p2 = self.work_dir / ".claude" / "skills" / "proj-lint"
+        p2.mkdir(parents=True)
+        (p2 / "SKILL.md").write_text(
+            "---\nname: proj-lint\ndescription: Shadowed claude lint skill\n---\n# Shadow\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        p3 = self.work_dir / ".claude" / "skills" / "claude-only"
+        p3.mkdir(parents=True)
+        (p3 / "SKILL.md").write_text(
+            "---\nname: claude-only\ndescription: Secondary project skill\n---\n# Secondary\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        # Global skills across two dirs + excluded wildcards
+        self._seed_global_skill(
+            self.skills_dir_1,
+            "pr-review-gate",
+            "---\nname: pr-review-gate\ndescription: Two-tier PR review gate\n---\n# Gate\n",
+        )
+        self._seed_global_skill(
+            self.skills_dir_1,
+            "code-helper",
+            "---\nname: code-helper\ndescription: >\n  Multi-line folded\n  helper description.\n---\n# Helper\n",
+        )
+        self._seed_global_skill(
+            self.skills_dir_1,
+            "orca-cli",
+            "---\nname: orca-cli\ndescription: Should be excluded\n---\n# Excluded\n",
+        )
+        self._seed_global_skill(
+            self.skills_dir_2,
+            "code-helper",
+            "---\nname: code-helper\ndescription: Lower-priority duplicate\n---\n# Dup\n",
+        )
+        self._seed_global_skill(
+            self.skills_dir_2,
+            "principle-internal",
+            "---\nname: principle-internal\ndescription: Excluded by wildcard\n---\n# Excluded\n",
+        )
+
+        service = bridge_server.BridgeService(
+            self.state_dir,
+            secret_path=VALID_TEST_SECRET,
+            global_rules_file=self.rules_file,
+            global_skills_dirs=[self.skills_dir_1, self.skills_dir_2],
+            excluded_skills=["orca-*", "principle-*"],
+        )
+        self._register(service, "job_coding_mount", mode="coding", readonly=False)
+        self._register(service, "job_review_mount", mode="review", readonly=True)
+
+        raw_coding = service.handle_tool("claim_job", {"job_id": "job_coding_mount"})
+        claimed_coding = json.loads(raw_coding)
+
+        # Global rules injected, redacted, and host path NOT exposed
+        gr = claimed_coding["global_rules"]
+        self.assertIn("scope_note", gr)
+        self.assertIn("Always verify facts.", gr["content"])
+        self.assertNotIn("ghp_1234567890abcdefghij123456", gr["content"])
+        self.assertFalse(gr["truncated"])
+        self.assertNotIn(str(self.rules_file), json.dumps(gr, ensure_ascii=False))
+        self.assertNotIn(str(self.skills_dir_1), json.dumps(claimed_coding["global_skills"], ensure_ascii=False))
+
+        # Project rules deduped identical CLAUDE.md
+        self.assertEqual([r["path"] for r in claimed_coding["project_rules"]], ["AGENTS.md"])
+
+        # Project skills priority & sorting
+        self.assertEqual(
+            claimed_coding["project_skills"],
+            [
+                {
+                    "name": "claude-only",
+                    "path": ".claude/skills/claude-only/SKILL.md",
+                    "description": "Secondary project skill",
+                },
+                {
+                    "name": "proj-lint",
+                    "path": ".agents/skills/proj-lint/SKILL.md",
+                    "description": "Primary project lint skill",
+                },
+            ],
+        )
+
+        # Global skills filtered, deduped (dir 1 priority), and sorted
+        self.assertEqual(
+            claimed_coding["global_skills"],
+            [
+                {
+                    "name": "code-helper",
+                    "ref": "skill://code-helper/SKILL.md",
+                    "description": "Multi-line folded helper description.",
+                },
+                {
+                    "name": "pr-review-gate",
+                    "ref": "skill://pr-review-gate/SKILL.md",
+                    "description": "Two-tier PR review gate",
+                },
+            ],
+        )
+        self.assertIn("usage_hint", claimed_coding["rules_and_skills_guidance"])
+        self.assertNotIn("required_skills", claimed_coding["rules_and_skills_guidance"])
+
+        # Review mode automatically marks pr-review-gate as required_skills
+        claimed_review = json.loads(service.handle_tool("claim_job", {"job_id": "job_review_mount"}))
+        self.assertEqual(
+            claimed_review["rules_and_skills_guidance"].get("required_skills"),
+            ["skill://pr-review-gate/SKILL.md"],
+        )
+
+    def test_4_read_files_skill_uri_paths_items_default_references_and_telemetry(self) -> None:
+        """read_files reads skill:// via paths and items (default SKILL.md, references/, line slicing) and logs skills_read."""
+        self._seed_global_skill(
+            self.skills_dir_1,
+            "code-helper",
+            "---\nname: code-helper\ndescription: Helper\n---\nLine A\nLine B\n",
+            extra_files={
+                "references/guide.md": "g1\ng2\ng3\ng4\n",
+            },
+        )
+        service = bridge_server.BridgeService(
+            self.state_dir,
+            secret_path=VALID_TEST_SECRET,
+            global_skills_dirs=[self.skills_dir_1],
+        )
+        self._register(service, "job_skill_read")
+
+        out_paths = service.handle_tool(
+            "read_files",
+            {
+                "job_id": "job_skill_read",
+                "paths": ["skill://code-helper/SKILL.md", "skill://code-helper"],
+            },
+        )
+        self.assertIn("=== skill://code-helper/SKILL.md", out_paths)
+        self.assertIn("=== skill://code-helper", out_paths)
+        self.assertIn("Line A", out_paths)
+
+        out_items = service.handle_tool(
+            "read_files",
+            {
+                "job_id": "job_skill_read",
+                "items": [
+                    {
+                        "path": "skill://code-helper/references/guide.md",
+                        "start_line": 2,
+                        "end_line": 3,
+                        "line_numbers": True,
+                    }
+                ],
+            },
+        )
+        self.assertIn("L2: g2\nL3: g3", out_items)
+        self.assertNotIn("L1: g1", out_items)
+        self.assertNotIn("L4: g4", out_items)
+
+        call_log = bridge_server.call_log_path(self.state_dir, "job_skill_read")
+        entries = [json.loads(ln) for ln in call_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        read_entries = [e for e in entries if e.get("tool") == "read_files"]
+        self.assertEqual(len(read_entries), 2)
+        self.assertEqual(read_entries[0].get("skills_read"), ["skill://code-helper/SKILL.md"])
+        self.assertEqual(
+            read_entries[1].get("skills_read"), ["skill://code-helper/references/guide.md"]
+        )
+
+    def test_5_skill_uri_security_exclusions_traversal_sensitive_and_unconfigured(self) -> None:
+        """Excluded skills, traversal paths, sensitive files, and unconfigured dirs are hard-blocked."""
+        self._seed_global_skill(
+            self.skills_dir_1,
+            "foo",
+            "---\nname: foo\ndescription: Foo skill\n---\n# Foo\n",
+            extra_files={".env": "SECRET=123\n", "private.key": "KEY=456\n"},
+        )
+        self._seed_global_skill(
+            self.skills_dir_1,
+            "orca-cli",
+            "---\nname: orca-cli\ndescription: Blocked\n---\n# Orca\n",
+        )
+        (self.base / "secret.txt").write_text("TOP_SECRET\n", encoding="utf-8")
+
+        service = bridge_server.BridgeService(
+            self.state_dir,
+            secret_path=VALID_TEST_SECRET,
+            global_skills_dirs=[self.skills_dir_1],
+            excluded_skills=["orca-*"],
+        )
+        self._register(service, "job_skill_sec")
+
+        for bad_uri in (
+            "skill://orca-cli/SKILL.md",
+            "skill://orca-cli",
+            "skill://foo/../../secret.txt",
+            "skill://../etc/passwd",
+            "skill://foo/.env",
+            "skill://foo/private.key",
+            "skill://foo/..\\..\\secret.txt",
+        ):
+            with self.subTest(bad_uri=bad_uri):
+                with self.assertRaises(PermissionError):
+                    service.handle_tool("read_files", {"job_id": "job_skill_sec", "paths": [bad_uri]})
+
+        unconfigured = bridge_server.BridgeService(self.state_dir, secret_path=VALID_TEST_SECRET)
+        with self.assertRaises(PermissionError):
+            unconfigured.handle_tool(
+                "read_files", {"job_id": "job_skill_sec", "paths": ["skill://foo/SKILL.md"]}
+            )
+
+    def test_6_write_edit_list_grep_block_skill_uri_and_preserve_files(self) -> None:
+        """write_file, edit_file, list_files, and grep_files reject skill:// and leave skill files untouched."""
+        sdir = self._seed_global_skill(
+            self.skills_dir_1,
+            "foo",
+            "---\nname: foo\ndescription: Immutable\n---\nOriginal body\n",
+        )
+        orig_text = (sdir / "SKILL.md").read_text(encoding="utf-8")
+
+        service = bridge_server.BridgeService(
+            self.state_dir,
+            secret_path=VALID_TEST_SECRET,
+            global_skills_dirs=[self.skills_dir_1],
+        )
+        self._register(service, "job_skill_ro")
+
+        with self.assertRaises(PermissionError):
+            service.handle_tool(
+                "write_file",
+                {"job_id": "job_skill_ro", "path": "skill://foo/SKILL.md", "content": "HACKED"},
+            )
+        with self.assertRaises(PermissionError):
+            service.handle_tool(
+                "edit_file",
+                {
+                    "job_id": "job_skill_ro",
+                    "path": "skill://foo/SKILL.md",
+                    "old_text": "Original body",
+                    "new_text": "HACKED",
+                },
+            )
+        with self.assertRaises(PermissionError):
+            service.handle_tool("list_files", {"job_id": "job_skill_ro", "subdir": "skill://foo"})
+        with self.assertRaises(PermissionError):
+            service.handle_tool(
+                "grep_files",
+                {"job_id": "job_skill_ro", "subdir": "skill://foo", "pattern": "Original"},
+            )
+        self.assertEqual((sdir / "SKILL.md").read_text(encoding="utf-8"), orig_text)
+
+    def test_7_dynamic_hot_reload_without_restarting_service(self) -> None:
+        """Updating global_rules_file and adding a new skill take effect immediately on next claim_job without restart."""
+        self.rules_file.write_text("# Rules v1\n", encoding="utf-8", newline="\n")
+        service = bridge_server.BridgeService(
+            self.state_dir,
+            secret_path=VALID_TEST_SECRET,
+            global_rules_file=self.rules_file,
+            global_skills_dirs=[self.skills_dir_1],
+        )
+        self._register(service, "job_hot_reload")
+
+        first = json.loads(service.handle_tool("claim_job", {"job_id": "job_hot_reload"}))
+        self.assertEqual(first["global_rules"]["content"], "# Rules v1\n")
+        self.assertNotIn("global_skills", first)
+
+        # Mutate rules file and add a new skill without frontmatter (tests fallback summary)
+        self.rules_file.write_text("# Rules v2\nUpdated policy.\n", encoding="utf-8", newline="\n")
+        self._seed_global_skill(
+            self.skills_dir_1,
+            "fresh-skill",
+            "# Fresh Skill Title\n\nFirst paragraph summary for fresh skill.\n",
+        )
+
+        second = json.loads(service.handle_tool("claim_job", {"job_id": "job_hot_reload"}))
+        self.assertIn("Rules v2", second["global_rules"]["content"])
+        self.assertEqual(
+            second["global_skills"],
+            [
+                {
+                    "name": "fresh-skill",
+                    "ref": "skill://fresh-skill/SKILL.md",
+                    "description": "First paragraph summary for fresh skill.",
+                }
+            ],
+        )
+        read_fresh = service.handle_tool(
+            "read_files", {"job_id": "job_hot_reload", "paths": ["skill://fresh-skill"]}
+        )
+        self.assertIn("First paragraph summary for fresh skill.", read_fresh)
+
+    def test_8_load_config_frontmatter_and_safe_rule_file_edge_cases(self) -> None:
+        """load_config normalizes optional fields; frontmatter truncates >260 chars; sensitive rule files are rejected."""
+        cfg_path = self.base / "config.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "secret_path": VALID_TEST_SECRET,
+                    "global_rules_file": "   ",
+                    "global_skills_dirs": str(self.skills_dir_1),
+                    "excluded_skills": "internal-*",
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = bridge_server.load_config(cfg_path)
+        self.assertIsNone(cfg["global_rules_file"])
+        self.assertEqual(cfg["global_skills_dirs"], [str(self.skills_dir_1)])
+        self.assertEqual(cfg["excluded_skills"], ["internal-*"])
+
+        long_desc = "x" * 400
+        name, desc = bridge_server._parse_skill_frontmatter(
+            f'---\nname: "demo-skill"\ndescription: "{long_desc}"\n---\nBody\n'
+        )
+        self.assertEqual(name, "demo-skill")
+        self.assertLessEqual(len(desc), 260)
+        self.assertTrue(desc.endswith("..."))
+
+        env_file = self.base / ".env"
+        env_file.write_text("SECRET=1\n", encoding="utf-8")
+        self.assertIsNone(bridge_server._read_safe_rule_file(env_file, secret_path=VALID_TEST_SECRET))
+
+        big_rule = self.base / "big_rules.md"
+        big_rule.write_text("A" * 200, encoding="utf-8")
+        res_trunc = bridge_server._read_safe_rule_file(
+            big_rule, secret_path=VALID_TEST_SECRET, max_chars=50
+        )
+        self.assertIsNotNone(res_trunc)
+        self.assertTrue(res_trunc["truncated"])
+        self.assertEqual(len(res_trunc["content"]), 50)
+
+    def test_9_non_skill_subdir_blocked_and_multi_dir_consistency(self) -> None:
+        """Non-skill subdirs without SKILL.md cannot be read via skill:// and do not shadow valid skills in later dirs."""
+        # Non-skill directory in skills_dir_1 (no SKILL.md)
+        non_skill = self.skills_dir_1 / "archive"
+        non_skill.mkdir()
+        (non_skill / "notes.md").write_text("private archive note\n", encoding="utf-8")
+
+        # Empty non-skill dir in skills_dir_1 with same name as valid skill in skills_dir_2
+        (self.skills_dir_1 / "shadowed-ok").mkdir()
+        self._seed_global_skill(
+            self.skills_dir_2,
+            "shadowed-ok",
+            "---\nname: shadowed-ok\ndescription: Valid skill in dir 2\n---\nReal skill body\n",
+        )
+
+        # Frontmatter-excluded skill in skills_dir_1 must also block lower-priority dir 2 with same dir name
+        self._seed_global_skill(
+            self.skills_dir_1,
+            "aliased-dir",
+            "---\nname: orca-secret\ndescription: Excluded by frontmatter name\n---\nSecret\n",
+        )
+        self._seed_global_skill(
+            self.skills_dir_2,
+            "aliased-dir",
+            "---\nname: harmless-name\ndescription: Lower-priority same dir\n---\nHarmless\n",
+        )
+
+        service = bridge_server.BridgeService(
+            self.state_dir,
+            secret_path=VALID_TEST_SECRET,
+            global_skills_dirs=[self.skills_dir_1, self.skills_dir_2],
+            excluded_skills=["orca-*"],
+        )
+        self._register(service, "job_multidir_consistency")
+
+        claimed = json.loads(service.handle_tool("claim_job", {"job_id": "job_multidir_consistency"}))
+        self.assertEqual([s["name"] for s in claimed["global_skills"]], ["shadowed-ok"])
+
+        # Non-skill dir is NOT readable via skill://
+        res_archive = service.handle_tool(
+            "read_files", {"job_id": "job_multidir_consistency", "paths": ["skill://archive/notes.md"]}
+        )
+        self.assertIn("(NOT FOUND)", res_archive)
+        self.assertNotIn("private archive note", res_archive)
+
+        # Valid skill in dir 2 is NOT shadowed by empty non-skill dir in dir 1
+        res_ok = service.handle_tool(
+            "read_files", {"job_id": "job_multidir_consistency", "paths": ["skill://shadowed-ok/SKILL.md"]}
+        )
+        self.assertIn("Real skill body", res_ok)
+
+        # Frontmatter-excluded dir 1 blocks read_files consistently with claim_job
+        with self.assertRaises(PermissionError):
+            service.handle_tool(
+                "read_files", {"job_id": "job_multidir_consistency", "paths": ["skill://aliased-dir/SKILL.md"]}
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

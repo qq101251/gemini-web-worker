@@ -65,6 +65,9 @@ MAX_LINE_BYTES = 8 * 1024  # 8 KiB
 SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SAFE_BATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SAFE_ORCA_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$")
+SAFE_SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SKILL_URI_PREFIX = "skill://"
+MAX_SKILL_DESCRIPTION_CHARS = 260
 ORCA_NOTIFY_TIMEOUT_SEC = 15
 ORCA_NOTIFY_TERMINAL_STATUSES = frozenset({"done", "failed", "timeout"})
 ORCA_NOTIFY_FOOTER = (
@@ -2282,6 +2285,9 @@ def load_config(
     allowed_origins = (
         [str(x) for x in allowed_origins_raw] if isinstance(allowed_origins_raw, list) else []
     )
+    global_rules_file_path = _normalize_optional_path(raw.get("global_rules_file"))
+    global_skills_dirs = [str(p) for p in _normalize_optional_paths(raw.get("global_skills_dirs"))]
+    excluded_skills = list(_normalize_skill_patterns(raw.get("excluded_skills")))
 
     cfg: dict[str, Any] = {
         "config_path": str(path),
@@ -2299,6 +2305,9 @@ def load_config(
         "default_backend": str(raw.get("default_backend") or "bridge").strip().lower(),
         "default_model": str(raw.get("default_model") or "neon").strip().lower(),
         "accounts": normalize_accounts(raw.get("accounts")),
+        "global_rules_file": str(global_rules_file_path) if global_rules_file_path is not None else None,
+        "global_skills_dirs": global_skills_dirs,
+        "excluded_skills": excluded_skills,
     }
     return cfg
 
@@ -2424,6 +2433,363 @@ def _has_sensitive_part_sequence(parts: tuple[str, ...] | list[str]) -> bool:
         if part == ".git" and idx + 1 < len(lowered) and lowered[idx + 1] == "config":
             return True
     return False
+
+
+def is_sensitive_path(path: Path | str) -> bool:
+    """Return True if any path segment or filename matches sensitive credential/key patterns."""
+    return _has_sensitive_part_sequence(Path(path).parts)
+
+
+def _normalize_optional_path(raw: Any) -> Path | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (str, Path)):
+        cleaned = str(raw).strip()
+        if not cleaned:
+            return None
+        return Path(cleaned).expanduser()
+    return None
+
+
+def _normalize_optional_paths(raw: Any) -> tuple[Path, ...]:
+    if raw is None or isinstance(raw, bool):
+        return ()
+    if isinstance(raw, (str, Path)):
+        p = _normalize_optional_path(raw)
+        return (p,) if p is not None else ()
+    if isinstance(raw, (list, tuple)):
+        out: list[Path] = []
+        for item in raw:
+            p = _normalize_optional_path(item)
+            if p is not None:
+                out.append(p)
+        return tuple(out)
+    return ()
+
+
+def _normalize_skill_patterns(raw: Any) -> tuple[str, ...]:
+    if raw is None or isinstance(raw, bool):
+        return ()
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return (cleaned,) if cleaned else ()
+    if isinstance(raw, (list, tuple)):
+        out: list[str] = []
+        for item in raw:
+            if isinstance(item, str):
+                cleaned = item.strip()
+                if cleaned:
+                    out.append(cleaned)
+        return tuple(out)
+    return ()
+
+
+def _is_valid_skill_name(name: str) -> bool:
+    if not name or ".." in name or name != name.rstrip(" ."):
+        return False
+    return bool(SAFE_SKILL_NAME_RE.match(name))
+
+
+def _is_skill_excluded(skill_name: str, patterns: tuple[str, ...]) -> bool:
+    low = (skill_name or "").strip().lower()
+    if not low or not patterns:
+        return False
+    return any(
+        fnmatch.fnmatchcase(low, pat.strip().lower()) for pat in patterns if pat and pat.strip()
+    )
+
+
+def _unquote_yaml_scalar(val: str) -> str:
+    s = val.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        inner = s[1:-1]
+        if s[0] == '"':
+            inner = inner.replace('\\"', '"').replace("\\\\", "\\")
+        else:
+            inner = inner.replace("''", "'")
+        return inner
+    return s
+
+
+def _truncate_skill_description(text: str, *, max_chars: int = MAX_SKILL_DESCRIPTION_CHARS) -> str:
+    collapsed = re.sub(r"\s+", " ", (text or "")).strip()
+    if len(collapsed) <= max_chars:
+        return collapsed
+    return collapsed[: max(0, max_chars - 3)].rstrip() + "..."
+
+
+def _parse_skill_frontmatter(text: str) -> tuple[str | None, str]:
+    """Parse YAML frontmatter name & description using stdlib only; fallback to first paragraph."""
+    normalized = (text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    fields: dict[str, str] = {}
+    body_start_idx = 0
+
+    if lines and lines[0].strip() == "---":
+        close_idx: int | None = None
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() in ("---", "..."):
+                close_idx = idx
+                break
+        if close_idx is not None:
+            fm_lines = lines[1:close_idx]
+            body_start_idx = close_idx + 1
+            cur_key: str | None = None
+            cur_chunks: list[str] = []
+            for raw_line in fm_lines:
+                if cur_key is not None and (
+                    not raw_line.strip() or raw_line.startswith((" ", "\t"))
+                ):
+                    stripped = raw_line.strip()
+                    if stripped:
+                        cur_chunks.append(stripped)
+                    continue
+                if cur_key is not None:
+                    fields[cur_key] = _unquote_yaml_scalar(" ".join(cur_chunks).strip())
+                    cur_key = None
+                    cur_chunks = []
+                m = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", raw_line)
+                if not m:
+                    continue
+                key = m.group(1).strip().lower()
+                raw_val = m.group(2).strip()
+                if raw_val in ("|", "|-", "|+", ">", ">-", ">+", ""):
+                    cur_key = key
+                    cur_chunks = []
+                else:
+                    cur_key = key
+                    cur_chunks = [raw_val]
+            if cur_key is not None:
+                fields[cur_key] = _unquote_yaml_scalar(" ".join(cur_chunks).strip())
+
+    raw_name = re.sub(r"\s+", " ", fields.get("name", "")).strip()
+    parsed_name = raw_name if raw_name else None
+    desc = _truncate_skill_description(fields.get("description", ""))
+
+    if not desc:
+        body_lines = lines[body_start_idx:]
+        paragraphs: list[str] = []
+        buf: list[str] = []
+        for ln in body_lines:
+            s = ln.strip()
+            if not s:
+                if buf:
+                    paragraphs.append(" ".join(buf))
+                    buf = []
+                continue
+            buf.append(s)
+        if buf:
+            paragraphs.append(" ".join(buf))
+
+        chosen = ""
+        for para in paragraphs:
+            if not para.startswith("#"):
+                chosen = para
+                break
+        if not chosen and paragraphs:
+            chosen = re.sub(r"^#+\s*", "", paragraphs[0]).strip()
+        desc = _truncate_skill_description(chosen)
+
+    return parsed_name, desc
+
+
+def _read_safe_rule_file(
+    path: Path,
+    *,
+    secret_path: str | None = None,
+    max_chars: int = DEFAULT_MAX_CHARS_PER_FILE,
+) -> dict[str, Any] | None:
+    """Safely read a regular, non-symlink, non-hardlink, non-sensitive UTF-8 rule/skill file."""
+    try:
+        _validate_raw_path_hygiene(str(path))
+    except PermissionError:
+        return None
+    if is_sensitive_path(path):
+        return None
+    if _is_link_or_junction(path):
+        return None
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    if os.name == "nt" and getattr(st, "st_reparse_tag", 0) != 0:
+        return None
+    if st.st_nlink > 1:
+        return None
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return None
+    if is_sensitive_path(resolved):
+        return None
+    try:
+        raw_txt = resolved.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    sec = str(secret_path or "")
+    redacted = redact_output_secrets(redact_pem_preserve_lines(raw_txt), secret_path=sec)
+    truncated = False
+    if max_chars > 0 and len(redacted) > max_chars:
+        redacted = redacted[:max_chars]
+        truncated = True
+    return {"content": redacted, "truncated": truncated}
+
+
+def _scan_project_rules(root: Path, *, secret_path: str | None = None) -> list[dict[str, Any]]:
+    """Dynamically scan root_dir for AGENTS.md and CLAUDE.md, deduplicating identical contents."""
+    if not root.is_dir():
+        return []
+    rules: list[dict[str, Any]] = []
+    seen_contents: set[str] = set()
+    for rel_name in ("AGENTS.md", "CLAUDE.md"):
+        raw_target = root / rel_name
+        if _is_link_or_junction(raw_target):
+            continue
+        try:
+            fp = resolve_safe_path(root, rel_name)
+        except (PermissionError, ValueError, OSError):
+            continue
+        doc = _read_safe_rule_file(fp, secret_path=secret_path)
+        if doc is None:
+            continue
+        if doc["content"] in seen_contents:
+            continue
+        seen_contents.add(doc["content"])
+        rules.append(
+            {
+                "path": rel_name,
+                "content": doc["content"],
+                "truncated": doc["truncated"],
+            }
+        )
+    return rules
+
+
+def _scan_project_skills(root: Path, *, secret_path: str | None = None) -> list[dict[str, Any]]:
+    """Dynamically scan .agents/skills and .claude/skills under root_dir (.agents takes priority)."""
+    if not root.is_dir():
+        return []
+    skills: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for rel_base in (".agents/skills", ".claude/skills"):
+        raw_base = root / rel_base
+        if _is_link_or_junction(raw_base):
+            continue
+        try:
+            base_dir = resolve_safe_path(root, rel_base)
+        except (PermissionError, ValueError, OSError):
+            continue
+        if not base_dir.is_dir():
+            continue
+        try:
+            entries = sorted(os.scandir(base_dir), key=lambda e: e.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            dir_name = entry.name
+            if dir_name.startswith(".") or not _is_valid_skill_name(dir_name):
+                continue
+            dpath = base_dir / dir_name
+            if _entry_is_link_or_reparse(entry, dpath):
+                continue
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            rel_skill_md = f"{rel_base}/{dir_name}/SKILL.md"
+            raw_skill_md = dpath / "SKILL.md"
+            if _is_link_or_junction(raw_skill_md):
+                continue
+            try:
+                fp = resolve_safe_path(root, rel_skill_md)
+            except (PermissionError, ValueError, OSError):
+                continue
+            doc = _read_safe_rule_file(fp, secret_path=secret_path)
+            if doc is None:
+                continue
+            parsed_name, desc = _parse_skill_frontmatter(doc["content"])
+            skill_name = parsed_name or dir_name
+            key = skill_name.lower()
+            if key in seen_names:
+                continue
+            seen_names.add(key)
+            skills.append(
+                {
+                    "name": skill_name,
+                    "path": rel_skill_md,
+                    "description": desc,
+                }
+            )
+    skills.sort(key=lambda item: (item["name"].lower(), item["path"]))
+    return skills
+
+
+def _scan_global_skills(
+    skills_dirs: tuple[Path, ...],
+    excluded_skills: tuple[str, ...] = (),
+    *,
+    secret_path: str | None = None,
+) -> list[dict[str, Any]]:
+    """Dynamically scan configured global skills dirs, applying exclusion patterns and deduping."""
+    if not skills_dirs:
+        return []
+    skills: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    seen_dirs: set[str] = set()
+    for base_dir in skills_dirs:
+        if _is_link_or_junction(base_dir) or not base_dir.is_dir():
+            continue
+        try:
+            entries = sorted(os.scandir(base_dir), key=lambda e: e.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            dir_name = entry.name
+            if dir_name.startswith(".") or not _is_valid_skill_name(dir_name):
+                continue
+            if _is_skill_excluded(dir_name, excluded_skills):
+                continue
+            dpath = base_dir / dir_name
+            if _entry_is_link_or_reparse(entry, dpath):
+                continue
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            raw_skill_md = dpath / "SKILL.md"
+            if _is_link_or_junction(raw_skill_md):
+                continue
+            try:
+                fp = resolve_safe_path(dpath, "SKILL.md")
+            except (PermissionError, ValueError, OSError):
+                continue
+            doc = _read_safe_rule_file(fp, secret_path=secret_path)
+            if doc is None:
+                continue
+            parsed_name, desc = _parse_skill_frontmatter(doc["content"])
+            skill_name = parsed_name or dir_name
+            dir_key = dir_name.lower()
+            if _is_skill_excluded(skill_name, excluded_skills):
+                seen_dirs.add(dir_key)
+                continue
+            name_key = skill_name.lower()
+            if name_key in seen_names or dir_key in seen_dirs:
+                continue
+            seen_names.add(name_key)
+            seen_dirs.add(dir_key)
+            skills.append(
+                {
+                    "name": skill_name,
+                    "ref": f"{SKILL_URI_PREFIX}{dir_name}/SKILL.md",
+                    "description": desc,
+                }
+            )
+    skills.sort(key=lambda item: (item["name"].lower(), item["ref"]))
+    return skills
 
 
 def _validate_raw_path_hygiene(raw: str) -> None:
@@ -5340,6 +5706,9 @@ class BridgeService:
         secret_path: str,
         server_name: str = DEFAULT_BRIDGE_APP_NAME,
         allowed_origins: set[str] | frozenset[str] | None = None,
+        global_rules_file: Path | str | None = None,
+        global_skills_dirs: list[Path | str] | tuple[Path | str, ...] | Path | str | None = None,
+        excluded_skills: list[str] | tuple[str, ...] | str | None = None,
     ) -> None:
         self.state_dir = Path(state_dir)
         self.secret_path = validate_secret_path(secret_path)
@@ -5349,6 +5718,9 @@ class BridgeService:
             if allowed_origins is not None
             else build_allowed_origins()
         )
+        self.global_rules_file = _normalize_optional_path(global_rules_file)
+        self.global_skills_dirs = _normalize_optional_paths(global_skills_dirs)
+        self.excluded_skills = _normalize_skill_patterns(excluded_skills)
         self.started_at = time.time()
         self._call_lock = threading.Lock()
         self._job_state_lock = threading.Lock()
@@ -5958,6 +6330,71 @@ class BridgeService:
             raise last_exc
         raise PermissionError(f"summary_path outside allowed job root_dir/output_dir: {raw_path}")
 
+    def _resolve_skill_uri(self, raw_uri: str) -> tuple[Path | None, str]:
+        """Resolve a read-only skill://<skill_dir>[/<rel_path>] URI safely against global_skills_dirs."""
+        if not isinstance(raw_uri, str) or not raw_uri.lower().startswith(SKILL_URI_PREFIX):
+            raise ValueError(f"Not a skill URI: {raw_uri!r}")
+        rest = raw_uri[len(SKILL_URI_PREFIX) :]
+        if not rest or "\x00" in rest or rest.startswith(("/", "\\")):
+            raise PermissionError(f"Invalid skill URI blocked: {raw_uri}")
+
+        if "/" in rest:
+            skill_dir_name, rel_subpath = rest.split("/", 1)
+        else:
+            skill_dir_name, rel_subpath = rest, ""
+
+        if not _is_valid_skill_name(skill_dir_name):
+            raise PermissionError(f"Invalid skill name blocked: {raw_uri}")
+        if not self.global_skills_dirs:
+            raise PermissionError("Global skills directories are not configured")
+        if _is_skill_excluded(skill_dir_name, self.excluded_skills):
+            raise PermissionError(f"Access to excluded skill blocked: {skill_dir_name}")
+
+        rel_path = rel_subpath if rel_subpath else "SKILL.md"
+        _validate_raw_path_hygiene(rel_path)
+        if rel_path.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", rel_path):
+            raise PermissionError(f"Absolute path in skill URI blocked: {raw_uri}")
+        rel_parts = Path(rel_path).parts
+        if any(part == ".." for part in rel_parts):
+            raise PermissionError(f"Path traversal in skill URI blocked: {raw_uri}")
+        if _has_sensitive_part_sequence(rel_parts):
+            raise PermissionError(f"Access to sensitive path in skill URI blocked: {raw_uri}")
+
+        skill_root: Path | None = None
+        for base_dir in self.global_skills_dirs:
+            if _is_link_or_junction(base_dir) or not base_dir.is_dir():
+                continue
+            cand_dir = base_dir / skill_dir_name
+            if _is_link_or_junction(cand_dir):
+                raise PermissionError(f"Symlink skill directory blocked: {skill_dir_name}")
+            if not cand_dir.is_dir():
+                continue
+            cand_skill_md = cand_dir / "SKILL.md"
+            if _is_link_or_junction(cand_skill_md):
+                raise PermissionError(f"Symlink SKILL.md blocked: {skill_dir_name}")
+            if not cand_skill_md.exists():
+                # Skip non-skill subdirectories so they cannot be read via skill:// or shadow valid skills.
+                continue
+            skill_doc = _read_safe_rule_file(cand_skill_md, secret_path=self.secret_path)
+            if skill_doc is None:
+                raise PermissionError(f"Unsafe or unreadable SKILL.md blocked: {skill_dir_name}")
+            parsed_name, _ = _parse_skill_frontmatter(skill_doc["content"])
+            if parsed_name and _is_skill_excluded(parsed_name, self.excluded_skills):
+                raise PermissionError(f"Access to excluded skill blocked: {parsed_name}")
+            skill_root = cand_dir.resolve()
+            break
+
+        if skill_root is None:
+            return None, f"{SKILL_URI_PREFIX}{skill_dir_name}/{rel_path}"
+
+        raw_target = skill_root / rel_path
+        if _is_link_or_junction(raw_target):
+            raise PermissionError(f"Symlink target inside skill directory blocked: {raw_uri}")
+
+        fp = resolve_safe_path(skill_root, rel_path)
+        canonical_rel = fp.relative_to(skill_root).as_posix()
+        return fp, f"{SKILL_URI_PREFIX}{skill_dir_name}/{canonical_rel}"
+
     def handle_tool(self, name: str, args: dict[str, Any]) -> str:
         t0 = time.time()
         if not isinstance(args, dict):
@@ -6013,6 +6450,61 @@ class BridgeService:
                     f"Showing first {preview_limit} of {total_files} files; "
                     "use list_files(subdir=...) or grep_files(pattern=...) to explore further."
                 )
+
+            has_rules_or_skills = False
+            if self.global_rules_file is not None:
+                gr = _read_safe_rule_file(self.global_rules_file, secret_path=self.secret_path)
+                if gr is not None:
+                    payload["global_rules"] = {
+                        "scope_note": (
+                            "你是隔离工作树执行工（非 Orca 主控）：看板开卡、跨岗发信与派工协调条款归上游主控；"
+                            "你必须严格遵守下文中的事实优先、切斯特顿栅栏、看全抓根、防堆屎山、禁止静默自加限制、代码/测试质量与安全红线。"
+                        ),
+                        "content": gr["content"],
+                        "truncated": gr["truncated"],
+                    }
+                    has_rules_or_skills = True
+
+            project_rules = _scan_project_rules(root, secret_path=self.secret_path)
+            if project_rules:
+                payload["project_rules"] = project_rules
+                has_rules_or_skills = True
+
+            project_skills = _scan_project_skills(root, secret_path=self.secret_path)
+            if project_skills:
+                payload["project_skills"] = project_skills
+                has_rules_or_skills = True
+
+            global_skills = _scan_global_skills(
+                self.global_skills_dirs, self.excluded_skills, secret_path=self.secret_path
+            )
+            if global_skills:
+                payload["global_skills"] = global_skills
+                has_rules_or_skills = True
+
+            if has_rules_or_skills:
+                guidance: dict[str, Any] = {
+                    "usage_hint": (
+                        "已直注的 global_rules 与 project_rules 必须立即遵守；"
+                        "动手前先核对 project_skills（本项目专属优先）与 global_skills，"
+                        '命中场景时直接用 read_files(items=[{"path": "skill://<技能名>/SKILL.md"}]) '
+                        "按需只读全文及同技能目录内 references/... 附属文档。"
+                    ),
+                }
+                if str(job.get("mode") or "coding").strip().lower() == "review":
+                    review_gate_ref = next(
+                        (
+                            str(s["ref"])
+                            for s in global_skills
+                            if s.get("ref") == "skill://pr-review-gate/SKILL.md"
+                            or str(s.get("name") or "").strip().lower() == "pr-review-gate"
+                        ),
+                        None,
+                    )
+                    if review_gate_ref:
+                        guidance["required_skills"] = [review_gate_ref]
+                payload["rules_and_skills_guidance"] = guidance
+
             telemetry_extra["truncated"] = files_truncated
             res = json.dumps(payload, ensure_ascii=False, indent=2)
 
@@ -6074,6 +6566,7 @@ class BridgeService:
                             "start_line": it_s,
                             "end_line": it_e,
                             "symbol": it.get("symbol", top_symbol),
+                            "line_numbers": bool(_parse_bool_arg(it, "line_numbers", line_numbers)),
                         }
                     )
             if raw_paths is not None:
@@ -6084,18 +6577,38 @@ class BridgeService:
                             "start_line": top_start,
                             "end_line": top_end,
                             "symbol": top_symbol,
+                            "line_numbers": line_numbers,
                         }
                     )
 
             chunks: list[str] = []
             any_truncated = False
+            skills_read: list[str] = []
             for spec in specs:
                 rp = spec["path"]
-                fp = resolve_safe_path(root, rp)
-                if not fp.is_file():
-                    chunks.append(f"=== {rp} (NOT FOUND) ===")
-                    continue
-                raw_txt = fp.read_text(encoding="utf-8", errors="replace")
+                item_line_numbers = bool(spec.get("line_numbers", line_numbers))
+                is_skill_uri = rp.strip().lower().startswith(SKILL_URI_PREFIX)
+                if is_skill_uri:
+                    fp_opt, canonical_skill_uri = self._resolve_skill_uri(rp.strip())
+                    if fp_opt is None or not fp_opt.is_file():
+                        chunks.append(f"=== {rp} (NOT FOUND) ===")
+                        continue
+                    fp = fp_opt
+                    if canonical_skill_uri not in skills_read:
+                        skills_read.append(canonical_skill_uri)
+                else:
+                    fp = resolve_safe_path(root, rp)
+                    if not fp.is_file():
+                        chunks.append(f"=== {rp} (NOT FOUND) ===")
+                        continue
+                try:
+                    raw_txt = fp.read_text(encoding="utf-8", errors="replace")
+                except OSError as exc:
+                    if is_skill_uri:
+                        raise PermissionError(
+                            f"Failed to read skill file {rp}: {exc.strerror or type(exc).__name__}"
+                        ) from None
+                    raise
                 txt = redact_output_secrets(
                     redact_pem_preserve_lines(raw_txt), secret_path=self.secret_path
                 )
@@ -6125,7 +6638,7 @@ class BridgeService:
                         sliced = lines[s - 1 : e]
                         body = (
                             "\n".join(f"L{idx}: {ln}" for idx, ln in enumerate(sliced, s))
-                            if line_numbers
+                            if item_line_numbers
                             else "\n".join(sliced)
                         )
                         header = f"=== {rp} (symbol {matched['name']}, lines {s}-{min(e, total_lines)} of {total_lines}) ==="
@@ -6140,7 +6653,7 @@ class BridgeService:
                     sliced = lines[s - 1 : e]
                     body = (
                         "\n".join(f"L{idx}: {ln}" for idx, ln in enumerate(sliced, s))
-                        if line_numbers
+                        if item_line_numbers
                         else "\n".join(sliced)
                     )
                     shown_end = min(e, total_lines)
@@ -6148,7 +6661,7 @@ class BridgeService:
                 else:
                     body = (
                         "\n".join(f"L{idx}: {ln}" for idx, ln in enumerate(lines, 1))
-                        if line_numbers
+                        if item_line_numbers
                         else txt
                     )
                     header = f"=== {rp} ({total_lines} lines) ==="
@@ -6170,6 +6683,8 @@ class BridgeService:
                     )
                 chunks.append(f"{header}\n{body}")
             telemetry_extra["truncated"] = any_truncated
+            if skills_read:
+                telemetry_extra["skills_read"] = skills_read
             res = "\n\n".join(chunks)
 
         elif name == "grep_files":
@@ -6248,6 +6763,8 @@ class BridgeService:
             rel_path = args.get("path")
             if not isinstance(rel_path, str) or not rel_path.strip():
                 raise ValueError("path must be a non-empty string")
+            if rel_path.strip().lower().startswith(SKILL_URI_PREFIX):
+                raise PermissionError(f"skill:// paths are strictly read-only: {rel_path}")
             content = args.get("content")
             if not isinstance(content, str):
                 raise ValueError("content must be a string")
@@ -6282,6 +6799,8 @@ class BridgeService:
             rel_path = args.get("path")
             if not isinstance(rel_path, str) or not rel_path.strip():
                 raise ValueError("path must be a non-empty string")
+            if rel_path.strip().lower().startswith(SKILL_URI_PREFIX):
+                raise PermissionError(f"skill:// paths are strictly read-only: {rel_path}")
 
             raw_edits = args.get("edits")
             edit_list: list[dict[str, Any]] = []
@@ -6969,6 +7488,9 @@ def main(argv: list[str] | None = None) -> int:
         secret_path=secret_path,
         server_name=cfg["bridge_app_name"],
         allowed_origins=allowed_origins,
+        global_rules_file=cfg.get("global_rules_file"),
+        global_skills_dirs=cfg.get("global_skills_dirs"),
+        excluded_skills=cfg.get("excluded_skills"),
     )
     server = BridgeHTTPServer((host, port), service)
 
