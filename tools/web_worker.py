@@ -17,6 +17,7 @@ import contextlib
 import ctypes
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -58,6 +59,9 @@ TERMINAL_JOB_STATUSES = bridge_server.TERMINAL_JOB_STATUSES
 OWNER_MARKER_NAME = ".gww-owner.json"
 
 DEFAULT_TIMEOUT_SEC = 900
+DEFAULT_NEON_TIMEOUT_SEC = DEFAULT_TIMEOUT_SEC
+DEFAULT_CARBON_REVIEW_TIMEOUT_SEC = 1800
+DEFAULT_CARBON_CODING_TIMEOUT_SEC = 3600
 DEFAULT_RETRIES = 1
 DEFAULT_WATCHDOG_SEC = 35
 DEFAULT_POLL_SEC = 3.0
@@ -176,6 +180,10 @@ HARD_ERROR_TEXT_RE = re.compile(
 )
 THINKING_TEXT_RE = re.compile(
     r"(?:正在思考|思考中|Thinking(?:\.\.\.|…)?|正在运行|Running(?:\.\.\.|…)?|Generating(?:\.\.\.|…)?|正在生成)",
+    re.IGNORECASE,
+)
+THINKING_STATUS_LINE_RE = re.compile(
+    r"^\s*(?:正在思考|思考中|Thinking(?:\.\.\.|…)|正在运行|Running(?:\.\.\.|…)|Generating(?:\.\.\.|…)|正在生成)\s*[.。…]*\s*$",
     re.IGNORECASE,
 )
 STOPPED_TURN_EVIDENCE_RE = re.compile(
@@ -534,12 +542,34 @@ def read_verified_done(job: dict[str, Any]) -> dict[str, Any] | None:
     return data
 
 
+def _is_valid_bridge_call_record(
+    rec: dict[str, Any],
+    *,
+    attempt: int | None = None,
+    include_rejected: bool = False,
+) -> bool:
+    """Return True iff `rec` is an accepted bridge call matching `attempt` (excludes ok=False rejections)."""
+    if not include_rejected and rec.get("ok") is False:
+        return False
+    if attempt is not None:
+        rec_att = rec.get("attempt")
+        if rec_att is None or isinstance(rec_att, bool):
+            return False
+        try:
+            if int(rec_att) != int(attempt):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
 def count_bridge_calls(
     state_dir: Path | str,
     job_id: str,
     *,
     attempt: int | None = None,
     since_epoch: float | None = None,
+    include_rejected: bool = False,
 ) -> int:
     log_path = bridge_server.call_log_path(state_dir, job_id)
     if not log_path.is_file():
@@ -557,10 +587,10 @@ def count_bridge_calls(
                     continue
                 if not isinstance(rec, dict):
                     continue
-                if attempt is not None:
-                    rec_att = rec.get("attempt")
-                    if rec_att is not None and int(rec_att) != int(attempt):
-                        continue
+                if not _is_valid_bridge_call_record(
+                    rec, attempt=attempt, include_rejected=include_rejected
+                ):
+                    continue
                 if since_epoch is not None:
                     ep = rec.get("epoch")
                     if ep is not None and float(ep) < since_epoch:
@@ -576,8 +606,9 @@ def read_last_bridge_call(
     job_id: str,
     *,
     attempt: int | None = None,
+    include_rejected: bool = False,
 ) -> dict[str, Any] | None:
-    """Read the latest valid JSON call record from calls/<job_id>.jsonl."""
+    """Read the latest valid accepted JSON call record from calls/<job_id>.jsonl."""
     log_path = bridge_server.call_log_path(state_dir, job_id)
     if not log_path.is_file():
         return None
@@ -594,10 +625,10 @@ def read_last_bridge_call(
                     continue
                 if not isinstance(rec, dict):
                     continue
-                if attempt is not None:
-                    rec_att = rec.get("attempt")
-                    if rec_att is not None and int(rec_att) != int(attempt):
-                        continue
+                if not _is_valid_bridge_call_record(
+                    rec, attempt=attempt, include_rejected=include_rejected
+                ):
+                    continue
                 last_rec = rec
     except OSError:
         return None
@@ -693,7 +724,14 @@ def read_active_commands_by_job(
 
 def _job_last_activity_epoch(job: dict[str, Any], state_dir: Path | str) -> float | None:
     jid = str(job.get("job_id") or "")
-    last_call = read_last_bridge_call(state_dir, jid) if jid else None
+    active_attempt = int(job.get("active_attempt", job.get("attempt", 0)) or 0)
+    last_call = (
+        read_last_bridge_call(
+            state_dir, jid, attempt=active_attempt if active_attempt > 0 else None
+        )
+        if jid
+        else None
+    )
     candidates: list[float] = []
     if last_call and isinstance(last_call.get("epoch"), (int, float)):
         candidates.append(float(last_call["epoch"]))
@@ -702,6 +740,35 @@ def _job_last_activity_epoch(job: dict[str, Any], state_dir: Path | str) -> floa
         if isinstance(val, (int, float)) and val > 0:
             candidates.append(float(val))
     return max(candidates) if candidates else None
+
+
+def _has_dispatcher_pid(job: dict[str, Any]) -> bool:
+    dpid = job.get("dispatcher_pid")
+    return isinstance(dpid, int) and not isinstance(dpid, bool) and dpid > 0
+
+
+def _is_orphaned_queued_job(
+    job: dict[str, Any],
+    *,
+    now: float | None = None,
+    pid_alive_fn: Callable[[int], bool] | None = None,
+) -> str | None:
+    """Detect a `queued` job ONLY when it records a valid `dispatcher_pid` whose process has exited.
+
+    Legacy `queued` jobs lacking `dispatcher_pid` have no ownership proof and must never be
+    mutated to terminal `failed`/`timeout` on disk based on age.
+    """
+    _ = now
+    if str(job.get("status") or "").lower() != "queued":
+        return None
+    dpid = job.get("dispatcher_pid")
+    if isinstance(dpid, int) and not isinstance(dpid, bool) and dpid > 0:
+        if dpid == os.getpid():
+            return None
+        alive_checker = pid_alive_fn or _is_pid_alive
+        if not alive_checker(dpid):
+            return "orphaned_queued_dispatcher_dead"
+    return None
 
 
 def count_active_jobs_by_account(
@@ -718,6 +785,8 @@ def count_active_jobs_by_account(
         if status not in POLLABLE_JOB_STATUSES:
             continue
         if read_verified_done(job) is not None:
+            continue
+        if status == "queued" and _is_orphaned_queued_job(job, now=now) is not None:
             continue
         jid = str(job.get("job_id") or "")
         # Stale abandoned jobs older than stale_reap_sec with 0 active commands no longer pollute balance.
@@ -1587,6 +1656,61 @@ def _upload_attachments(
         )
 
 
+def resolve_default_timeout_sec(
+    model: str | None,
+    mode: str | None = None,
+) -> int:
+    """Resolve model/mode-aware default timeout in seconds.
+
+    - neon (or unspecified): 900s (15 min)
+    - carbon + coding: 3600s (60 min)
+    - carbon + review/content/other: 1800s (30 min)
+    """
+    norm_model = str(model or "neon").strip().lower()
+    norm_mode = str(mode or "").strip().lower()
+    if norm_model == "carbon":
+        if norm_mode == "coding":
+            return DEFAULT_CARBON_CODING_TIMEOUT_SEC
+        return DEFAULT_CARBON_REVIEW_TIMEOUT_SEC
+    return DEFAULT_NEON_TIMEOUT_SEC
+
+
+def _parse_timeout_sec(
+    raw: Any,
+    *,
+    field_name: str = "timeout_sec",
+    job_id: str | None = None,
+) -> int | float | None:
+    """Validate an optional non-negative finite timeout value (rejects bool/NaN/inf/negative)."""
+    if raw is None:
+        return None
+    prefix = f"Job {job_id}: " if job_id else ""
+    if isinstance(raw, bool):
+        raise ValueError(f"{prefix}invalid {field_name} {raw!r}; expected non-negative number")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{prefix}invalid {field_name} {raw!r}; expected non-negative number"
+        ) from exc
+    if not math.isfinite(val) or val < 0:
+        raise ValueError(f"{prefix}invalid {field_name} {raw!r}; expected finite number >= 0")
+    return int(val) if val.is_integer() else val
+
+
+def _resolve_job_timeout_sec(job: dict[str, Any]) -> float:
+    """Return effective per-job timeout in seconds from job record or model/mode default."""
+    raw = job.get("timeout_sec")
+    if raw is not None and not isinstance(raw, bool):
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val >= 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    return float(resolve_default_timeout_sec(job.get("model"), job.get("mode")))
+
+
 def _reserve_job_attempt(
     state_dir: Path,
     job_id: str,
@@ -1611,33 +1735,40 @@ def _reserve_job_attempt(
             return False, latest, 0
 
         now_pre = now_fn()
+        cur_attempt = int(latest.get("active_attempt", latest.get("attempt", 0)) or 0)
+        if expected_attempt is not None:
+            if cur_attempt != int(expected_attempt):
+                return False, latest, 0
+            if str(latest.get("backend") or "bridge").lower() != "bridge":
+                return False, latest, 0
+            calls_now = count_bridge_calls(state_dir, job_id, attempt=cur_attempt)
+            active_cmds_now = read_active_commands_by_job(state_dir, now_fn=now_fn)
+            if calls_now > int(latest.get("baseline_calls", 0)) or active_cmds_now.get(job_id, 0) > 0:
+                if cur_status != "running":
+                    latest["status"] = "running"
+                    save_job_record(state_dir, latest)
+                return False, latest, 0
+            if max_retries is not None and cur_attempt > max(0, int(max_retries)):
+                return False, latest, 0
+
         eff_deadline = deadline_at if deadline_at is not None else latest.get("deadline_at")
-        if (timeout_sec is not None and float(timeout_sec) <= 0) or (
-            eff_deadline is not None and now_pre >= float(eff_deadline)
-        ):
+        eff_timeout_sec = timeout_sec if timeout_sec is not None else latest.get("timeout_sec")
+        if (
+            eff_timeout_sec is not None
+            and not isinstance(eff_timeout_sec, bool)
+            and float(eff_timeout_sec) <= 0
+        ) or (eff_deadline is not None and now_pre >= float(eff_deadline)):
+            if expected_attempt is not None:
+                # Retry expired before firing: abort retry without bypassing wait_for_jobs's active-grace check.
+                return False, latest, 0
             latest["status"] = "timeout"
             latest["finished_at"] = round(now_pre, 3)
             save_job_record(state_dir, latest)
             return False, latest, 0
 
-        cur_attempt = int(latest.get("active_attempt", latest.get("attempt", 0)) or 0)
-        if expected_attempt is not None:
-            if cur_attempt != int(expected_attempt):
-                return False, latest, 0
-            if max_retries is not None and cur_attempt > max(0, int(max_retries)):
-                return False, latest, 0
-            if str(latest.get("backend") or "bridge").lower() != "bridge":
-                return False, latest, 0
-            calls_now = count_bridge_calls(state_dir, job_id, attempt=cur_attempt)
-            if calls_now > int(latest.get("baseline_calls", 0)):
-                if cur_status != "running":
-                    latest["status"] = "running"
-                    save_job_record(state_dir, latest)
-                return False, latest, 0
-
         next_attempt = cur_attempt + 1
         history = list(latest.get("history") or [])
-        if latest.get("chat_url"):
+        if latest.get("chat_url") or latest.get("dispatched_at"):
             history.append(
                 {
                     "attempt": cur_attempt,
@@ -1647,11 +1778,22 @@ def _reserve_job_attempt(
             )
         latest["status"] = "queued"
         latest["chat_url"] = None
+        latest["dispatched_at"] = None
+        latest["dispatcher_pid"] = os.getpid()
         latest["active_attempt"] = next_attempt
         latest["attempt"] = next_attempt
         latest["attempts"] = next_attempt
         latest["account"] = account
         latest["history"] = history
+        for stale_key in (
+            "last_rescue_check_at",
+            "last_rescue_reason",
+            "last_rescue_at",
+            "grace_started_at",
+            "grace_reason",
+            "deadline_probe_deferred_reason",
+        ):
+            latest.pop(stale_key, None)
         if eff_deadline is not None:
             latest["deadline_at"] = round(float(eff_deadline), 3)
         save_job_record(state_dir, latest)
@@ -1709,13 +1851,17 @@ def fire_account_batch(
     try:
         for job in jobs:
             jid = job["job_id"]
+            item_retry_deadline = job.get("_retry_deadline_at")
+            job_deadline_override = (
+                item_retry_deadline if item_retry_deadline is not None else deadline_at
+            )
             # Reserve attempt under job_<id>.lock BEFORE acquiring UI/AccountLock (never invert lock order).
             should_fire, latest, baseline_calls = _reserve_job_attempt(
                 state_dir,
                 jid,
                 account,
                 now_fn=now_fn,
-                deadline_at=deadline_at,
+                deadline_at=job_deadline_override,
                 timeout_sec=timeout_sec,
                 expected_attempt=job.get("_retry_expected_attempt"),
                 max_retries=job.get("_retry_max_retries"),
@@ -1735,7 +1881,9 @@ def fire_account_batch(
             base_url = base_url_for_account(account, job_driver)
 
             t0 = now_fn()
-            eff_deadline = deadline_at if deadline_at is not None else latest.get("deadline_at")
+            eff_deadline = (
+                job_deadline_override if job_deadline_override is not None else latest.get("deadline_at")
+            )
             eff_lock_timeout = float(lock_timeout_sec)
             if eff_deadline is not None:
                 rem_lock = float(eff_deadline) - t0
@@ -1765,9 +1913,14 @@ def fire_account_batch(
                         if str(pre_rec.get("status") or "").lower() in TERMINAL_JOB_STATUSES:
                             results.append(pre_rec)
                             continue
-                        if (timeout_sec is not None and float(timeout_sec) <= 0) or (
-                            eff_deadline is not None and now_locked >= float(eff_deadline)
-                        ):
+                        pre_timeout_sec = (
+                            timeout_sec if timeout_sec is not None else pre_rec.get("timeout_sec")
+                        )
+                        if (
+                            pre_timeout_sec is not None
+                            and not isinstance(pre_timeout_sec, bool)
+                            and float(pre_timeout_sec) <= 0
+                        ) or (eff_deadline is not None and now_locked >= float(eff_deadline)):
                             pre_rec["status"] = "timeout"
                             pre_rec["finished_at"] = round(now_locked, 3)
                             save_job_record(state_dir, pre_rec)
@@ -1834,7 +1987,14 @@ def fire_account_batch(
                             if str(cur_rec.get("status") or "").lower() in TERMINAL_JOB_STATUSES:
                                 results.append(cur_rec)
                                 continue
-                            if (timeout_sec is not None and float(timeout_sec) <= 0) or (
+                            cur_timeout_sec = (
+                                timeout_sec if timeout_sec is not None else cur_rec.get("timeout_sec")
+                            )
+                            if (
+                                cur_timeout_sec is not None
+                                and not isinstance(cur_timeout_sec, bool)
+                                and float(cur_timeout_sec) <= 0
+                            ) or (
                                 eff_deadline is not None and now_before_send >= float(eff_deadline)
                             ):
                                 cur_rec["status"] = "timeout"
@@ -1883,6 +2043,22 @@ def fire_account_batch(
                                 else:
                                     updated["status"] = "uncertain"
                                     updated["send_uncertain"] = True
+                            per_job_timeout = _resolve_job_timeout_sec(updated)
+                            updated.setdefault(
+                                "timeout_sec",
+                                int(per_job_timeout)
+                                if float(per_job_timeout).is_integer()
+                                else per_job_timeout,
+                            )
+                            preserve_deadline = job_deadline_override is not None and (
+                                deadline_at is not None
+                                or bool(job.get("_retry_preserve_deadline"))
+                            )
+                            final_deadline_at = (
+                                round(float(job_deadline_override), 3)
+                                if preserve_deadline
+                                else round(now_sent + per_job_timeout, 3)
+                            )
                             updated.update(
                                 {
                                     "account": account,
@@ -1890,6 +2066,7 @@ def fire_account_batch(
                                     "chat_url": chat_url,
                                     "fire_sec": fire_sec,
                                     "dispatched_at": round(now_sent, 3),
+                                    "deadline_at": final_deadline_at,
                                     "baseline_calls": baseline_calls,
                                 }
                             )
@@ -1939,6 +2116,16 @@ def fire_account_batch(
                             cur_rec["send_uncertain"] = True
                             cur_rec["error"] = safe_err
                             cur_rec["dispatched_at"] = round(now_err, 3)
+                            per_job_timeout = _resolve_job_timeout_sec(cur_rec)
+                            preserve_deadline = job_deadline_override is not None and (
+                                deadline_at is not None
+                                or bool(job.get("_retry_preserve_deadline"))
+                            )
+                            cur_rec["deadline_at"] = (
+                                round(float(job_deadline_override), 3)
+                                if preserve_deadline
+                                else round(now_err + per_job_timeout, 3)
+                            )
                         else:
                             cur_rec["status"] = "failed"
                             cur_rec["error"] = safe_err
@@ -2035,7 +2222,7 @@ def should_retry_zero_call(
     uncertain sends (whose server-side acceptance is unconfirmed).
     """
     status = str(job.get("status") or "").lower()
-    if status not in ACTIVE_JOB_STATUSES:
+    if status == "queued" or status not in ACTIVE_JOB_STATUSES:
         return False
     backend = str(job.get("backend") or "bridge").lower()
     if backend != "bridge":
@@ -2484,6 +2671,14 @@ def _has_last_turn_completion_stop(turn_text: str) -> bool:
     return bool(STOPPED_TURN_CLOSING_LINE_RE.match(lines[-1]))
 
 
+def _has_trailing_thinking_status_line(turn_text: str) -> bool:
+    """Return True ONLY when the final meaningful line is a standalone thinking/generating status indicator."""
+    lines = _extract_meaningful_turn_lines(turn_text or "")
+    if not lines:
+        return False
+    return bool(THINKING_STATUS_LINE_RE.match(lines[-1]))
+
+
 def _normalize_bridge_tool_name(raw: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_\-\s]", "", str(raw or "")).strip().lower()
     return re.sub(r"[\s\-]+", "_", cleaned)
@@ -2870,18 +3065,30 @@ def _pre_action_recheck(
 
 
 def _is_rescue_eligible_status(
-    job: dict[str, Any], state_dir: Path | str
+    job: dict[str, Any],
+    state_dir: Path | str,
+    *,
+    allow_dc_liveness_probe: bool = False,
 ) -> tuple[bool, bool]:
-    """Return `(eligible, approval_only)` for rescue inspection.
+    """Return `(eligible, approval_only)` for rescue/liveness inspection.
 
     `running` bridge jobs get full 4-branch rescue; `dispatched` bridge jobs with a valid
-    `chat_url` and 0 calls on the active attempt get approval-dialog-only rescue so a
-    first-call `claim_job` permission card can be unblocked without nudging or reaping.
+    `chat_url` and 0 calls on the active attempt get approval-dialog + read-only generating
+    liveness checks without nudging or reaping. When `allow_dc_liveness_probe=True`,
+    `dc` backend jobs with a valid `chat_url` are also eligible for read-only generating checks.
     """
     backend = str(job.get("backend") or "bridge").lower()
+    status = str(job.get("status") or "").lower()
+    if backend == "dc":
+        if not allow_dc_liveness_probe:
+            return False, False
+        if status in ("running", "dispatched"):
+            chat_url = str(job.get("chat_url") or "").strip()
+            if chat_url and CHAT_URL_RE.search(chat_url):
+                return True, True
+        return False, False
     if backend != "bridge":
         return False, False
-    status = str(job.get("status") or "").lower()
     if status == "running":
         return True, False
     if status == "dispatched":
@@ -2907,6 +3114,105 @@ def _rescue_priority_key(idle_age: float, job: dict[str, Any]) -> tuple[float, f
     )
 
 
+def _job_recent_bridge_call_age_sec(
+    job: dict[str, Any], state_dir: Path | str, *, now: float
+) -> tuple[float | None, dict[str, Any] | None]:
+    """Return age (sec) of the latest bridge call for the active attempt, or (None, None).
+
+    Unlike `_job_idle_age_sec`, never falls back to `dispatched_at` or prior attempts,
+    so a 0-call job or stale attempt call is never mistaken for active bridge tool traffic.
+    """
+    if str(job.get("backend") or "bridge").lower() != "bridge":
+        return None, None
+    jid = str(job.get("job_id") or "")
+    if not jid:
+        return None, None
+    active_attempt = int(job.get("active_attempt", job.get("attempt", 0)) or 0)
+    if active_attempt <= 0:
+        return None, None
+    last_call = read_last_bridge_call(state_dir, jid, attempt=active_attempt)
+    if not last_call:
+        return None, None
+    ep = last_call.get("epoch")
+    if not isinstance(ep, (int, float)) or isinstance(ep, bool):
+        return None, None
+    return max(0.0, float(now) - float(ep)), last_call
+
+
+def _check_job_active_grace_signal(
+    job: dict[str, Any],
+    state_dir: Path | str,
+    *,
+    now: float,
+    active_cmds: dict[str, int],
+    rescue_idle_sec: float,
+    probe_fresh_sec: float,
+    mem_probe: tuple[float, str, int] | tuple[float, str] | None = None,
+) -> str | None:
+    """Return an objective active-work grace reason if job is currently working, else None.
+
+    Checks three live signals:
+      1. In-flight bridge command (`active_cmds[jid] > 0`);
+      2. Recent accepted bridge tool call on active attempt (`< rescue_idle_sec`);
+      3. Fresh webpage confirmation (`still_generating` from active controls/DOM or newly
+         approved dialog, recorded within `probe_fresh_sec`, for the current attempt and not
+         predating current `dispatched_at`).
+    """
+    jid = str(job.get("job_id") or "")
+    if jid and active_cmds.get(jid, 0) > 0:
+        return "active_commands"
+
+    call_age, _ = _job_recent_bridge_call_age_sec(job, state_dir, now=now)
+    if call_age is not None and call_age < float(rescue_idle_sec):
+        return "recent_bridge_call"
+
+    if float(probe_fresh_sec) <= 0:
+        return None
+
+    cur_attempt = int(job.get("active_attempt", job.get("attempt", 1)) or 1)
+    raw_disp = job.get("dispatched_at")
+    disp_ts = (
+        float(raw_disp)
+        if isinstance(raw_disp, (int, float)) and not isinstance(raw_disp, bool) and raw_disp > 0
+        else 0.0
+    )
+    raw_disk_ts = job.get("last_rescue_check_at")
+    disk_ts = (
+        float(raw_disk_ts)
+        if isinstance(raw_disk_ts, (int, float))
+        and not isinstance(raw_disk_ts, bool)
+        and raw_disk_ts > 0
+        else 0.0
+    )
+    disk_reason = str(job.get("last_rescue_reason") or "").strip()
+
+    check_ts = disk_ts
+    reason_str = disk_reason
+    if mem_probe is not None:
+        if len(mem_probe) == 3:
+            mem_ts, mem_reason, mem_att = mem_probe
+            att_matches = int(mem_att) == cur_attempt
+        else:
+            mem_ts, mem_reason = mem_probe
+            att_matches = True
+        if att_matches and float(mem_ts) >= disk_ts:
+            check_ts = float(mem_ts)
+            reason_str = str(mem_reason or "").strip()
+
+    if check_ts <= 0:
+        return None
+    if disp_ts > 0 and check_ts < disp_ts:
+        return None
+    probe_age = float(now) - check_ts
+    if probe_age < -30.0 or probe_age >= float(probe_fresh_sec):
+        return None
+    if reason_str == "still_generating":
+        return "still_generating"
+    if reason_str == "approved" or reason_str.startswith("auto_approved"):
+        return "approved_dialog"
+    return None
+
+
 def _job_idle_age_sec(
     job: dict[str, Any], state_dir: Path | str, *, now: float
 ) -> tuple[float | None, dict[str, Any] | None]:
@@ -2915,8 +3221,6 @@ def _job_idle_age_sec(
     last_call = read_last_bridge_call(
         state_dir, jid, attempt=active_attempt if active_attempt > 0 else None
     )
-    if last_call is None:
-        last_call = read_last_bridge_call(state_dir, jid)
     dispatched_at = job.get("dispatched_at")
     disp_ts = (
         float(dispatched_at)
@@ -2989,6 +3293,10 @@ def _inspect_and_rescue_one_locked(
     now_fn: Callable[[], float],
     lock_timeout_sec: float = DEFAULT_BROWSER_UI_LOCK_TIMEOUT_SEC,
     skip_on_lock_busy: bool = False,
+    ignore_idle_threshold: bool = False,
+    deadline_probe: bool = False,
+    allow_stale_reap: bool = True,
+    expected_attempt: int | None = None,
 ) -> dict[str, Any]:
     """Inspect one idle running job's chat_url in a fresh tab, holding AccountLock (cdp) or BrowserUILock (orca)."""
     jid = job["job_id"]
@@ -2997,7 +3305,18 @@ def _inspect_and_rescue_one_locked(
 
     # Pre-check fresh state & active commands BEFORE acquiring UI/AccountLock (never hold job_lock here).
     fresh = load_job_record(state_dir, jid)
-    eligible_status, approval_only = _is_rescue_eligible_status(fresh, state_dir)
+    cur_att_pre = int(fresh.get("active_attempt", fresh.get("attempt", 1)) or 1)
+    if expected_attempt is not None and cur_att_pre != int(expected_attempt):
+        return {
+            "job_id": jid,
+            "action": "skipped_attempt_changed",
+            "expected_attempt": int(expected_attempt),
+            "actual_attempt": cur_att_pre,
+            "status": fresh.get("status"),
+        }
+    eligible_status, approval_only = _is_rescue_eligible_status(
+        fresh, state_dir, allow_dc_liveness_probe=deadline_probe
+    )
     if not eligible_status:
         return {"job_id": jid, "action": "skipped_not_running", "status": fresh.get("status")}
     fresh_status = str(fresh.get("status") or "running")
@@ -3019,8 +3338,17 @@ def _inspect_and_rescue_one_locked(
             "status": fresh_status,
         }
 
+    if deadline_probe:
+        recent_call_age, _ = _job_recent_bridge_call_age_sec(fresh, state_dir, now=now)
+        if recent_call_age is not None and recent_call_age < float(idle_sec):
+            return {
+                "job_id": jid,
+                "action": "skipped_not_idle",
+                "idle_age_sec": round(recent_call_age, 1),
+                "status": fresh_status,
+            }
     idle_age, _ = _job_idle_age_sec(fresh, state_dir, now=now)
-    if idle_age is None or idle_age < float(idle_sec):
+    if not ignore_idle_threshold and (idle_age is None or idle_age < float(idle_sec)):
         return {
             "job_id": jid,
             "action": "skipped_not_idle",
@@ -3055,7 +3383,18 @@ def _inspect_and_rescue_one_locked(
         # Re-verify state & active commands after acquiring UI/AccountLock, before opening any tab.
         now = now_fn()
         fresh = load_job_record(state_dir, jid)
-        eligible_status, approval_only = _is_rescue_eligible_status(fresh, state_dir)
+        cur_att_locked = int(fresh.get("active_attempt", fresh.get("attempt", 1)) or 1)
+        if expected_attempt is not None and cur_att_locked != int(expected_attempt):
+            return {
+                "job_id": jid,
+                "action": "skipped_attempt_changed",
+                "expected_attempt": int(expected_attempt),
+                "actual_attempt": cur_att_locked,
+                "status": fresh.get("status"),
+            }
+        eligible_status, approval_only = _is_rescue_eligible_status(
+            fresh, state_dir, allow_dc_liveness_probe=deadline_probe
+        )
         if not eligible_status:
             return {"job_id": jid, "action": "skipped_not_running", "status": fresh.get("status")}
         fresh_status = str(fresh.get("status") or "running")
@@ -3075,8 +3414,17 @@ def _inspect_and_rescue_one_locked(
                 "active_cmds_count": active_cmds[jid],
                 "status": fresh_status,
             }
+        if deadline_probe:
+            recent_call_age, _ = _job_recent_bridge_call_age_sec(fresh, state_dir, now=now)
+            if recent_call_age is not None and recent_call_age < float(idle_sec):
+                return {
+                    "job_id": jid,
+                    "action": "skipped_not_idle",
+                    "idle_age_sec": round(recent_call_age, 1),
+                    "status": fresh_status,
+                }
         idle_age, _ = _job_idle_age_sec(fresh, state_dir, now=now)
-        if idle_age is None or idle_age < float(idle_sec):
+        if not ignore_idle_threshold and (idle_age is None or idle_age < float(idle_sec)):
             return {
                 "job_id": jid,
                 "action": "skipped_not_idle",
@@ -3123,7 +3471,15 @@ def _inspect_and_rescue_one_locked(
         else:
             active_runner = run_orca
 
-        expected_attempt = int(fresh.get("active_attempt", fresh.get("attempt", 1)) or 1)
+        target_attempt = (
+            int(expected_attempt)
+            if expected_attempt is not None
+            else int(fresh.get("active_attempt", fresh.get("attempt", 1)) or 1)
+        )
+        is_dc_liveness = bool(
+            deadline_probe and str(fresh.get("backend") or "bridge").lower() == "dc"
+        )
+        tab_open_ts = round(now_fn(), 3)
         tab = active_runner(["tab", "create", "--url", target_chat_url, "--json"])
         page_id = tab["result"]["browserPageId"]
         try:
@@ -3142,6 +3498,7 @@ def _inspect_and_rescue_one_locked(
                     _find_enabled_allow_refs(interactive_snap)
                     or any(_find_enabled_tool_perm_refs(interactive_snap))
                     or find_ref(interactive_snap, STOP_GENERATING_RE)
+                    or bool(dom_generating_polled)
                     or (platform_err_text and HARD_ERROR_TEXT_RE.search(platform_err_text))
                     or (
                         find_ref(interactive_snap, PROMPT_TEXTBOX_RE)
@@ -3159,8 +3516,9 @@ def _inspect_and_rescue_one_locked(
                     sleep_fn(poll_step)
 
             now = now_fn()
-            # Re-check DONE.json right after page render.
-            if read_verified_done(load_job_record(state_dir, jid)) is not None:
+            # Re-check DONE.json & attempt right after page render.
+            after_render = load_job_record(state_dir, jid)
+            if read_verified_done(after_render) is not None:
                 with bridge_server.job_lock(state_dir, jid):
                     cur = load_job_record(state_dir, jid)
                     if read_verified_done(cur) is not None:
@@ -3168,20 +3526,70 @@ def _inspect_and_rescue_one_locked(
                         cur.setdefault("finished_at", round(now, 3))
                         save_job_record(state_dir, cur)
                 return {"job_id": jid, "action": "already_done", "status": "done"}
+            cur_att_render = int(after_render.get("active_attempt", after_render.get("attempt", 1)) or 1)
+            if cur_att_render != target_attempt:
+                return {
+                    "job_id": jid,
+                    "action": "skipped_attempt_changed",
+                    "expected_attempt": target_attempt,
+                    "actual_attempt": cur_att_render,
+                    "status": after_render.get("status"),
+                }
+
+            def _save_check_reason_if_same_attempt(reason_val: str) -> bool:
+                with bridge_server.job_lock(state_dir, jid):
+                    cur = load_job_record(state_dir, jid)
+                    cur_att = int(cur.get("active_attempt", cur.get("attempt", 1)) or 1)
+                    if cur_att != target_attempt:
+                        return False
+                    if str(cur.get("status") or "").lower() in TERMINAL_JOB_STATUSES:
+                        return False
+                    cur["last_rescue_check_at"] = round(now, 3)
+                    cur["last_rescue_reason"] = reason_val
+                    cur.pop("deadline_probe_deferred_reason", None)
+                    save_job_record(state_dir, cur)
+                return True
 
             # Guard: verify active browser tab URL matches this job's exact chat_url before any action.
             actual_url = _eval_string_or_none(active_runner, page_id, "location.href")
             if not _chat_urls_match(target_chat_url, actual_url, driver=eff_driver, account=account_int):
-                with bridge_server.job_lock(state_dir, jid):
-                    cur = load_job_record(state_dir, jid)
-                    cur["last_rescue_check_at"] = round(now, 3)
-                    cur["last_rescue_reason"] = "url_mismatch"
-                    save_job_record(state_dir, cur)
+                _save_check_reason_if_same_attempt("url_mismatch")
                 return {
                     "job_id": jid,
                     "action": "url_mismatch",
                     "expected_url": target_chat_url,
                     "actual_url": actual_url,
+                    "status": fresh_status,
+                }
+
+            # DC deadline liveness probe: strictly read-only check of active generating controls/DOM
+            # (zero bridge approval clicks, zero nudges, zero stale reaps).
+            if is_dc_liveness:
+                stop_ref_dc = find_ref(interactive_snap, STOP_GENERATING_RE)
+                if dom_generating_polled is not None:
+                    dom_gen_dc = dom_generating_polled
+                else:
+                    dom_gen_dc = _eval_bool_or_none(active_runner, page_id, GENERATING_STATE_DOM_EXPR) is True
+                last_turn_dc = _inspect_last_assistant_turn_dom(active_runner, page_id)
+                dom_busy_dc = bool(
+                    isinstance(last_turn_dc, dict)
+                    and last_turn_dc.get("found")
+                    and last_turn_dc.get("busy")
+                )
+                if stop_ref_dc or dom_gen_dc or dom_busy_dc:
+                    if not _save_check_reason_if_same_attempt("still_generating"):
+                        return {
+                            "job_id": jid,
+                            "action": "skipped_attempt_changed",
+                            "expected_attempt": target_attempt,
+                            "status": fresh_status,
+                        }
+                    return {"job_id": jid, "action": "still_generating", "status": fresh_status}
+                _save_check_reason_if_same_attempt("dc_not_generating")
+                return {
+                    "job_id": jid,
+                    "action": "noop",
+                    "reason": "dc_not_generating",
                     "status": fresh_status,
                 }
 
@@ -3249,7 +3657,7 @@ def _inspect_and_rescue_one_locked(
                     ok_approve, reason, matched_tool = verify_tool_permission_dialog(card_text)
                 elif card_kind == "sensitive_review":
                     ok_approve, reason, matched_tool = verify_sensitive_approval_dialog(
-                        card_text, jid, expected_attempt=expected_attempt
+                        card_text, jid, expected_attempt=target_attempt
                     )
                 else:
                     return _block_approval(f"unknown_card_kind:{card_kind}")
@@ -3260,7 +3668,7 @@ def _inspect_and_rescue_one_locked(
                 abort_res = _pre_action_recheck(
                     state_dir,
                     jid,
-                    expected_attempt=expected_attempt,
+                    expected_attempt=target_attempt,
                     now_fn=now_fn,
                     allow_dispatched=approval_only,
                 )
@@ -3336,20 +3744,6 @@ def _inspect_and_rescue_one_locked(
                     "status": fresh_status,
                 }
 
-            # Dispatched (0-call) jobs ONLY unlock Card A/B permission dialogs; never nudge or reap them!
-            if approval_only:
-                with bridge_server.job_lock(state_dir, jid):
-                    cur = load_job_record(state_dir, jid)
-                    cur["last_rescue_check_at"] = round(now, 3)
-                    cur["last_rescue_reason"] = "dispatched_no_approval_dialog"
-                    save_job_record(state_dir, cur)
-                return {
-                    "job_id": jid,
-                    "action": "noop",
-                    "reason": "dispatched_no_approval_dialog",
-                    "status": fresh_status,
-                }
-
             # Inspect last assistant turn state via DOM (preferred) with fallback to page_text.
             last_turn_dom = _inspect_last_assistant_turn_dom(active_runner, page_id)
             dom_turn_found = bool(isinstance(last_turn_dom, dict) and last_turn_dom.get("found"))
@@ -3361,42 +3755,126 @@ def _inspect_and_rescue_one_locked(
             )
             last_turn_tail = last_turn_text[-1500:]
 
-            # Guard: pending human input / confirmation in page or last turn -> NEVER nudge!
-            has_human_confirm_signal = bool(
-                find_ref(interactive_snap, DENY_BUTTON_SNAP_RE)
-                or AWAITING_HUMAN_INPUT_RE.search(last_turn_tail)
-            )
-
-            # Branch 3: Cloud still thinking/generating -> do NOT intervene.
+            # Branch 3: Cloud still actively generating (strict active controls/DOM).
             stop_ref = find_ref(interactive_snap, STOP_GENERATING_RE)
             if dom_generating_polled is not None:
                 dom_generating = dom_generating_polled
             else:
                 dom_generating = _eval_bool_or_none(active_runner, page_id, GENERATING_STATE_DOM_EXPR) is True
-            has_thinking_text = bool(THINKING_TEXT_RE.search(last_turn_tail))
-            if stop_ref or dom_generating or dom_turn_busy or (
-                has_thinking_text and not has_human_confirm_signal
-            ):
-                with bridge_server.job_lock(state_dir, jid):
-                    cur = load_job_record(state_dir, jid)
-                    cur["last_rescue_check_at"] = round(now, 3)
-                    cur["last_rescue_reason"] = "still_generating"
-                    save_job_record(state_dir, cur)
+            dom_active_generating = bool(stop_ref or dom_generating or dom_turn_busy)
+
+            # Dispatched (0-call) jobs ONLY unlock Card A/B permission dialogs or confirm live
+            # generating state; never nudge or stale-reap them!
+            if approval_only:
+                if dom_active_generating:
+                    if not _save_check_reason_if_same_attempt("still_generating"):
+                        return {
+                            "job_id": jid,
+                            "action": "skipped_attempt_changed",
+                            "expected_attempt": target_attempt,
+                            "status": fresh_status,
+                        }
+                    return {"job_id": jid, "action": "still_generating", "status": fresh_status}
+                _save_check_reason_if_same_attempt("dispatched_no_approval_dialog")
+                return {
+                    "job_id": jid,
+                    "action": "noop",
+                    "reason": "dispatched_no_approval_dialog",
+                    "status": fresh_status,
+                }
+
+            # Guard: pending human input / confirmation in page or last turn -> NEVER nudge!
+            has_human_confirm_signal = bool(
+                find_ref(interactive_snap, DENY_BUTTON_SNAP_RE)
+                or AWAITING_HUMAN_INPUT_RE.search(last_turn_tail)
+            )
+            has_thinking_text = _has_trailing_thinking_status_line(last_turn_text)
+            if dom_active_generating:
+                if not _save_check_reason_if_same_attempt("still_generating"):
+                    return {
+                        "job_id": jid,
+                        "action": "skipped_attempt_changed",
+                        "expected_attempt": target_attempt,
+                        "status": fresh_status,
+                    }
+                return {"job_id": jid, "action": "still_generating", "status": "running"}
+            if (not deadline_probe) and has_thinking_text and not has_human_confirm_signal:
+                if not _save_check_reason_if_same_attempt("still_generating_text"):
+                    return {
+                        "job_id": jid,
+                        "action": "skipped_attempt_changed",
+                        "expected_attempt": target_attempt,
+                        "status": fresh_status,
+                    }
                 return {"job_id": jid, "action": "still_generating", "status": "running"}
 
             # Branch 4a: Explicit unrecoverable platform error widget ONLY (never match conversation body prose!).
             if platform_err_text and HARD_ERROR_TEXT_RE.search(platform_err_text):
+                reap_abort: dict[str, Any] | None = None
                 with bridge_server.job_lock(state_dir, jid):
                     cur = load_job_record(state_dir, jid)
-                    if (
-                        str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES
-                        and read_verified_done(cur) is None
-                    ):
-                        cur["status"] = "timeout"
-                        cur["finished_at"] = round(now, 3)
-                        cur["last_rescue_check_at"] = round(now, 3)
-                        cur["last_rescue_reason"] = "hard_error_or_rate_limit"
+                    now_lock = now_fn()
+                    cur_att = int(cur.get("active_attempt", cur.get("attempt", 1)) or 1)
+                    if cur_att != target_attempt:
+                        reap_abort = {
+                            "job_id": jid,
+                            "action": "skipped_attempt_changed",
+                            "expected_attempt": target_attempt,
+                            "actual_attempt": cur_att,
+                            "status": cur.get("status"),
+                        }
+                    elif read_verified_done(cur) is not None:
+                        cur["status"] = "done"
+                        cur.setdefault("finished_at", round(now_lock, 3))
                         save_job_record(state_dir, cur)
+                        reap_abort = {"job_id": jid, "action": "already_done", "status": "done"}
+                    elif str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
+                        lock_active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn)
+                        lock_call_age, lock_last_call = _job_recent_bridge_call_age_sec(
+                            cur, state_dir, now=now_lock
+                        )
+                        if lock_active_cmds.get(jid, 0) > 0:
+                            reap_abort = {
+                                "job_id": jid,
+                                "action": "skipped_active_commands",
+                                "active_cmds_count": lock_active_cmds[jid],
+                                "status": str(cur.get("status") or fresh_status),
+                            }
+                        elif (
+                            (lock_call_age is not None and lock_call_age < float(idle_sec))
+                            or (
+                                lock_last_call is not None
+                                and isinstance(lock_last_call.get("epoch"), (int, float))
+                                and float(lock_last_call["epoch"]) >= tab_open_ts
+                            )
+                        ):
+                            reap_abort = {
+                                "job_id": jid,
+                                "action": "skipped_not_idle",
+                                "idle_age_sec": round(lock_call_age, 1)
+                                if lock_call_age is not None
+                                else None,
+                                "status": str(cur.get("status") or fresh_status),
+                            }
+                        elif deadline_probe:
+                            cur["last_rescue_check_at"] = round(now_lock, 3)
+                            cur["last_rescue_reason"] = "hard_error_or_rate_limit"
+                            save_job_record(state_dir, cur)
+                            reap_abort = {
+                                "job_id": jid,
+                                "action": "noop",
+                                "reason": "hard_error_or_rate_limit",
+                                "status": str(cur.get("status") or fresh_status),
+                            }
+                        else:
+                            cur["status"] = "timeout"
+                            cur["finished_at"] = round(now_lock, 3)
+                            cur["last_rescue_check_at"] = round(now_lock, 3)
+                            cur["last_rescue_reason"] = "hard_error_or_rate_limit"
+                            cur.pop("deadline_probe_deferred_reason", None)
+                            save_job_record(state_dir, cur)
+                if reap_abort is not None:
+                    return reap_abort
                 return {
                     "job_id": jid,
                     "action": "reaped_timeout",
@@ -3416,23 +3894,19 @@ def _inspect_and_rescue_one_locked(
             )
             if box_ref and has_stopped_evidence and nudges < max(0, int(max_nudges)):
                 if last_nudge_at > 0 and (now - last_nudge_at) < float(idle_sec):
-                    with bridge_server.job_lock(state_dir, jid):
-                        cur = load_job_record(state_dir, jid)
-                        cur["last_rescue_check_at"] = round(now, 3)
-                        cur["last_rescue_reason"] = "nudge_cooldown"
-                        save_job_record(state_dir, cur)
+                    _save_check_reason_if_same_attempt("nudge_cooldown")
                     return {"job_id": jid, "action": "nudge_cooldown", "status": "running"}
 
                 # Pre-action fresh recheck right before filling/sending nudge.
                 abort_res = _pre_action_recheck(
-                    state_dir, jid, expected_attempt=expected_attempt, now_fn=now_fn
+                    state_dir, jid, expected_attempt=target_attempt, now_fn=now_fn
                 )
                 if abort_res is not None:
                     return abort_res
 
                 nudge_text = (
                     f"请继续完成剩余步骤；长命令请先 write_file 写脚本再运行，"
-                    f"全部验收通过后请立即调用 submit_done（job_id={jid}, attempt={expected_attempt}）正式交卷。"
+                    f"全部验收通过后请立即调用 submit_done（job_id={jid}, attempt={target_attempt}）正式交卷。"
                 )
                 fill_res = active_runner(
                     ["fill", "--page", page_id, "--element", box_ref, "--value-stdin", "--json"],
@@ -3446,7 +3920,7 @@ def _inspect_and_rescue_one_locked(
                 if send_ref:
                     # Final fresh recheck right before clicking Send.
                     abort_send = _pre_action_recheck(
-                        state_dir, jid, expected_attempt=expected_attempt, now_fn=now_fn
+                        state_dir, jid, expected_attempt=target_attempt, now_fn=now_fn
                     )
                     if abort_send is not None:
                         return abort_send
@@ -3468,20 +3942,69 @@ def _inspect_and_rescue_one_locked(
                         "status": "running",
                     }
 
-            # Branch 4b: Nudges exhausted or stuck beyond stale_reap_sec -> mark timeout to release account load.
-            if idle_age >= float(stale_reap_sec):
+            # Branch 4b: Nudges exhausted or stuck beyond stale_reap_sec -> re-verify live activity
+            # inside job_lock before marking timeout so mid-render bridge calls are never killed!
+            if (
+                allow_stale_reap
+                and not deadline_probe
+                and idle_age is not None
+                and idle_age >= float(stale_reap_sec)
+            ):
+                stale_abort: dict[str, Any] | None = None
                 reason = f"stale_reaped_idle_{int(idle_age)}s_nudges_{nudges}"
                 with bridge_server.job_lock(state_dir, jid):
                     cur = load_job_record(state_dir, jid)
-                    if (
-                        str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES
-                        and read_verified_done(cur) is None
-                    ):
-                        cur["status"] = "timeout"
-                        cur["finished_at"] = round(now, 3)
-                        cur["last_rescue_check_at"] = round(now, 3)
-                        cur["last_rescue_reason"] = reason
+                    now_lock = now_fn()
+                    cur_att = int(cur.get("active_attempt", cur.get("attempt", 1)) or 1)
+                    if cur_att != target_attempt:
+                        stale_abort = {
+                            "job_id": jid,
+                            "action": "skipped_attempt_changed",
+                            "expected_attempt": target_attempt,
+                            "actual_attempt": cur_att,
+                            "status": cur.get("status"),
+                        }
+                    elif read_verified_done(cur) is not None:
+                        cur["status"] = "done"
+                        cur.setdefault("finished_at", round(now_lock, 3))
                         save_job_record(state_dir, cur)
+                        stale_abort = {"job_id": jid, "action": "already_done", "status": "done"}
+                    elif str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
+                        lock_active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn)
+                        fresh_idle_age, _ = _job_idle_age_sec(cur, state_dir, now=now_lock)
+                        fresh_call_age, _ = _job_recent_bridge_call_age_sec(
+                            cur, state_dir, now=now_lock
+                        )
+                        if lock_active_cmds.get(jid, 0) > 0:
+                            stale_abort = {
+                                "job_id": jid,
+                                "action": "skipped_active_commands",
+                                "active_cmds_count": lock_active_cmds[jid],
+                                "status": str(cur.get("status") or fresh_status),
+                            }
+                        elif (
+                            fresh_idle_age is None
+                            or fresh_idle_age < float(stale_reap_sec)
+                            or (fresh_call_age is not None and fresh_call_age < float(idle_sec))
+                        ):
+                            stale_abort = {
+                                "job_id": jid,
+                                "action": "skipped_not_idle",
+                                "idle_age_sec": round(fresh_idle_age, 1)
+                                if fresh_idle_age is not None
+                                else None,
+                                "status": str(cur.get("status") or fresh_status),
+                            }
+                        else:
+                            reason = f"stale_reaped_idle_{int(fresh_idle_age)}s_nudges_{nudges}"
+                            cur["status"] = "timeout"
+                            cur["finished_at"] = round(now_lock, 3)
+                            cur["last_rescue_check_at"] = round(now_lock, 3)
+                            cur["last_rescue_reason"] = reason
+                            cur.pop("deadline_probe_deferred_reason", None)
+                            save_job_record(state_dir, cur)
+                if stale_abort is not None:
+                    return stale_abort
                 return {
                     "job_id": jid,
                     "action": "reaped_timeout",
@@ -3497,11 +4020,7 @@ def _inspect_and_rescue_one_locked(
                 noop_reason = "no_stopped_turn_evidence"
             else:
                 noop_reason = "no_actionable_state"
-            with bridge_server.job_lock(state_dir, jid):
-                cur = load_job_record(state_dir, jid)
-                cur["last_rescue_check_at"] = round(now, 3)
-                cur["last_rescue_reason"] = noop_reason
-                save_job_record(state_dir, cur)
+            _save_check_reason_if_same_attempt(noop_reason)
             return {"job_id": jid, "action": "noop", "reason": noop_reason, "status": "running"}
         finally:
             try:
@@ -3528,6 +4047,10 @@ def rescue_jobs(
     lock_timeout_sec: float | None = None,
     max_jobs: int | None = None,
     skip_on_lock_busy: bool = False,
+    ignore_idle_threshold: bool = False,
+    deadline_probe: bool = False,
+    allow_stale_reap: bool = True,
+    expected_attempts: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Run 4-branch anti-hang rescue across idle running/dispatched bridge jobs.
 
@@ -3565,7 +4088,9 @@ def rescue_jobs(
     for job in all_targets:
         jid = job["job_id"]
         status = str(job.get("status") or "").lower()
-        eligible_status, _approval_only = _is_rescue_eligible_status(job, state_dir)
+        eligible_status, _approval_only = _is_rescue_eligible_status(
+            job, state_dir, allow_dc_liveness_probe=deadline_probe
+        )
         if not eligible_status:
             if job_ids is not None:
                 actions.append({"job_id": jid, "action": "skipped_not_running", "status": status})
@@ -3591,7 +4116,7 @@ def rescue_jobs(
                 )
             continue
         idle_age, _ = _job_idle_age_sec(job, state_dir, now=now)
-        if idle_age is None or idle_age < float(idle_sec):
+        if not ignore_idle_threshold and (idle_age is None or idle_age < float(idle_sec)):
             if job_ids is not None:
                 actions.append(
                     {
@@ -3610,7 +4135,7 @@ def rescue_jobs(
             if job_ids is not None:
                 actions.append({"job_id": jid, "action": "skipped_no_chat_url", "status": status})
             continue
-        eligible.append((idle_age, job))
+        eligible.append((idle_age if idle_age is not None else 0.0, job))
 
     eligible.sort(key=lambda pair: _rescue_priority_key(pair[0], pair[1]))
     if eff_driver != "cdp" and max_jobs is not None:
@@ -3648,6 +4173,14 @@ def rescue_jobs(
                 now_fn=now_fn,
                 lock_timeout_sec=timeout_arg,
                 skip_on_lock_busy=skip_busy_arg,
+                ignore_idle_threshold=ignore_idle_threshold,
+                deadline_probe=deadline_probe,
+                allow_stale_reap=allow_stale_reap,
+                expected_attempt=(
+                    expected_attempts.get(job_rec["job_id"])
+                    if expected_attempts is not None
+                    else None
+                ),
             )
         except Exception as exc:
             err_msg = cdp_driver.redact_urls_in_text(str(exc))
@@ -3656,10 +4189,19 @@ def rescue_jobs(
             )
             if not is_ui_lock_timeout:
                 err_now = now_fn()
+                exp_att = (
+                    expected_attempts.get(job_rec["job_id"])
+                    if expected_attempts is not None
+                    else None
+                )
                 try:
                     with bridge_server.job_lock(state_dir, job_rec["job_id"]):
                         cur = load_job_record(state_dir, job_rec["job_id"])
-                        if str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
+                        cur_att = int(cur.get("active_attempt", cur.get("attempt", 1)) or 1)
+                        if (
+                            (exp_att is None or cur_att == int(exp_att))
+                            and str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES
+                        ):
                             cur["last_rescue_check_at"] = round(err_now, 3)
                             cur["last_rescue_reason"] = f"error:{err_msg[:160]}"
                             save_job_record(state_dir, cur)
@@ -3768,7 +4310,7 @@ def wait_for_jobs(
     job_ids: list[str],
     cfg: dict[str, Any],
     *,
-    timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+    timeout_sec: float | None = None,
     retries: int = DEFAULT_RETRIES,
     watchdog_sec: float = DEFAULT_WATCHDOG_SEC,
     poll_sec: float = DEFAULT_POLL_SEC,
@@ -3783,23 +4325,148 @@ def wait_for_jobs(
     rescue_fn: Callable[..., dict[str, Any]] | None = None,
     now_fn: Callable[[], float] = time.time,
     sleep_fn: Callable[[float], None] = time.sleep,
+    pid_alive_fn: Callable[[int], bool] | None = None,
 ) -> dict[str, Any]:
-    """Poll jobs until verified DONE.json (all or --any) or timeout, with 35s retry and auto-rescue."""
+    """Poll jobs until verified DONE.json (all or --any) or per-job timeout with active-work grace.
+
+    Timing semantics:
+      - When `timeout_sec` is None (default for `run`, `batch`, and `wait` without `--timeout`),
+        each job is timed independently from its own `dispatched_at + job["timeout_sec"]`
+        (falling back to model/mode default: neon=900s, carbon/review|content=1800s,
+        carbon/coding=3600s); `queued` jobs do not start ticking until dispatched (unless their
+        dispatcher process has exited / orphaned).
+      - When `timeout_sec` is explicitly > 0 (e.g., `wait --timeout <N>`), already-dispatched
+        jobs are anchored at `t_start + timeout_sec` so reattaching to an old running job never
+        causes an instant 0-second kill or stale reap, while newly dispatched jobs start from
+        `dispatched_at`.
+      - When `timeout_sec` is explicitly 0, immediate timeout check applies without grace.
+      - Negative / NaN / inf `timeout_sec` raises `ValueError` (matching `run`/`batch`).
+
+    Active-work grace:
+      Before sealing an expired job as `timeout`, verifies live activity (in-flight bridge
+      commands, recent accepted bridge tool call on active attempt within `rescue_idle_sec`, or
+      fresh active-control/DOM webpage `still_generating` / unlocked approval dialog — probing
+      live if stale and `auto_rescue` is enabled, including `dispatched` 0-call and `dc` jobs).
+      Lock-busy or unexecuted probes defer safely to the next poll without sealing `timeout`.
+    """
     state_dir = Path(cfg["state_dir"])
+    parsed_timeout = _parse_timeout_sec(timeout_sec, field_name="timeout_sec")
     jobs_map: dict[str, dict[str, Any]] = {
         jid: load_job_record(state_dir, jid) for jid in job_ids
     }
     t_start = now_fn()
-    deadline = t_start + float(timeout_sec)
+    explicit_timeout_mode = parsed_timeout is not None
+    explicit_timeout_val = float(parsed_timeout) if explicit_timeout_mode else None
+    immediate_timeout = explicit_timeout_mode and float(parsed_timeout) <= 0
     rescue_cooldown = min(120.0, max(15.0, float(rescue_idle_sec) * 0.6))
+    probe_fresh_sec = (
+        min(float(rescue_idle_sec), rescue_cooldown) if float(rescue_idle_sec) > 0 else 0.0
+    )
+    explicit_anchor: dict[str, float] = {}
+    mem_probes: dict[str, tuple[float, str, int]] = {}
+
+    def _effective_job_deadline(job_rec: dict[str, Any], jid: str) -> tuple[float | None, bool]:
+        if immediate_timeout:
+            return t_start, True
+        st = str(job_rec.get("status") or "").lower()
+        raw_disp = job_rec.get("dispatched_at")
+        disp_ts = (
+            float(raw_disp)
+            if isinstance(raw_disp, (int, float))
+            and not isinstance(raw_disp, bool)
+            and raw_disp > 0
+            else 0.0
+        )
+        if explicit_timeout_mode:
+            assert explicit_timeout_val is not None
+            if st == "queued" or disp_ts <= 0:
+                return t_start + explicit_timeout_val, False
+            if jid not in explicit_anchor:
+                explicit_anchor[jid] = max(disp_ts, t_start)
+            return explicit_anchor[jid] + explicit_timeout_val, False
+
+        per_job_timeout = _resolve_job_timeout_sec(job_rec)
+        if per_job_timeout <= 0:
+            return t_start, True
+        if st == "queued":
+            return None, False
+        if disp_ts > 0:
+            return disp_ts + per_job_timeout, False
+        raw_created = job_rec.get("created_at")
+        base_ts = (
+            float(raw_created)
+            if isinstance(raw_created, (int, float))
+            and not isinstance(raw_created, bool)
+            and raw_created > 0
+            else t_start
+        )
+        return base_ts + per_job_timeout, False
+
+    def _record_grace_state(
+        jid: str, reason: str, now_ts: float, expected_attempt: int | None = None
+    ) -> None:
+        cached = jobs_map.get(jid) or {}
+        if (
+            cached.get("grace_started_at") is not None
+            and cached.get("grace_reason") == reason
+            and not cached.get("deadline_probe_deferred_reason")
+        ):
+            return
+        with bridge_server.job_lock(state_dir, jid):
+            cur = load_job_record(state_dir, jid)
+            cur_att = int(cur.get("active_attempt", cur.get("attempt", 1)) or 1)
+            if expected_attempt is not None and cur_att != int(expected_attempt):
+                jobs_map[jid] = cur
+                return
+            if str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
+                cur.setdefault("grace_started_at", round(now_ts, 3))
+                cur["grace_reason"] = reason
+                cur.pop("deadline_probe_deferred_reason", None)
+                save_job_record(state_dir, cur)
+            jobs_map[jid] = cur
+
+    def _record_probe_deferred(
+        jid: str, defer_reason: str, expected_attempt: int | None = None
+    ) -> None:
+        cached = jobs_map.get(jid) or {}
+        if cached.get("deadline_probe_deferred_reason") == defer_reason:
+            return
+        with bridge_server.job_lock(state_dir, jid):
+            cur = load_job_record(state_dir, jid)
+            cur_att = int(cur.get("active_attempt", cur.get("attempt", 1)) or 1)
+            if expected_attempt is not None and cur_att != int(expected_attempt):
+                jobs_map[jid] = cur
+                return
+            if str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
+                cur["deadline_probe_deferred_reason"] = defer_reason
+                save_job_record(state_dir, cur)
+            jobs_map[jid] = cur
+
+    def _finalize_done_locked(jid: str, now_ts: float) -> dict[str, Any]:
+        with bridge_server.job_lock(state_dir, jid):
+            cur = load_job_record(state_dir, jid)
+            if read_verified_done(cur) is not None:
+                cur["status"] = "done"
+                cur.setdefault("finished_at", round(now_ts, 3))
+                cur.pop("deadline_probe_deferred_reason", None)
+                disp_at = float(cur.get("dispatched_at") or t_start)
+                if cur.get("done_sec") is None:
+                    cur["done_sec"] = round(max(0.0, now_ts - disp_at), 2)
+                save_job_record(state_dir, cur)
+            jobs_map[jid] = cur
+            return cur
 
     while True:
         now = now_fn()
         pending_ids: list[str] = []
+        pending_deadlines: dict[str, float | None] = {}
         completed_ids: list[str] = []
+        ownerless_queued_ids: list[str] = []
         to_retry: list[dict[str, Any]] = []
         to_rescue_candidates: list[tuple[float, dict[str, Any]]] = []
-        active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn) if auto_rescue else {}
+        expired_to_probe: list[tuple[dict[str, Any], int]] = []
+        expired_to_timeout: list[tuple[str, bool, int | None]] = []
+        active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn)
 
         for jid in job_ids:
             job = load_job_record(state_dir, jid)
@@ -3825,17 +4492,67 @@ def wait_for_jobs(
 
             verified_done = read_verified_done(job)
             if verified_done is not None:
-                with bridge_server.job_lock(state_dir, jid):
-                    cur = load_job_record(state_dir, jid)
-                    if read_verified_done(cur) is not None:
-                        cur["status"] = "done"
-                        cur["finished_at"] = round(now, 3)
-                        dispatched_at = float(cur.get("dispatched_at") or t_start)
-                        cur["done_sec"] = round(max(0.0, now - dispatched_at), 2)
-                        save_job_record(state_dir, cur)
-                        jobs_map[jid] = cur
+                _finalize_done_locked(jid, now)
                 completed_ids.append(jid)
                 continue
+
+            if status == "queued" and not _has_dispatcher_pid(job):
+                ownerless_window = (
+                    float(explicit_timeout_val)
+                    if explicit_timeout_mode and explicit_timeout_val is not None
+                    else float(_resolve_job_timeout_sec(job))
+                )
+                ownerless_deadline = t_start + max(0.0, ownerless_window)
+                if now >= ownerless_deadline:
+                    ownerless_queued_ids.append(jid)
+                else:
+                    pending_ids.append(jid)
+                    pending_deadlines[jid] = ownerless_deadline
+                continue
+
+            if status == "queued" and not immediate_timeout:
+                orphan_reason = _is_orphaned_queued_job(
+                    job, now=now, pid_alive_fn=pid_alive_fn
+                )
+                if orphan_reason is not None:
+                    closed_orphan = False
+                    with bridge_server.job_lock(state_dir, jid):
+                        cur = load_job_record(state_dir, jid)
+                        now_lock = now_fn()
+                        cur_st = str(cur.get("status") or "").lower()
+                        if cur_st in TERMINAL_JOB_STATUSES:
+                            jobs_map[jid] = cur
+                            closed_orphan = True
+                        elif read_verified_done(cur) is not None:
+                            cur["status"] = "done"
+                            cur.setdefault("finished_at", round(now_lock, 3))
+                            save_job_record(state_dir, cur)
+                            jobs_map[jid] = cur
+                            closed_orphan = True
+                        elif (
+                            cur_st == "queued"
+                            and _is_orphaned_queued_job(
+                                cur, now=now_lock, pid_alive_fn=pid_alive_fn
+                            )
+                            is not None
+                        ):
+                            dpid = cur.get("dispatcher_pid")
+                            cur["status"] = "failed"
+                            cur["finished_at"] = round(now_lock, 3)
+                            cur["error"] = (
+                                f"Orphaned queued job: dispatcher process {dpid} is no longer running"
+                            )
+                            cur.pop("deadline_probe_deferred_reason", None)
+                            save_job_record(state_dir, cur)
+                            jobs_map[jid] = cur
+                            closed_orphan = True
+                        else:
+                            jobs_map[jid] = cur
+                            job = cur
+                            status = cur_st
+                    if closed_orphan:
+                        completed_ids.append(jid)
+                        continue
 
             active_attempt = int(job.get("active_attempt", job.get("attempt", 1)) or 1)
             backend = str(job.get("backend") or "bridge").lower()
@@ -3858,48 +4575,86 @@ def wait_for_jobs(
                         job = cur
                         status = "running"
 
-            if should_retry_zero_call(
-                job,
-                now=now,
-                watchdog_sec=watchdog_sec,
-                max_retries=retries,
-                calls_count=calls_count,
-                deadline_at=deadline,
-            ):
-                to_retry.append(
-                    {
-                        **job,
-                        "_retry_expected_attempt": active_attempt,
-                        "_retry_max_retries": retries,
-                    }
-                )
-            elif (
-                auto_rescue
-                and str(job.get("chat_url") or "").strip()
-                and active_cmds.get(jid, 0) == 0
-                and _is_rescue_eligible_status(job, state_dir)[0]
-            ):
-                idle_age, _ = _job_idle_age_sec(job, state_dir, now=now)
-                last_check = float(job.get("last_rescue_check_at") or 0.0)
-                if (
-                    idle_age is not None
-                    and idle_age >= float(rescue_idle_sec)
-                    and (last_check <= 0.0 or (now - last_check) >= rescue_cooldown)
-                ):
-                    to_rescue_candidates.append((idle_age, job))
+            job_deadline, job_zero_timeout = _effective_job_deadline(job, jid)
+            is_expired = job_zero_timeout or (
+                job_deadline is not None and now >= job_deadline
+            )
 
-            pending_ids.append(jid)
+            if not is_expired:
+                if should_retry_zero_call(
+                    job,
+                    now=now,
+                    watchdog_sec=watchdog_sec,
+                    max_retries=retries,
+                    calls_count=calls_count,
+                    deadline_at=job_deadline,
+                ):
+                    to_retry.append(
+                        {
+                            **job,
+                            "_retry_expected_attempt": active_attempt,
+                            "_retry_max_retries": retries,
+                            "_retry_deadline_at": job_deadline,
+                            "_retry_preserve_deadline": explicit_timeout_mode,
+                        }
+                    )
+                elif (
+                    auto_rescue
+                    and str(job.get("chat_url") or "").strip()
+                    and active_cmds.get(jid, 0) == 0
+                    and _is_rescue_eligible_status(job, state_dir)[0]
+                ):
+                    idle_age, _ = _job_idle_age_sec(job, state_dir, now=now)
+                    last_check = float(job.get("last_rescue_check_at") or 0.0)
+                    if (
+                        idle_age is not None
+                        and idle_age >= float(rescue_idle_sec)
+                        and (last_check <= 0.0 or (now - last_check) >= rescue_cooldown)
+                    ):
+                        to_rescue_candidates.append((idle_age, job))
+                pending_ids.append(jid)
+                pending_deadlines[jid] = job_deadline
+            elif job_zero_timeout:
+                expired_to_timeout.append((jid, True, active_attempt))
+                pending_ids.append(jid)
+                pending_deadlines[jid] = None
+            else:
+                grace_reason = _check_job_active_grace_signal(
+                    job,
+                    state_dir,
+                    now=now,
+                    active_cmds=active_cmds,
+                    rescue_idle_sec=rescue_idle_sec,
+                    probe_fresh_sec=probe_fresh_sec,
+                    mem_probe=mem_probes.get(jid),
+                )
+                if grace_reason is not None:
+                    _record_grace_state(jid, grace_reason, now, expected_attempt=active_attempt)
+                    pending_ids.append(jid)
+                    pending_deadlines[jid] = None
+                else:
+                    can_probe = bool(
+                        auto_rescue
+                        and str(job.get("chat_url") or "").strip()
+                        and _is_rescue_eligible_status(
+                            job, state_dir, allow_dc_liveness_probe=True
+                        )[0]
+                    )
+                    if can_probe:
+                        expired_to_probe.append((job, active_attempt))
+                    else:
+                        expired_to_timeout.append((jid, False, active_attempt))
+                    pending_ids.append(jid)
+                    pending_deadlines[jid] = None
 
         if wait_any and completed_ids:
             break
 
-        if to_retry and now < deadline and float(timeout_sec) > 0:
+        if to_retry and not immediate_timeout:
             retry_kw: dict[str, Any] = {
                 "runner": runner,
                 "sleep_fn": sleep_fn,
                 "now_fn": now_fn,
-                "deadline_at": deadline,
-                "timeout_sec": max(0.0, deadline - now),
             }
             if cdp_runner_factory is not None:
                 retry_kw["cdp_runner_factory"] = cdp_runner_factory
@@ -3912,7 +4667,7 @@ def wait_for_jobs(
             for updated in retried:
                 jobs_map[updated["job_id"]] = updated
 
-        if to_rescue_candidates and now < deadline and float(timeout_sec) > 0:
+        if to_rescue_candidates and not immediate_timeout:
             to_rescue_candidates.sort(key=lambda pair: _rescue_priority_key(pair[0], pair[1]))
             eff_rescue = rescue_fn or rescue_jobs
             by_driver: dict[str, list[str]] = defaultdict(list)
@@ -3929,6 +4684,7 @@ def wait_for_jobs(
                         "idle_sec": rescue_idle_sec,
                         "max_nudges": rescue_max_nudges,
                         "stale_reap_sec": stale_reap_sec,
+                        "allow_stale_reap": not explicit_timeout_mode,
                         "max_jobs": DEFAULT_WAIT_RESCUE_MAX_JOBS,
                         "lock_timeout_sec": DEFAULT_WAIT_RESCUE_LOCK_TIMEOUT_SEC,
                         "skip_on_lock_busy": True,
@@ -3942,25 +4698,256 @@ def wait_for_jobs(
                 except Exception:
                     pass
 
+        if expired_to_probe and not immediate_timeout:
+            eff_rescue = rescue_fn or rescue_jobs
+            probe_by_driver: dict[str, list[tuple[str, int]]] = defaultdict(list)
+            for exp_job, exp_att in expired_to_probe:
+                exp_driver = resolve_browser_driver(
+                    cfg, driver_override=exp_job.get("browser_driver")
+                )
+                probe_by_driver[exp_driver].append((exp_job["job_id"], exp_att))
+            for grp_driver, grp_pairs in probe_by_driver.items():
+                grp_ids = [jid for jid, _ in grp_pairs]
+                exp_att_map = {jid: att for jid, att in grp_pairs}
+                probe_start_ts = round(now_fn(), 3)
+                probe_res: dict[str, Any] | None = None
+                probe_exc: Exception | None = None
+                try:
+                    probe_kw: dict[str, Any] = {
+                        "job_ids": grp_ids,
+                        "driver": grp_driver,
+                        "idle_sec": rescue_idle_sec,
+                        "max_nudges": 0,
+                        "stale_reap_sec": stale_reap_sec,
+                        "max_jobs": None,
+                        "lock_timeout_sec": DEFAULT_WAIT_RESCUE_LOCK_TIMEOUT_SEC,
+                        "skip_on_lock_busy": True,
+                        "ignore_idle_threshold": True,
+                        "deadline_probe": True,
+                        "allow_stale_reap": False,
+                        "expected_attempts": exp_att_map,
+                        "runner": runner,
+                        "sleep_fn": sleep_fn,
+                        "now_fn": now_fn,
+                    }
+                    if cdp_runner_factory is not None:
+                        probe_kw["cdp_runner_factory"] = cdp_runner_factory
+                    raw_res = _call_with_supported_kwargs(eff_rescue, cfg, **probe_kw)
+                    if isinstance(raw_res, dict):
+                        probe_res = raw_res
+                except Exception as exc:
+                    probe_res = None
+                    probe_exc = exc
+
+                has_actions_list = isinstance(probe_res, dict) and isinstance(
+                    probe_res.get("actions"), list
+                )
+                action_by_jid: dict[str, str] = {}
+                if has_actions_list:
+                    assert probe_res is not None
+                    for item in probe_res["actions"]:
+                        if isinstance(item, dict) and item.get("job_id"):
+                            action_by_jid[str(item["job_id"])] = str(item.get("action") or "")
+
+                active_cmds_after = read_active_commands_by_job(state_dir, now_fn=now_fn)
+                for jid, exp_att in grp_pairs:
+                    fresh = load_job_record(state_dir, jid)
+                    jobs_map[jid] = fresh
+                    now_after = now_fn()
+                    fresh_status = str(fresh.get("status") or "").lower()
+                    if read_verified_done(fresh) is not None:
+                        if fresh_status != "done":
+                            _finalize_done_locked(jid, now_after)
+                        if jid in pending_ids:
+                            pending_ids.remove(jid)
+                        if jid not in completed_ids:
+                            completed_ids.append(jid)
+                        continue
+                    if fresh_status in TERMINAL_JOB_STATUSES:
+                        if jid in pending_ids:
+                            pending_ids.remove(jid)
+                        if jid not in completed_ids:
+                            completed_ids.append(jid)
+                        continue
+
+                    fresh_att = int(fresh.get("active_attempt", fresh.get("attempt", 1)) or 1)
+                    if fresh_att != exp_att:
+                        mem_probes.pop(jid, None)
+                        continue
+
+                    act = action_by_jid.get(jid)
+                    if act == "skipped_attempt_changed":
+                        mem_probes.pop(jid, None)
+                        continue
+                    if act in ("still_generating", "approved"):
+                        mem_probes[jid] = (round(now_after, 3), act, exp_att)
+                        _record_grace_state(
+                            jid,
+                            "still_generating" if act == "still_generating" else "approved_dialog",
+                            now_after,
+                            expected_attempt=exp_att,
+                        )
+                        continue
+                    if act == "skipped_active_commands":
+                        _record_grace_state(
+                            jid, "active_commands", now_after, expected_attempt=exp_att
+                        )
+                        continue
+                    if act in ("skipped_ui_busy", "skipped_login_active"):
+                        _record_probe_deferred(jid, act, expected_attempt=exp_att)
+                        continue
+                    if act == "skipped_not_idle":
+                        post_call_age, _ = _job_recent_bridge_call_age_sec(
+                            fresh, state_dir, now=now_after
+                        )
+                        if post_call_age is not None and post_call_age < float(rescue_idle_sec):
+                            _record_grace_state(
+                                jid, "recent_bridge_call", now_after, expected_attempt=exp_att
+                            )
+                        else:
+                            _record_probe_deferred(jid, "probe_skipped_not_idle", expected_attempt=exp_att)
+                        continue
+
+                    if act is not None:
+                        mem_probes.pop(jid, None)
+
+                    # Re-verify pure-fs activity before deferring or sealing timeout.
+                    post_reason: str | None = None
+                    if active_cmds_after.get(jid, 0) > 0:
+                        post_reason = "active_commands"
+                    else:
+                        post_call_age, _ = _job_recent_bridge_call_age_sec(
+                            fresh, state_dir, now=now_after
+                        )
+                        if post_call_age is not None and post_call_age < float(rescue_idle_sec):
+                            post_reason = "recent_bridge_call"
+                        elif act is None:
+                            raw_chk = fresh.get("last_rescue_check_at")
+                            if (
+                                isinstance(raw_chk, (int, float))
+                                and not isinstance(raw_chk, bool)
+                                and float(raw_chk) >= probe_start_ts
+                            ):
+                                post_reason = _check_job_active_grace_signal(
+                                    fresh,
+                                    state_dir,
+                                    now=now_after,
+                                    active_cmds=active_cmds_after,
+                                    rescue_idle_sec=rescue_idle_sec,
+                                    probe_fresh_sec=probe_fresh_sec,
+                                    mem_probe=None,
+                                )
+                                if post_reason is None:
+                                    expired_to_timeout.append((jid, False, exp_att))
+                                    continue
+                    if post_reason is not None:
+                        _record_grace_state(jid, post_reason, now_after, expected_attempt=exp_att)
+                        continue
+
+                    if act is None and (
+                        has_actions_list or isinstance(probe_exc, TimeoutError)
+                    ):
+                        # B1: Probe skipped/unexecuted (e.g. lock-busy early break omitted this job
+                        # from `actions`) -> defer cleanly to next poll, NEVER seal `timeout`!
+                        defer_tag = (
+                            "skipped_ui_busy"
+                            if (
+                                isinstance(probe_exc, TimeoutError)
+                                or (
+                                    isinstance(probe_res, dict)
+                                    and int(probe_res.get("skipped_ui_busy", 0) or 0) > 0
+                                )
+                            )
+                            else "probe_unexecuted"
+                        )
+                        _record_probe_deferred(jid, defer_tag, expected_attempt=exp_att)
+                        continue
+
+                    expired_to_timeout.append((jid, False, exp_att))
+
+        if expired_to_timeout:
+            for jid, is_zero, exp_att in expired_to_timeout:
+                with bridge_server.job_lock(state_dir, jid):
+                    cur = load_job_record(state_dir, jid)
+                    now_lock = now_fn()
+                    cur_status = str(cur.get("status") or "").lower()
+                    if cur_status in TERMINAL_JOB_STATUSES:
+                        jobs_map[jid] = cur
+                        if jid in pending_ids:
+                            pending_ids.remove(jid)
+                        if jid not in completed_ids:
+                            completed_ids.append(jid)
+                        continue
+                    if read_verified_done(cur) is not None:
+                        cur["status"] = "done"
+                        cur["finished_at"] = round(now_lock, 3)
+                        cur.pop("deadline_probe_deferred_reason", None)
+                        disp_at = float(cur.get("dispatched_at") or t_start)
+                        cur["done_sec"] = round(max(0.0, now_lock - disp_at), 2)
+                        save_job_record(state_dir, cur)
+                        jobs_map[jid] = cur
+                        if jid in pending_ids:
+                            pending_ids.remove(jid)
+                        if jid not in completed_ids:
+                            completed_ids.append(jid)
+                        continue
+                    if not is_zero:
+                        cur_att = int(cur.get("active_attempt", cur.get("attempt", 1)) or 1)
+                        if exp_att is not None and cur_att != int(exp_att):
+                            jobs_map[jid] = cur
+                            continue
+                        cur_deadline, cur_zero = _effective_job_deadline(cur, jid)
+                        if not cur_zero and (
+                            cur_deadline is None or now_lock < float(cur_deadline)
+                        ):
+                            jobs_map[jid] = cur
+                            continue
+                        lock_active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn)
+                        lock_call_age, _ = _job_recent_bridge_call_age_sec(
+                            cur, state_dir, now=now_lock
+                        )
+                        if lock_active_cmds.get(jid, 0) > 0:
+                            cur.setdefault("grace_started_at", round(now_lock, 3))
+                            cur["grace_reason"] = "active_commands"
+                            cur.pop("deadline_probe_deferred_reason", None)
+                            save_job_record(state_dir, cur)
+                            jobs_map[jid] = cur
+                            continue
+                        if lock_call_age is not None and lock_call_age < float(rescue_idle_sec):
+                            cur.setdefault("grace_started_at", round(now_lock, 3))
+                            cur["grace_reason"] = "recent_bridge_call"
+                            cur.pop("deadline_probe_deferred_reason", None)
+                            save_job_record(state_dir, cur)
+                            jobs_map[jid] = cur
+                            continue
+                    cur["status"] = "timeout"
+                    cur["finished_at"] = round(now_lock, 3)
+                    cur.pop("deadline_probe_deferred_reason", None)
+                    save_job_record(state_dir, cur)
+                    jobs_map[jid] = cur
+                if jid in pending_ids:
+                    pending_ids.remove(jid)
+                if jid not in completed_ids:
+                    completed_ids.append(jid)
+
+        if wait_any and completed_ids:
+            break
+
         if not pending_ids:
             break
 
-        if float(timeout_sec) <= 0 or now >= deadline:
-            for jid in pending_ids:
-                with bridge_server.job_lock(state_dir, jid):
-                    job = load_job_record(state_dir, jid)
-                    if str(job.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
-                        if read_verified_done(job) is not None:
-                            job["status"] = "done"
-                        else:
-                            job["status"] = "timeout"
-                        job["finished_at"] = round(now, 3)
-                        save_job_record(state_dir, job)
-                        jobs_map[jid] = job
-            break
-
-        remaining = deadline - now
-        sleep_fn(min(max(0.01, float(poll_sec)), max(0.01, remaining)))
+        now_end = now_fn()
+        positive_rem = [
+            float(d) - now_end
+            for jid in pending_ids
+            for d in (pending_deadlines.get(jid),)
+            if d is not None and float(d) > now_end
+        ]
+        if positive_rem:
+            sleep_dur = min(max(0.01, float(poll_sec)), max(0.01, min(positive_rem)))
+        else:
+            sleep_dur = max(0.01, float(poll_sec))
+        sleep_fn(sleep_dur)
 
     ordered_jobs = [load_job_record(state_dir, jid) for jid in job_ids]
     done_count = sum(
@@ -3979,6 +4966,22 @@ def wait_for_jobs(
         for j in ordered_jobs
         if str(j.get("status") or "").lower() in TERMINAL_JOB_STATUSES
     ]
+    ownerless_queued_set = set(ownerless_queued_ids)
+    final_ownerless_ids = [
+        j["job_id"]
+        for j in ordered_jobs
+        if j["job_id"] in ownerless_queued_set
+        and str(j.get("status") or "").lower() == "queued"
+        and not _has_dispatcher_pid(j)
+    ]
+    final_ownerless_set = set(final_ownerless_ids)
+    job_summaries = []
+    for j in ordered_jobs:
+        summary_item = _summarize_job(j, state_dir, now_fn=now_fn)
+        if summary_item["job_id"] in final_ownerless_set and summary_item.get("status") == "queued":
+            summary_item["wait_diagnostic"] = "unverified_ownerless_queued"
+        job_summaries.append(summary_item)
+
     overall_ok = (done_count >= 1) if wait_any else (done_count == len(ordered_jobs))
     result_payload: dict[str, Any] = {
         "ok": overall_ok,
@@ -3988,8 +4991,15 @@ def wait_for_jobs(
         "timeout_count": timeout_count,
         "uncertain_count": uncertain_count,
         "wall_sec": round(max(0.0, now_fn() - t_start), 2),
-        "jobs": [_summarize_job(j, state_dir, now_fn=now_fn) for j in ordered_jobs],
+        "jobs": job_summaries,
     }
+    if final_ownerless_ids:
+        result_payload["unverified_ownerless_queued_count"] = len(final_ownerless_ids)
+        result_payload["unverified_ownerless_queued_ids"] = final_ownerless_ids
+        result_payload["diagnostic"] = (
+            "unverified_ownerless_queued: legacy queued job(s) without dispatcher_pid "
+            "remained queued through the wait window; on-disk status left untouched."
+        )
     if wait_any:
         result_payload["wait_any"] = True
         result_payload["completed_ids"] = terminal_ids
@@ -4054,6 +5064,10 @@ def _summarize_job(
     )
     last_tool = str(last_call["tool"]) if last_call and last_call.get("tool") else None
     active_cmds_count = int(read_active_commands_by_job(state_dir, now_fn=now_fn).get(jid, 0))
+    eff_timeout = _resolve_job_timeout_sec(job)
+    timeout_display: int | float = (
+        int(eff_timeout) if float(eff_timeout).is_integer() else eff_timeout
+    )
 
     summary: dict[str, Any] = {
         "job_id": jid,
@@ -4082,6 +5096,7 @@ def _summarize_job(
         "active_cmds_count": active_cmds_count,
         "done_sec": job.get("done_sec"),
         "elapsed_sec": elapsed_sec,
+        "timeout_sec": timeout_display,
         "auto_approvals": int(job.get("auto_approvals", 0) or 0),
         "rescue_nudges": int(job.get("rescue_nudges", 0) or 0),
     }
@@ -4089,6 +5104,12 @@ def _summarize_job(
         summary["error"] = error_msg
     if job.get("last_rescue_reason"):
         summary["last_rescue_reason"] = job.get("last_rescue_reason")
+    if job.get("grace_started_at") is not None:
+        summary["grace_started_at"] = job.get("grace_started_at")
+    if job.get("grace_reason"):
+        summary["grace_reason"] = job.get("grace_reason")
+    if job.get("deadline_probe_deferred_reason"):
+        summary["deadline_probe_deferred_reason"] = job.get("deadline_probe_deferred_reason")
     return summary
 
 
@@ -4099,6 +5120,7 @@ def prepare_job_record(
     default_model: str | None = None,
     default_backend: str | None = None,
     cli_driver_override: str | None = None,
+    default_timeout_sec: float | None = None,
 ) -> dict[str, Any]:
     """Validate and exclusively create a job record in <state_dir>/jobs/<job_id>.json."""
     state_dir = Path(cfg["state_dir"])
@@ -4233,6 +5255,19 @@ def prepare_job_record(
         cfg, driver_override=item_driver if item_driver is not None else cli_driver_norm
     )
 
+    spec_timeout = _parse_timeout_sec(
+        spec.get("timeout_sec"), field_name="timeout_sec", job_id=job_id
+    )
+    fallback_timeout = _parse_timeout_sec(
+        default_timeout_sec, field_name="default_timeout_sec", job_id=job_id
+    )
+    if spec_timeout is not None:
+        timeout_sec_val: int | float = spec_timeout
+    elif fallback_timeout is not None:
+        timeout_sec_val = fallback_timeout
+    else:
+        timeout_sec_val = resolve_default_timeout_sec(model, mode)
+
     record = {
         "job_id": job_id,
         "mode": mode,
@@ -4249,6 +5284,8 @@ def prepare_job_record(
         "summary_file": str(output_dir / "SUMMARY.md"),
         "task_prompt": task_prompt,
         "attachments": attachments,
+        "timeout_sec": timeout_sec_val,
+        "dispatcher_pid": os.getpid(),
         "status": "queued",
         "created_at": round(time.time(), 3),
         "attempt": 0,
@@ -5062,7 +6099,19 @@ def _emit(payload: dict[str, Any], as_json: bool, summary_lines: list[str]) -> N
             print(line)
 
 
+def _is_async_dispatch_ok(summary: dict[str, Any]) -> bool:
+    """Return True iff an async-dispatched job actually fired (not failed/timeout/cancelled/0-attempt)."""
+    st = str(summary.get("status") or "").lower()
+    if st in ("failed", "timeout", "cancelled"):
+        return False
+    if st == "done":
+        return bool(summary.get("done_exists"))
+    return int(summary.get("attempts", 0) or 0) > 0
+
+
 def _cmd_run(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    if args.timeout is not None:
+        _parse_timeout_sec(args.timeout, field_name="--timeout")
     spec: dict[str, Any] = {
         "job_id": args.job_id,
         "mode": args.mode,
@@ -5077,21 +6126,21 @@ def _cmd_run(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         "attachments": list(args.attach or []),
         "allow_git_push": bool(args.allow_git_push),
         "allow_commands": not bool(args.no_commands),
+        "timeout_sec": args.timeout,
     }
     job = prepare_job_record(spec, cfg)
-    deadline_at = None if args.async_mode else (time.time() + float(args.timeout))
-    timeout_opt = None if args.async_mode else float(args.timeout)
-    dispatched = dispatch_jobs(
-        [job], cfg, deadline_at=deadline_at, timeout_sec=timeout_opt
-    )
+    timeout_opt = None if args.async_mode else float(job["timeout_sec"])
+    dispatched = dispatch_jobs([job], cfg, timeout_sec=timeout_opt)
     if args.async_mode:
         state_dir = Path(cfg["state_dir"])
+        summaries = [_summarize_job(j, state_dir) for j in dispatched]
+        async_ok = bool(summaries) and all(_is_async_dispatch_ok(s) for s in summaries)
         summary = {
-            "ok": True,
+            "ok": async_ok,
             "async": True,
-            "jobs": [_summarize_job(j, state_dir) for j in dispatched],
+            "jobs": summaries,
         }
-        j0 = summary["jobs"][0]
+        j0 = summaries[0]
         _emit(
             summary,
             args.json,
@@ -5101,13 +6150,12 @@ def _cmd_run(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
                 f"output_dir={j0['output_dir']}",
             ],
         )
-        return 0
+        return 0 if async_ok else 1
 
-    remaining = max(0.0, (deadline_at - time.time())) if deadline_at is not None else float(args.timeout)
     result = wait_for_jobs(
         [job["job_id"]],
         cfg,
-        timeout_sec=remaining,
+        timeout_sec=None,
         retries=args.retries,
         watchdog_sec=args.watchdog_sec,
         auto_rescue=not bool(args.no_rescue),
@@ -5132,6 +6180,7 @@ def prepare_batch_records(
     default_model: str | None = None,
     default_backend: str | None = None,
     cli_driver_override: str | None = None,
+    default_timeout_sec: float | None = None,
 ) -> tuple[list[tuple[int, dict[str, Any]]], list[tuple[int, dict[str, Any]]]]:
     """Prepare manifest jobs while isolating per-item validation/attachment failures."""
     prepared: list[tuple[int, dict[str, Any]]] = []
@@ -5166,6 +6215,7 @@ def prepare_batch_records(
                 default_model=default_model,
                 default_backend=default_backend,
                 cli_driver_override=cli_driver_override,
+                default_timeout_sec=default_timeout_sec,
             )
             prepared.append((idx, rec))
         except Exception as exc:
@@ -5201,7 +6251,7 @@ def execute_batch_items(
     default_backend: str | None = None,
     cli_driver_override: str | None = None,
     async_mode: bool = False,
-    timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+    timeout_sec: float | None = None,
     retries: int = DEFAULT_RETRIES,
     watchdog_sec: float = DEFAULT_WATCHDOG_SEC,
     auto_rescue: bool = True,
@@ -5218,22 +6268,23 @@ def execute_batch_items(
         default_model=default_model,
         default_backend=default_backend,
         cli_driver_override=cli_driver_override,
+        default_timeout_sec=timeout_sec,
     )
     prepared_records = [rec for _, rec in prepared_indexed]
     idx_by_jid = {rec["job_id"]: idx for idx, rec in prepared_indexed}
 
     t_start = now_fn()
-    deadline_at = None if async_mode else (t_start + float(timeout_sec))
-    timeout_opt = None if async_mode else float(timeout_sec)
 
     dispatched: list[dict[str, Any]] = []
     if prepared_records:
+        # Per-job independent timing: do not stamp a shared batch wall-clock deadline before
+        # dispatch; each job starts its own timeout clock at its actual `dispatched_at`.
         dispatch_kw: dict[str, Any] = {
             "runner": runner,
             "sleep_fn": sleep_fn,
             "now_fn": now_fn,
-            "deadline_at": deadline_at,
-            "timeout_sec": timeout_opt,
+            "deadline_at": None,
+            "timeout_sec": None,
             "isolate_errors": True,
         }
         if cdp_runner_factory is not None:
@@ -5248,18 +6299,20 @@ def execute_batch_items(
         combined_indexed.sort(key=lambda pair: pair[0])
         summaries = [s for _, s in combined_indexed]
         failed_count = sum(1 for j in summaries if j["status"] == "failed")
+        timeout_count = sum(1 for j in summaries if j["status"] == "timeout")
+        async_ok = bool(summaries) and all(_is_async_dispatch_ok(j) for j in summaries)
         return {
-            "ok": failed_count == 0,
+            "ok": async_ok,
             "async": True,
             "total": len(summaries),
             "failed_count": failed_count,
+            "timeout_count": timeout_count,
             "jobs": summaries,
         }
 
     if dispatched:
-        remaining = max(0.0, (deadline_at - now_fn())) if deadline_at is not None else float(timeout_sec)
         wait_kw: dict[str, Any] = {
-            "timeout_sec": remaining,
+            "timeout_sec": None,
             "retries": retries,
             "watchdog_sec": watchdog_sec,
             "auto_rescue": auto_rescue,
@@ -5305,6 +6358,8 @@ def execute_batch_items(
 
 
 def _cmd_batch(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    if args.timeout is not None:
+        _parse_timeout_sec(args.timeout, field_name="--timeout")
     manifest_path = Path(args.jobs_file).expanduser()
     raw = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     items = raw["jobs"] if isinstance(raw, dict) and isinstance(raw.get("jobs"), list) else raw
@@ -5318,7 +6373,7 @@ def _cmd_batch(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         default_backend=args.backend,
         cli_driver_override=getattr(args, "driver", None),
         async_mode=bool(args.async_mode),
-        timeout_sec=float(args.timeout),
+        timeout_sec=(float(args.timeout) if args.timeout is not None else None),
         retries=args.retries,
         watchdog_sec=args.watchdog_sec,
         auto_rescue=not bool(args.no_rescue),
@@ -5326,7 +6381,9 @@ def _cmd_batch(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     if args.async_mode:
         summaries = result["jobs"]
         failed_count = result["failed_count"]
-        lines = [f"DISPATCHED {len(summaries)} jobs (async, failed={failed_count}):"] + [
+        timeout_count = int(result.get("timeout_count", 0) or 0)
+        extra_to = f", timeout={timeout_count}" if timeout_count else ""
+        lines = [f"DISPATCHED {len(summaries)} jobs (async, failed={failed_count}{extra_to}):"] + [
             f"  - {j['job_id']} [{j['status']}] u/{j['account']} {j['model']} {j['backend']} {j['chat_url']}"
             for j in summaries
         ]
@@ -5363,6 +6420,8 @@ def _collect_wait_job_ids(args: argparse.Namespace, state_dir: Path) -> list[str
 
 
 def _cmd_wait(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    if args.timeout is not None:
+        _parse_timeout_sec(args.timeout, field_name="--timeout")
     state_dir = Path(cfg["state_dir"])
     job_ids = _collect_wait_job_ids(args, state_dir)
     result = wait_for_jobs(
@@ -5376,9 +6435,11 @@ def _cmd_wait(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         auto_rescue=not bool(args.no_rescue),
     )
     mode_tag = "WAIT --any" if args.any_mode else "WAIT"
+    unverified_q = int(result.get("unverified_ownerless_queued_count", 0) or 0)
+    extra_uq = f" unverified_ownerless_queued={unverified_q}" if unverified_q else ""
     lines = [
         f"{mode_tag} {result['done_count']}/{result['total']} done "
-        f"(failed={result['failed_count']} timeout={result['timeout_count']} uncertain={result['uncertain_count']}) "
+        f"(failed={result['failed_count']} timeout={result['timeout_count']} uncertain={result['uncertain_count']}{extra_uq}) "
         f"in {result['wall_sec']}s"
     ] + [
         f"  - {j['job_id']} [{j['status']}] u/{j['account']} attempts={j['attempts']} calls={j['calls_count']}"
@@ -5546,7 +6607,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Attach local image/video/PDF/doc file(s) via native upload (repeatable).",
     )
     p_run.add_argument("--async", dest="async_mode", action="store_true", help="Return immediately after firing.")
-    p_run.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC)
+    p_run.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="Per-job timeout in seconds (default: neon=900, carbon/review|content=1800, carbon/coding=3600).",
+    )
     p_run.add_argument("--retries", type=int, default=DEFAULT_RETRIES)
     p_run.add_argument("--watchdog-sec", type=int, default=DEFAULT_WATCHDOG_SEC)
     p_run.add_argument("--no-rescue", action="store_true", help="Disable automatic hang/dialog rescue during wait.")
@@ -5560,7 +6626,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_batch.add_argument("--model", choices=VALID_MODELS, default=None)
     p_batch.add_argument("--backend", choices=VALID_BACKENDS, default=None)
     p_batch.add_argument("--async", dest="async_mode", action="store_true", help="Return immediately after firing.")
-    p_batch.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC)
+    p_batch.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="Batch default per-job timeout in seconds (applies to items without timeout_sec; overrides model/mode default).",
+    )
     p_batch.add_argument("--retries", type=int, default=DEFAULT_RETRIES)
     p_batch.add_argument("--watchdog-sec", type=int, default=DEFAULT_WATCHDOG_SEC)
     p_batch.add_argument("--no-rescue", action="store_true", help="Disable automatic hang/dialog rescue during wait.")
@@ -5571,7 +6642,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_wait.add_argument("--job-id", action="append", default=[], help="Job ID(s) to wait on (repeatable or comma-separated).")
     p_wait.add_argument("--all-active", action="store_true", help="Wait for all currently active jobs.")
     p_wait.add_argument("--any", dest="any_mode", action="store_true", help="Return as soon as any monitored job reaches a terminal state.")
-    p_wait.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC)
+    p_wait.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="Explicit wait timeout in seconds from now (default: honor each job's timeout_sec from dispatched_at).",
+    )
     p_wait.add_argument("--retries", type=int, default=DEFAULT_RETRIES)
     p_wait.add_argument("--watchdog-sec", type=int, default=DEFAULT_WATCHDOG_SEC)
     p_wait.add_argument("--poll-sec", type=float, default=DEFAULT_POLL_SEC)

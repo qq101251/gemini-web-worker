@@ -9364,10 +9364,6 @@ process.stdout.write(JSON.stringify({ result }));
             self.assertIn("missing_mounted_files=['doc.pdf']", detail)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 def _ws_server_encode_frame(opcode: int, payload: bytes, *, fin: bool = True) -> bytes:
     b0 = (0x80 if fin else 0x00) | (opcode & 0x0F)
     n = len(payload)
@@ -12735,6 +12731,2243 @@ class PerAccountCDPDriverTests(unittest.TestCase):
         self.assertNotIn(tok, json.dumps(doc_cdp))
         self.assertNotIn(oauth_state, json.dumps(doc_cdp))
         self.assertEqual(doc_cdp["accounts"]["1"]["current_url"], "https://accounts.google.com/o/oauth2/<redacted>/auth")
+
+
+
+class WebWorkerGraceTimeoutAndPerJobTimingTests(unittest.TestCase):
+    """Offline tests for active-job grace, model/mode default timeouts, and per-job dispatched_at timing."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.base = Path(self._tmp.name)
+        self.state_dir = self.base / "state"
+        self.work_dir = self.base / "worktree"
+        self.work_dir.mkdir(parents=True)
+        (self.work_dir / "note.txt").write_text("hello world\n", encoding="utf-8", newline="\n")
+        self.cfg_path = self.base / "config.json"
+        self.cfg_path.write_text(
+            json.dumps(
+                {
+                    "local_host": "127.0.0.1",
+                    "local_port": 18791,
+                    "secret_path": VALID_TEST_SECRET,
+                    "public_url": f"https://example.invalid{VALID_TEST_SECRET}",
+                    "state_dir": str(self.state_dir),
+                    "accounts": [1, 2],
+                    "default_backend": "bridge",
+                    "default_model": "neon",
+                    "browser_driver": "orca",
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.cfg = bridge_server.load_config(self.cfg_path)
+        self.service = bridge_server.BridgeService(self.state_dir, secret_path=VALID_TEST_SECRET)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _seed_running_job(
+        self,
+        jid: str,
+        *,
+        dispatched_at: float,
+        timeout_sec: int | float | None = None,
+        model: str = "carbon",
+        mode: str = "review",
+        account: int = 1,
+        attempt: int = 1,
+        last_call_epoch: float | None = None,
+        last_rescue_check_at: float | None = None,
+        last_rescue_reason: str | None = None,
+        chat_url: str | None = None,
+        status: str = "running",
+    ) -> dict[str, Any]:
+        spec: dict[str, Any] = {
+            "job_id": jid,
+            "mode": mode,
+            "model": model,
+            "worktree": str(self.work_dir),
+            "task": f"task for {jid}",
+            "account": account,
+            "readonly": mode == "review",
+        }
+        if timeout_sec is not None:
+            spec["timeout_sec"] = timeout_sec
+        job = web_worker.prepare_job_record(spec, self.cfg)
+        job["status"] = status
+        job["attempt"] = attempt
+        job["active_attempt"] = attempt
+        job["attempts"] = attempt
+        job["created_at"] = dispatched_at - 10.0
+        job["dispatched_at"] = dispatched_at
+        if timeout_sec is not None:
+            job["deadline_at"] = round(dispatched_at + float(timeout_sec), 3)
+        job["chat_url"] = (
+            chat_url
+            if chat_url is not None
+            else f"https://gemini.google.com/u/{account}/app/chat{jid.replace('_', '')[:12]}"
+        )
+        if last_rescue_check_at is not None:
+            job["last_rescue_check_at"] = last_rescue_check_at
+        if last_rescue_reason is not None:
+            job["last_rescue_reason"] = last_rescue_reason
+        web_worker.save_job_record(self.state_dir, job)
+        if last_call_epoch is not None:
+            cpath = bridge_server.call_log_path(self.state_dir, jid)
+            cpath.parent.mkdir(parents=True, exist_ok=True)
+            cpath.write_text(
+                json.dumps(
+                    {
+                        "job_id": jid,
+                        "attempt": attempt,
+                        "tool": "read_files",
+                        "ok": True,
+                        "epoch": last_call_epoch,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        return job
+
+    def test_model_and_mode_default_timeouts_and_explicit_overrides(self) -> None:
+        self.assertEqual(web_worker.DEFAULT_TIMEOUT_SEC, 900)
+        self.assertEqual(web_worker.DEFAULT_NEON_TIMEOUT_SEC, 900)
+        self.assertEqual(web_worker.DEFAULT_CARBON_REVIEW_TIMEOUT_SEC, 1800)
+        self.assertEqual(web_worker.DEFAULT_CARBON_CODING_TIMEOUT_SEC, 3600)
+
+        self.assertEqual(web_worker.resolve_default_timeout_sec("neon", "coding"), 900)
+        self.assertEqual(web_worker.resolve_default_timeout_sec("neon", "review"), 900)
+        self.assertEqual(web_worker.resolve_default_timeout_sec("neon", "content"), 900)
+        self.assertEqual(web_worker.resolve_default_timeout_sec("carbon", "coding"), 3600)
+        self.assertEqual(web_worker.resolve_default_timeout_sec("carbon", "review"), 1800)
+        self.assertEqual(web_worker.resolve_default_timeout_sec("carbon", "content"), 1800)
+        self.assertEqual(web_worker.resolve_default_timeout_sec("carbon", None), 1800)
+        self.assertEqual(web_worker.resolve_default_timeout_sec(None, "coding"), 900)
+
+        j_neon = web_worker.prepare_job_record(
+            {"job_id": "t_neon", "mode": "coding", "model": "neon", "worktree": str(self.work_dir), "task": "a"},
+            self.cfg,
+        )
+        j_c_rev = web_worker.prepare_job_record(
+            {"job_id": "t_crev", "mode": "review", "model": "carbon", "worktree": str(self.work_dir), "task": "b"},
+            self.cfg,
+        )
+        j_c_cnt = web_worker.prepare_job_record(
+            {"job_id": "t_ccnt", "mode": "content", "model": "carbon", "task": "c"},
+            self.cfg,
+        )
+        j_c_cod = web_worker.prepare_job_record(
+            {"job_id": "t_ccod", "mode": "coding", "model": "carbon", "worktree": str(self.work_dir), "task": "d"},
+            self.cfg,
+        )
+        j_explicit = web_worker.prepare_job_record(
+            {
+                "job_id": "t_exp",
+                "mode": "coding",
+                "model": "carbon",
+                "worktree": str(self.work_dir),
+                "task": "e",
+                "timeout_sec": 450,
+            },
+            self.cfg,
+        )
+        self.assertEqual(j_neon["timeout_sec"], 900)
+        self.assertEqual(j_c_rev["timeout_sec"], 1800)
+        self.assertEqual(j_c_cnt["timeout_sec"], 1800)
+        self.assertEqual(j_c_cod["timeout_sec"], 3600)
+        self.assertEqual(j_explicit["timeout_sec"], 450)
+        self.assertNotIn("deadline_at", j_neon)
+
+        # Batch manifest: item timeout_sec > default_timeout_sec > model/mode default; invalid values isolated
+        items = [
+            {"job_id": "b_def_override", "mode": "coding", "model": "carbon", "worktree": str(self.work_dir), "task": "x"},
+            {
+                "job_id": "b_item_override",
+                "mode": "coding",
+                "model": "carbon",
+                "worktree": str(self.work_dir),
+                "task": "y",
+                "timeout_sec": 240,
+            },
+            {
+                "job_id": "b_bad_timeout",
+                "mode": "content",
+                "task": "z",
+                "timeout_sec": -5,
+            },
+            {
+                "job_id": "b_bool_timeout",
+                "mode": "content",
+                "task": "w",
+                "timeout_sec": True,
+            },
+        ]
+        prepared, prep_failed = web_worker.prepare_batch_records(items, self.cfg, default_timeout_sec=600)
+        by_id = {rec["job_id"]: rec for _, rec in prepared}
+        self.assertEqual(by_id["b_def_override"]["timeout_sec"], 600)
+        self.assertEqual(by_id["b_item_override"]["timeout_sec"], 240)
+        failed_ids = [rec["job_id"] for _, rec in prep_failed]
+        self.assertEqual(failed_ids, ["b_bad_timeout", "b_bool_timeout"])
+
+        # CLI defaults: run / batch / wait default --timeout to None; explicit --timeout preserved
+        parser = web_worker.build_arg_parser()
+        a_run_def = parser.parse_args(["run", "--mode", "coding", "--model", "carbon", "--worktree", str(self.work_dir), "--task", "x"])
+        self.assertIsNone(a_run_def.timeout)
+        a_run_exp = parser.parse_args(["run", "--mode", "coding", "--model", "carbon", "--worktree", str(self.work_dir), "--task", "x", "--timeout", "420"])
+        self.assertEqual(a_run_exp.timeout, 420)
+        a_batch_def = parser.parse_args(["batch", "--jobs-file", "m.json"])
+        self.assertIsNone(a_batch_def.timeout)
+        a_wait_def = parser.parse_args(["wait", "--job-id", "j1"])
+        self.assertIsNone(a_wait_def.timeout)
+        a_wait_exp = parser.parse_args(["wait", "--job-id", "j1", "--timeout", "0"])
+        self.assertEqual(a_wait_exp.timeout, 0)
+
+        # _cmd_run passes per-model timeout to prepare_job_record and timeout_sec=None to wait_for_jobs
+        seen_wait_kw: list[dict[str, Any]] = []
+
+        def fake_dispatch(jobs: list[dict[str, Any]], _cfg: dict[str, Any], **_kw: Any) -> list[dict[str, Any]]:
+            for j in jobs:
+                j["status"] = "dispatched"
+                j["dispatched_at"] = 1000.0
+                web_worker.save_job_record(self.state_dir, j)
+            return jobs
+
+        def fake_wait(jids: list[str], _cfg: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            seen_wait_kw.append(dict(kw))
+            rec = web_worker.load_job_record(self.state_dir, jids[0])
+            return {
+                "ok": True,
+                "total": 1,
+                "done_count": 1,
+                "failed_count": 0,
+                "timeout_count": 0,
+                "uncertain_count": 0,
+                "wall_sec": 1.0,
+                "jobs": [web_worker._summarize_job(rec, self.state_dir)],
+            }
+
+        with (
+            patch.object(web_worker, "dispatch_jobs", side_effect=fake_dispatch),
+            patch.object(web_worker, "wait_for_jobs", side_effect=fake_wait),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = web_worker._cmd_run(
+                parser.parse_args(
+                    [
+                        "run",
+                        "--job-id",
+                        "cmd_run_carbon_coding",
+                        "--mode",
+                        "coding",
+                        "--model",
+                        "carbon",
+                        "--worktree",
+                        str(self.work_dir),
+                        "--task",
+                        "implement",
+                    ]
+                ),
+                self.cfg,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(web_worker.load_job_record(self.state_dir, "cmd_run_carbon_coding")["timeout_sec"], 3600)
+            self.assertIsNone(seen_wait_kw[-1]["timeout_sec"])
+
+            rc2 = web_worker._cmd_run(
+                parser.parse_args(
+                    [
+                        "run",
+                        "--job-id",
+                        "cmd_run_explicit",
+                        "--mode",
+                        "coding",
+                        "--model",
+                        "carbon",
+                        "--worktree",
+                        str(self.work_dir),
+                        "--task",
+                        "implement",
+                        "--timeout",
+                        "420",
+                    ]
+                ),
+                self.cfg,
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(web_worker.load_job_record(self.state_dir, "cmd_run_explicit")["timeout_sec"], 420)
+
+    def test_active_grace_recent_bridge_call_and_active_cmds_allow_late_submit_done(self) -> None:
+        # Sub-test A: Recent bridge tool call (< 120s) grants grace past deadline -> bridge submit_done succeeds!
+        j_call = self._seed_running_job(
+            "grace_recent_call",
+            dispatched_at=1000.0,
+            timeout_sec=900,
+            last_call_epoch=1850.0,  # 50s before deadline 1900.0
+        )
+        clk_a = {"t": 1895.0, "submitted": False}
+
+        def step_a(sec: float) -> None:
+            clk_a["t"] += sec
+            if clk_a["t"] >= 1935.0 and not clk_a["submitted"]:
+                clk_a["submitted"] = True
+                # Job MUST still be running (not timeout!) so real BridgeService accepts submit_done!
+                self.assertEqual(web_worker.load_job_record(self.state_dir, "grace_recent_call")["status"], "running")
+                res_raw = self.service.handle_tool(
+                    "submit_done",
+                    {
+                        "job_id": "grace_recent_call",
+                        "attempt": 1,
+                        "result": {"verdict": "ok"},
+                        "summary_md": "Finished cleanly during active grace.",
+                    },
+                )
+                self.assertTrue(json.loads(res_raw)["ok"])
+
+        def forbid_rescue(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            raise AssertionError("Should not need browser rescue when recent bridge call / active cmd confirms activity")
+
+        res_a = web_worker.wait_for_jobs(
+            ["grace_recent_call"],
+            self.cfg,
+            timeout_sec=None,
+            poll_sec=10.0,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            rescue_fn=forbid_rescue,
+            now_fn=lambda: clk_a["t"],
+            sleep_fn=step_a,
+        )
+        self.assertTrue(res_a["ok"])
+        self.assertEqual(res_a["done_count"], 1)
+        self.assertEqual(res_a["jobs"][0]["status"], "done")
+        self.assertEqual(res_a["jobs"][0]["grace_reason"], "recent_bridge_call")
+        self.assertIsNotNone(res_a["jobs"][0]["grace_started_at"])
+        self.assertIsNotNone(web_worker.read_verified_done(j_call))
+
+        # Sub-test B: In-flight active command grants grace even when last bridge call is old (> 120s)
+        self._seed_running_job(
+            "grace_active_cmd",
+            dispatched_at=1000.0,
+            timeout_sec=900,
+            last_call_epoch=1500.0,  # 400s before deadline 1900.0!
+        )
+        clk_b = {"t": 1895.0, "submitted": False}
+        bridge_server.atomic_write_json(
+            bridge_server.active_cmds_path(self.state_dir),
+            {
+                "updated_at": 1895.0,
+                "bridge_pid": os.getpid(),
+                "pid": os.getpid(),
+                "total_active": 1,
+                "by_job": {"grace_active_cmd": 1},
+            },
+        )
+
+        def step_b(sec: float) -> None:
+            clk_b["t"] += sec
+            if clk_b["t"] >= 1945.0 and not clk_b["submitted"]:
+                clk_b["submitted"] = True
+                bridge_server.atomic_write_json(
+                    bridge_server.active_cmds_path(self.state_dir),
+                    {
+                        "updated_at": clk_b["t"],
+                        "bridge_pid": os.getpid(),
+                        "pid": os.getpid(),
+                        "total_active": 0,
+                        "by_job": {},
+                    },
+                )
+                self.assertEqual(web_worker.load_job_record(self.state_dir, "grace_active_cmd")["status"], "running")
+                res_raw = self.service.handle_tool(
+                    "submit_done",
+                    {
+                        "job_id": "grace_active_cmd",
+                        "attempt": 1,
+                        "result": {"verdict": "ok"},
+                        "summary_md": "Async command finished and submitted.",
+                    },
+                )
+                self.assertTrue(json.loads(res_raw)["ok"])
+
+        res_b = web_worker.wait_for_jobs(
+            ["grace_active_cmd"],
+            self.cfg,
+            timeout_sec=None,
+            poll_sec=10.0,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            rescue_fn=forbid_rescue,
+            now_fn=lambda: clk_b["t"],
+            sleep_fn=step_b,
+        )
+        self.assertTrue(res_b["ok"])
+        self.assertEqual(res_b["jobs"][0]["status"], "done")
+        self.assertEqual(res_b["jobs"][0]["grace_reason"], "active_commands")
+
+        # Sub-test C: Stale call from attempt 1 MUST NOT keep attempt 2 alive as recent_bridge_call
+        j_att = self._seed_running_job(
+            "grace_att_mismatch",
+            dispatched_at=1000.0,
+            timeout_sec=900,
+            attempt=2,
+            last_call_epoch=None,
+        )
+        cpath = bridge_server.call_log_path(self.state_dir, "grace_att_mismatch")
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        cpath.write_text(
+            json.dumps({"job_id": "grace_att_mismatch", "attempt": 1, "tool": "read_files", "epoch": 1890.0}) + "\n",
+            encoding="utf-8",
+        )
+        call_age, _ = web_worker._job_recent_bridge_call_age_sec(j_att, self.state_dir, now=1900.0)
+        self.assertIsNone(call_age)
+
+    def test_active_grace_webpage_still_generating_probe_and_stale_recheck_timeout_fencing(self) -> None:
+        # Sub-test A: Idle > 120s at deadline, live probe via real rescue_jobs confirms still_generating -> grace -> submit_done!
+        j_gen = self._seed_running_job(
+            "grace_web_gen",
+            dispatched_at=1000.0,
+            timeout_sec=900,
+            last_call_epoch=1500.0,  # 400s idle
+        )
+        clk_a = {"t": 1900.0, "probes": 0, "submitted": False}
+
+        def generating_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "create":
+                clk_a["probes"] += 1
+                return {"ok": True, "result": {"browserPageId": "p_gen"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {"ok": True, "text": 'button "停止回答" [ref=e99]\ntextbox "为 Gemini 输入提示" [ref=e40]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j_gen["chat_url"]}}
+                if "dom_generating" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"page_text": "正在思考...", "platform_err_text": "", "dom_generating": True})}}
+                if "turn_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"found": True, "turn_count": 1, "busy": True, "text": "正在思考..."})}}
+                if "button_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})}}
+                return {"ok": True, "result": {"result": True}}
+            raise AssertionError(f"Unexpected runner args: {args}")
+
+        def step_a(sec: float) -> None:
+            clk_a["t"] += sec
+            if clk_a["t"] >= 1930.0 and not clk_a["submitted"]:
+                clk_a["submitted"] = True
+                res_raw = self.service.handle_tool(
+                    "submit_done",
+                    {
+                        "job_id": "grace_web_gen",
+                        "attempt": 1,
+                        "result": {"verdict": "approved"},
+                        "summary_md": "Done after webpage still_generating grace.",
+                    },
+                )
+                self.assertTrue(json.loads(res_raw)["ok"])
+
+        res_a = web_worker.wait_for_jobs(
+            ["grace_web_gen"],
+            self.cfg,
+            timeout_sec=None,
+            poll_sec=10.0,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            runner=generating_runner,
+            now_fn=lambda: clk_a["t"],
+            sleep_fn=step_a,
+        )
+        self.assertTrue(res_a["ok"])
+        self.assertEqual(clk_a["probes"], 1)  # probed once at deadline, did NOT spam tabs during probe_fresh_sec!
+        self.assertEqual(res_a["jobs"][0]["status"], "done")
+        self.assertEqual(res_a["jobs"][0]["grace_reason"], "still_generating")
+
+        # Sub-test B: Stale still_generating (300s old) MUST trigger live re-probe -> page stopped -> timeout + bridge terminal fence!
+        j_stale = self._seed_running_job(
+            "grace_stale_dead",
+            dispatched_at=1000.0,
+            timeout_sec=900,
+            mode="coding",
+            last_call_epoch=1400.0,
+            last_rescue_check_at=1600.0,  # 300s stale at t=1900!
+            last_rescue_reason="still_generating",
+        )
+        clk_b = {"t": 1900.0, "probes": 0, "fills": 0}
+
+        def stopped_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "create":
+                clk_b["probes"] += 1
+                return {"ok": True, "result": {"browserPageId": "p_stop"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "fill":
+                clk_b["fills"] += 1
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {"ok": True, "text": 'textbox "为 Gemini 输入提示" [ref=e40]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j_stale["chat_url"]}}
+                if "dom_generating" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"page_text": "任务已完成。\n已完成", "platform_err_text": "", "dom_generating": False})}}
+                if "turn_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"found": True, "turn_count": 1, "busy": False, "text": "任务已完成。\n已完成"})}}
+                if "button_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})}}
+                return {"ok": True, "result": {"result": False}}
+            raise AssertionError(f"Unexpected runner args: {args}")
+
+        res_b = web_worker.wait_for_jobs(
+            ["grace_stale_dead"],
+            self.cfg,
+            timeout_sec=None,
+            poll_sec=10.0,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            runner=stopped_runner,
+            now_fn=lambda: clk_b["t"],
+            sleep_fn=lambda s: clk_b.__setitem__("t", clk_b["t"] + s),
+        )
+        self.assertFalse(res_b["ok"])
+        self.assertEqual(clk_b["probes"], 1)
+        self.assertEqual(clk_b["fills"], 0)  # post-deadline probe MUST NOT nudge stopped turn!
+        self.assertEqual(res_b["timeout_count"], 1)
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "grace_stale_dead")["status"], "timeout")
+
+        # bridge_server.py TERMINAL_JOB_STATUSES fence MUST strictly reject subsequent tool calls!
+        with self.assertRaisesRegex(PermissionError, r"terminal state 'timeout'"):
+            self.service.handle_tool(
+                "submit_done",
+                {"job_id": "grace_stale_dead", "attempt": 1, "result": {"late": True}, "summary_md": "too late"},
+            )
+        with self.assertRaisesRegex(PermissionError, r"terminal state 'timeout'"):
+            self.service.handle_tool(
+                "edit_file",
+                {"job_id": "grace_stale_dead", "attempt": 1, "path": "note.txt", "old_text": "hello", "new_text": "hack"},
+            )
+
+        # Sub-test C: Probe 1 sees still_generating, periodic re-probe after probe_fresh_sec sees stopped -> timeout!
+        j_flip = self._seed_running_job(
+            "grace_flip_stop",
+            dispatched_at=1000.0,
+            timeout_sec=900,
+            last_call_epoch=1400.0,
+        )
+        clk_c = {"t": 1900.0, "probes": 0}
+
+        def flip_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "create":
+                clk_c["probes"] += 1
+                return {"ok": True, "result": {"browserPageId": f"p_flip_{clk_c['probes']}"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            still_active = clk_c["probes"] == 1
+            if args[0] == "snapshot":
+                if still_active:
+                    return {"ok": True, "text": 'button "Stop generating" [ref=e99]\ntextbox "Enter a prompt for Gemini" [ref=e40]'}
+                return {"ok": True, "text": 'textbox "Enter a prompt for Gemini" [ref=e40]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j_flip["chat_url"]}}
+                if "dom_generating" in expr:
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "page_text": "Generating..." if still_active else "Idle response text here with enough length.",
+                                    "platform_err_text": "",
+                                    "dom_generating": still_active,
+                                }
+                            )
+                        },
+                    }
+                if "turn_count" in expr:
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "found": True,
+                                    "turn_count": 1,
+                                    "busy": still_active,
+                                    "text": "Generating..." if still_active else "Idle response text here.",
+                                }
+                            )
+                        },
+                    }
+                if "button_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})}}
+                return {"ok": True, "result": {"result": still_active}}
+            raise AssertionError(f"Unexpected runner args: {args}")
+
+        res_c = web_worker.wait_for_jobs(
+            ["grace_flip_stop"],
+            self.cfg,
+            timeout_sec=None,
+            poll_sec=10.0,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            runner=flip_runner,
+            now_fn=lambda: clk_c["t"],
+            sleep_fn=lambda s: clk_c.__setitem__("t", clk_c["t"] + s),
+        )
+        self.assertFalse(res_c["ok"])
+        self.assertEqual(clk_c["probes"], 2)
+        self.assertGreaterEqual(clk_c["t"], 1972.0)
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "grace_flip_stop")["status"], "timeout")
+
+        # Sub-test D: Card B approval dialog unlocked during deadline probe grants grace so submit_done lands!
+        self._seed_running_job(
+            "grace_approve_done",
+            dispatched_at=1000.0,
+            timeout_sec=900,
+            last_call_epoch=1400.0,
+        )
+        clk_d = {"t": 1900.0, "approved_once": False, "submitted": False}
+
+        def approve_rescue(_cfg: dict[str, Any], *, job_ids: list[str] | None = None, **_kw: Any) -> dict[str, Any]:
+            clk_d["approved_once"] = True
+            return {
+                "ok": True,
+                "approved": 1,
+                "actions": [{"job_id": (job_ids or ["grace_approve_done"])[0], "action": "approved", "status": "running"}],
+            }
+
+        def step_d(sec: float) -> None:
+            clk_d["t"] += sec
+            if clk_d["approved_once"] and not clk_d["submitted"]:
+                clk_d["submitted"] = True
+                res_raw = self.service.handle_tool(
+                    "submit_done",
+                    {"job_id": "grace_approve_done", "attempt": 1, "result": {"ok": True}, "summary_md": "Approved and done."},
+                )
+                self.assertTrue(json.loads(res_raw)["ok"])
+
+        res_d = web_worker.wait_for_jobs(
+            ["grace_approve_done"],
+            self.cfg,
+            timeout_sec=None,
+            poll_sec=10.0,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            rescue_fn=approve_rescue,
+            now_fn=lambda: clk_d["t"],
+            sleep_fn=step_d,
+        )
+        self.assertTrue(res_d["ok"])
+        self.assertEqual(res_d["jobs"][0]["status"], "done")
+        self.assertEqual(res_d["jobs"][0]["grace_reason"], "approved_dialog")
+
+    def test_batch_per_job_dispatched_at_timing_no_queue_penalty_and_independent_expiry(self) -> None:
+        # Sub-test A: Tail job queued behind slow head dispatch (240s > 100s timeout!) MUST NOT be killed while queued,
+        # and head expiring at its own deadline MUST NOT kill tail before tail's dispatched_at + timeout_sec!
+        clk = {"t": 0.0, "seq": 0, "tail_done": False}
+        url_by_page: dict[str, str] = {}
+
+        def slow_dispatch_orca(args: list[str], **_kw: Any) -> dict[str, Any]:
+            cmd = args[0]
+            if cmd == "tab" and args[1] == "create":
+                clk["seq"] += 1
+                pid = f"p_seq_{clk['seq']}"
+                url_by_page[pid] = "https://gemini.google.com/u/1/app?pli=1"
+                return {"ok": True, "result": {"browserPageId": pid}}
+            if cmd == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if cmd == "snapshot":
+                return {
+                    "ok": True,
+                    "text": (
+                        'button "取消选择 任务" [ref=e20]\n'
+                        'button "打开模式选择器，当前模式为“Neon”" [ref=e30]\n'
+                        'textbox "为 Gemini 输入提示" [ref=e40]'
+                    ),
+                }
+            if cmd == "eval":
+                pid = args[args.index("--page") + 1]
+                expr = args[args.index("--expression") + 1]
+                if "aria-pressed" in expr:
+                    return {"ok": True, "result": {"result": True}}
+                return {"ok": True, "result": {"result": url_by_page[pid]}}
+            if cmd == "fill":
+                return {"ok": True, "result": {"effects": {"page": {"lines": ['button "发送" [ref=e50]']}}}}
+            if cmd == "click":
+                pid = args[args.index("--page") + 1]
+                # Each job takes 120s to dispatch (> 100s timeout_sec!).
+                clk["t"] += 120.0
+                url_by_page[pid] = f"https://gemini.google.com/u/1/app/batchseq000{clk['seq']}"
+                return {"ok": True, "result": {}}
+            raise AssertionError(f"Unexpected args: {args}")
+
+        def batch_sleep(sec: float) -> None:
+            # Skip tiny intra-dispatch sleeps; advance clock during wait_for_jobs polling.
+            if sec < 1.0:
+                return
+            clk["t"] += sec
+            # Tail job was dispatched at t=240 (deadline 340); complete tail at t=310 (way past head deadline 220!)
+            if clk["t"] >= 310.0 and not clk["tail_done"]:
+                clk["tail_done"] = True
+                tail_rec = web_worker.load_job_record(self.state_dir, "batch_tail")
+                self.assertEqual(tail_rec["status"], "dispatched")
+                head_rec = web_worker.load_job_record(self.state_dir, "batch_head")
+                self.assertEqual(head_rec["status"], "timeout")
+                Path(tail_rec["done_file"]).write_text(
+                    json.dumps({"job_id": "batch_tail", "attempt": 1, "status": "done"}),
+                    encoding="utf-8",
+                )
+
+        items = [
+            {"job_id": "batch_head", "mode": "content", "model": "neon", "task": "head", "account": 1, "timeout_sec": 100},
+            {"job_id": "batch_tail", "mode": "content", "model": "neon", "task": "tail", "account": 1, "timeout_sec": 100},
+        ]
+        res = web_worker.execute_batch_items(
+            items,
+            self.cfg,
+            async_mode=False,
+            retries=0,
+            auto_rescue=False,
+            runner=slow_dispatch_orca,
+            now_fn=lambda: clk["t"],
+            sleep_fn=batch_sleep,
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["done_count"], 1)
+        self.assertEqual(res["timeout_count"], 1)
+        by_id = {j["job_id"]: j for j in res["jobs"]}
+        self.assertEqual(by_id["batch_head"]["status"], "timeout")
+        self.assertEqual(by_id["batch_tail"]["status"], "done")
+        head_disk = web_worker.load_job_record(self.state_dir, "batch_head")
+        tail_disk = web_worker.load_job_record(self.state_dir, "batch_tail")
+        self.assertEqual(head_disk["dispatched_at"], 120.0)
+        self.assertEqual(head_disk["deadline_at"], 220.0)
+        self.assertEqual(tail_disk["dispatched_at"], 240.0)
+        self.assertEqual(tail_disk["deadline_at"], 340.0)
+
+        # Sub-test B: Queued job in wait_for_jobs(timeout_sec=None) does NOT tick running clock until dispatched!
+        self._seed_running_job("q_first", dispatched_at=1000.0, timeout_sec=100, status="running")
+        j_queued = web_worker.prepare_job_record(
+            {"job_id": "q_later", "mode": "content", "model": "neon", "task": "queued", "account": 2, "timeout_sec": 100},
+            self.cfg,
+        )
+        self.assertEqual(j_queued["status"], "queued")
+        self.assertNotIn("dispatched_at", j_queued)
+
+        clk_q = {"t": 1000.0, "dispatched_q": False, "done_q": False}
+
+        def step_q(sec: float) -> None:
+            clk_q["t"] += sec
+            # At t=1150 (50s AFTER q_first timed out at 1100!), q_later finally gets dispatched.
+            if clk_q["t"] >= 1150.0 and not clk_q["dispatched_q"]:
+                clk_q["dispatched_q"] = True
+                self.assertEqual(web_worker.load_job_record(self.state_dir, "q_first")["status"], "timeout")
+                cur = web_worker.load_job_record(self.state_dir, "q_later")
+                self.assertEqual(cur["status"], "queued")
+                cur["status"] = "dispatched"
+                cur["attempt"] = 1
+                cur["active_attempt"] = 1
+                cur["attempts"] = 1
+                cur["dispatched_at"] = clk_q["t"]
+                cur["deadline_at"] = clk_q["t"] + 100.0
+                web_worker.save_job_record(self.state_dir, cur)
+            # q_later finishes at t=1230 (80s after its own dispatch at 1150, well within its 100s budget!)
+            if clk_q["t"] >= 1230.0 and not clk_q["done_q"]:
+                clk_q["done_q"] = True
+                Path(j_queued["done_file"]).write_text(
+                    json.dumps({"job_id": "q_later", "attempt": 1, "status": "done"}),
+                    encoding="utf-8",
+                )
+
+        res_q = web_worker.wait_for_jobs(
+            ["q_first", "q_later"],
+            self.cfg,
+            timeout_sec=None,
+            retries=0,
+            poll_sec=10.0,
+            auto_rescue=False,
+            now_fn=lambda: clk_q["t"],
+            sleep_fn=step_q,
+        )
+        by_q = {j["job_id"]: j for j in res_q["jobs"]}
+        self.assertEqual(by_q["q_first"]["status"], "timeout")
+        self.assertEqual(by_q["q_later"]["status"], "done")
+
+    def test_standalone_wait_reattach_old_job_zero_timeout_and_no_rescue_boundaries(self) -> None:
+        # Sub-test A: Standalone wait --timeout <N> reattaching to old running job MUST NOT 0-second kill!
+        j_old = self._seed_running_job(
+            "reattach_old",
+            dispatched_at=1000.0,
+            timeout_sec=900,  # original deadline 1900.0 is way in the past at t_start=5000.0!
+            last_call_epoch=1200.0,
+        )
+        clk_old = {"t": 5000.0, "done": False}
+
+        def step_old(sec: float) -> None:
+            clk_old["t"] += sec
+            if clk_old["t"] >= 5080.0 and not clk_old["done"]:
+                clk_old["done"] = True
+                self.assertEqual(web_worker.load_job_record(self.state_dir, "reattach_old")["status"], "running")
+                Path(j_old["done_file"]).write_text(
+                    json.dumps({"job_id": "reattach_old", "attempt": 1, "status": "done"}),
+                    encoding="utf-8",
+                )
+
+        res_old = web_worker.wait_for_jobs(
+            ["reattach_old"],
+            self.cfg,
+            timeout_sec=120,
+            poll_sec=10.0,
+            auto_rescue=False,
+            now_fn=lambda: clk_old["t"],
+            sleep_fn=step_old,
+        )
+        self.assertTrue(res_old["ok"])
+        self.assertEqual(res_old["jobs"][0]["status"], "done")
+
+        # Sub-test B: timeout_sec <= 0 immediately seals timeout without grace or browser probe (unless verified DONE.json!)
+        self._seed_running_job(
+            "zero_timeout_active",
+            dispatched_at=1000.0,
+            timeout_sec=900,
+            last_call_epoch=1000.0,  # brand-new call, yet explicit timeout_sec=0 MUST immediately timeout!
+        )
+        res_zero = web_worker.wait_for_jobs(
+            ["zero_timeout_active"],
+            self.cfg,
+            timeout_sec=0,
+            poll_sec=1.0,
+            auto_rescue=True,
+            rescue_fn=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Must not probe on timeout_sec <= 0")),
+            now_fn=lambda: 1005.0,
+            sleep_fn=lambda _s: (_ for _ in ()).throw(AssertionError("Must not sleep on timeout_sec <= 0")),
+        )
+        self.assertFalse(res_zero["ok"])
+        self.assertEqual(res_zero["timeout_count"], 1)
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "zero_timeout_active")["status"], "timeout")
+
+        # execute_batch_items(..., timeout_sec=0) MUST NOT open browser!
+        batch_zero = web_worker.execute_batch_items(
+            [{"job_id": "batch_zero_item", "mode": "content", "task": "x", "account": 1}],
+            self.cfg,
+            async_mode=False,
+            timeout_sec=0,
+            runner=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Must not open browser on timeout_sec=0")),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertFalse(batch_zero["ok"])
+        self.assertEqual(batch_zero["timeout_count"], 1)
+        self.assertEqual(batch_zero["jobs"][0]["status"], "timeout")
+
+        # Sub-test C: auto_rescue=False NEVER triggers browser probe at deadline (idle -> immediate timeout; recent call -> pure-fs grace)
+        self._seed_running_job(
+            "no_rescue_idle",
+            dispatched_at=1000.0,
+            timeout_sec=900,
+            last_call_epoch=1400.0,
+        )
+        res_nri = web_worker.wait_for_jobs(
+            ["no_rescue_idle"],
+            self.cfg,
+            timeout_sec=None,
+            poll_sec=10.0,
+            auto_rescue=False,
+            rescue_fn=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Must not call rescue_fn when auto_rescue=False")),
+            now_fn=lambda: 1900.0,
+            sleep_fn=lambda _s: (_ for _ in ()).throw(AssertionError("Should timeout immediately without sleeping")),
+        )
+        self.assertFalse(res_nri["ok"])
+        self.assertEqual(res_nri["timeout_count"], 1)
+
+        j_nra = self._seed_running_job(
+            "no_rescue_active_call",
+            dispatched_at=1000.0,
+            timeout_sec=900,
+            last_call_epoch=1880.0,  # 20s ago -> pure-fs grace without browser rescue!
+        )
+        clk_nra = {"t": 1900.0, "done": False}
+
+        def step_nra(sec: float) -> None:
+            clk_nra["t"] += sec
+            if clk_nra["t"] >= 1920.0 and not clk_nra["done"]:
+                clk_nra["done"] = True
+                Path(j_nra["done_file"]).write_text(
+                    json.dumps({"job_id": "no_rescue_active_call", "attempt": 1, "status": "done"}),
+                    encoding="utf-8",
+                )
+
+        res_nra = web_worker.wait_for_jobs(
+            ["no_rescue_active_call"],
+            self.cfg,
+            timeout_sec=None,
+            poll_sec=10.0,
+            auto_rescue=False,
+            rescue_fn=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Must not call rescue_fn when auto_rescue=False")),
+            now_fn=lambda: clk_nra["t"],
+            sleep_fn=step_nra,
+        )
+        self.assertTrue(res_nra["ok"])
+        self.assertEqual(res_nra["jobs"][0]["status"], "done")
+
+    def test_deadline_probe_busy_deferral_lock_race_and_cli_batch_wait_none_timeout(self) -> None:
+        # 1. Momentary skipped_ui_busy during deadline probe defers instead of false-killing; next poll confirms & finishes
+        self._seed_running_job(
+            "grace_busy_defer",
+            dispatched_at=1000.0,
+            timeout_sec=900,
+            last_call_epoch=1400.0,
+        )
+        clk_busy = {"t": 1900.0, "calls": 0}
+
+        def busy_then_gen_rescue(_cfg: dict[str, Any], *, job_ids: list[str] | None = None, **_kw: Any) -> dict[str, Any]:
+            clk_busy["calls"] += 1
+            jid = (job_ids or ["grace_busy_defer"])[0]
+            if clk_busy["calls"] == 1:
+                return {"ok": True, "skipped_ui_busy": 1, "actions": [{"job_id": jid, "action": "skipped_ui_busy", "status": "running"}]}
+            # Second probe succeeds and job submits done!
+            self.service.handle_tool(
+                "submit_done",
+                {"job_id": jid, "attempt": 1, "result": {"ok": True}, "summary_md": "Done after lock yield."},
+            )
+            return {"ok": True, "actions": [{"job_id": jid, "action": "already_done", "status": "done"}]}
+
+        res_busy = web_worker.wait_for_jobs(
+            ["grace_busy_defer"],
+            self.cfg,
+            timeout_sec=None,
+            poll_sec=5.0,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            rescue_fn=busy_then_gen_rescue,
+            now_fn=lambda: clk_busy["t"],
+            sleep_fn=lambda s: clk_busy.__setitem__("t", clk_busy["t"] + s),
+        )
+        self.assertTrue(res_busy["ok"])
+        self.assertEqual(clk_busy["calls"], 2)
+        self.assertEqual(res_busy["jobs"][0]["status"], "done")
+
+        # 2. Fresh bridge call arriving during deadline probe aborts timeout under job_lock!
+        j_race = self._seed_running_job(
+            "grace_probe_race",
+            dispatched_at=1000.0,
+            timeout_sec=900,
+            last_call_epoch=1400.0,
+        )
+        clk_race = {"t": 1900.0, "probed": False, "done": False}
+
+        def racing_probe(_cfg: dict[str, Any], *, job_ids: list[str] | None = None, **_kw: Any) -> dict[str, Any]:
+            clk_race["probed"] = True
+            jid = (job_ids or ["grace_probe_race"])[0]
+            # Simulate a live bridge call arriving right while browser probe returned noop!
+            cpath = bridge_server.call_log_path(self.state_dir, jid)
+            with cpath.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"job_id": jid, "attempt": 1, "tool": "edit_file", "ok": True, "epoch": 1900.0}) + "\n")
+            return {"ok": True, "actions": [{"job_id": jid, "action": "noop", "status": "running"}]}
+
+        def step_race(sec: float) -> None:
+            clk_race["t"] += sec
+            if clk_race["probed"] and not clk_race["done"]:
+                clk_race["done"] = True
+                self.assertEqual(web_worker.load_job_record(self.state_dir, "grace_probe_race")["status"], "running")
+                Path(j_race["done_file"]).write_text(
+                    json.dumps({"job_id": "grace_probe_race", "attempt": 1, "status": "done"}),
+                    encoding="utf-8",
+                )
+
+        res_race = web_worker.wait_for_jobs(
+            ["grace_probe_race"],
+            self.cfg,
+            timeout_sec=None,
+            poll_sec=5.0,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            rescue_fn=racing_probe,
+            now_fn=lambda: clk_race["t"],
+            sleep_fn=step_race,
+        )
+        self.assertTrue(res_race["ok"])
+        self.assertEqual(res_race["jobs"][0]["status"], "done")
+
+        # 3. _cmd_batch & _cmd_wait handle default timeout=None cleanly without TypeError
+        manifest_path = self.base / "manifest_none_timeout.json"
+        manifest_path.write_text(
+            json.dumps(
+                [
+                    {"job_id": "cli_neon", "mode": "coding", "model": "neon", "worktree": str(self.work_dir), "task": "n"},
+                    {"job_id": "cli_crev", "mode": "review", "model": "carbon", "worktree": str(self.work_dir), "task": "r"},
+                    {"job_id": "cli_ccod", "mode": "coding", "model": "carbon", "worktree": str(self.work_dir), "task": "c"},
+                    {"job_id": "cli_cust", "mode": "coding", "model": "carbon", "worktree": str(self.work_dir), "task": "x", "timeout_sec": 300},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        seen_batch_timeout: list[Any] = []
+        seen_wait_timeout: list[Any] = []
+
+        def stub_exec_batch(items: list[Any], cfg: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            seen_batch_timeout.append(kw.get("timeout_sec"))
+            prep, failed = web_worker.prepare_batch_records(
+                items, cfg, default_timeout_sec=kw.get("timeout_sec")
+            )
+            self.assertEqual(failed, [])
+            by_id = {r["job_id"]: r for _, r in prep}
+            self.assertEqual(by_id["cli_neon"]["timeout_sec"], 900)
+            self.assertEqual(by_id["cli_crev"]["timeout_sec"], 1800)
+            self.assertEqual(by_id["cli_ccod"]["timeout_sec"], 3600)
+            self.assertEqual(by_id["cli_cust"]["timeout_sec"], 300)
+            return {
+                "ok": True,
+                "async": True,
+                "total": len(prep),
+                "failed_count": 0,
+                "jobs": [web_worker._summarize_job(r, self.state_dir) for _, r in prep],
+            }
+
+        def stub_wait(jids: list[str], _cfg: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            seen_wait_timeout.append(kw.get("timeout_sec"))
+            return {
+                "ok": True,
+                "total": len(jids),
+                "done_count": len(jids),
+                "failed_count": 0,
+                "timeout_count": 0,
+                "uncertain_count": 0,
+                "wall_sec": 0.1,
+                "jobs": [web_worker._summarize_job(web_worker.load_job_record(self.state_dir, j), self.state_dir) for j in jids],
+            }
+
+        parser = web_worker.build_arg_parser()
+        with (
+            patch.object(web_worker, "execute_batch_items", side_effect=stub_exec_batch),
+            patch.object(web_worker, "wait_for_jobs", side_effect=stub_wait),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc_b = web_worker._cmd_batch(
+                parser.parse_args(["batch", "--jobs-file", str(manifest_path), "--async"]),
+                self.cfg,
+            )
+            self.assertEqual(rc_b, 0)
+            rc_w = web_worker._cmd_wait(
+                parser.parse_args(["wait", "--job-id", "cli_ccod"]),
+                self.cfg,
+            )
+            self.assertEqual(rc_w, 0)
+            rc_w2 = web_worker._cmd_wait(
+                parser.parse_args(["wait", "--job-id", "cli_ccod", "--timeout", "180"]),
+                self.cfg,
+            )
+            self.assertEqual(rc_w2, 0)
+
+        self.assertEqual(seen_batch_timeout, [None])
+        self.assertEqual(seen_wait_timeout, [None, 180])
+
+
+class R1BlindReviewGraceTimeoutFixesTests(unittest.TestCase):
+    """Deterministic offline regression suite covering active-grace lock deferral, readonly dc probe, attempt-bound retry, and pid-aware queue guards."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.base = Path(self._tmp.name)
+        self.state_dir = self.base / "state"
+        self.work_dir = self.base / "worktree"
+        self.work_dir.mkdir(parents=True)
+        (self.work_dir / "sample.txt").write_text("alpha\nbeta\n", encoding="utf-8", newline="\n")
+        self.cfg_path = self.base / "config.json"
+        self.cfg_path.write_text(
+            json.dumps(
+                {
+                    "local_host": "127.0.0.1",
+                    "local_port": 18791,
+                    "secret_path": VALID_TEST_SECRET,
+                    "public_url": f"https://example.invalid{VALID_TEST_SECRET}",
+                    "state_dir": str(self.state_dir),
+                    "accounts": [1, 2],
+                    "default_backend": "bridge",
+                    "default_model": "neon",
+                    "browser_driver": "orca",
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.cfg = bridge_server.load_config(self.cfg_path)
+        self.service = bridge_server.BridgeService(self.state_dir, secret_path=VALID_TEST_SECRET)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _seed_job(
+        self,
+        jid: str,
+        *,
+        status: str = "running",
+        backend: str = "bridge",
+        dispatched_at: float | None = 1000.0,
+        timeout_sec: int = 900,
+        attempt: int = 1,
+        account: int = 1,
+        last_call_epoch: float | None = None,
+        chat_url: str | None = None,
+    ) -> dict[str, Any]:
+        job = web_worker.prepare_job_record(
+            {
+                "job_id": jid,
+                "mode": "coding",
+                "model": "neon",
+                "backend": backend,
+                "worktree": str(self.work_dir),
+                "task": f"task {jid}",
+                "account": account,
+                "timeout_sec": timeout_sec,
+            },
+            self.cfg,
+        )
+        job["status"] = status
+        job["attempt"] = attempt
+        job["active_attempt"] = attempt
+        job["attempts"] = attempt
+        if dispatched_at is not None:
+            job["created_at"] = dispatched_at - 10.0
+            job["dispatched_at"] = dispatched_at
+            job["deadline_at"] = round(dispatched_at + float(timeout_sec), 3)
+        job["chat_url"] = (
+            chat_url
+            if chat_url is not None
+            else f"https://gemini.google.com/u/{account}/app/r1{jid.replace('_', '')[:12]}"
+        )
+        web_worker.save_job_record(self.state_dir, job)
+        if last_call_epoch is not None:
+            cp = bridge_server.call_log_path(self.state_dir, jid)
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            cp.write_text(
+                json.dumps(
+                    {
+                        "job_id": jid,
+                        "attempt": attempt,
+                        "tool": "read_files",
+                        "ok": True,
+                        "epoch": last_call_epoch,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        return job
+
+    def test_r1_b1_multi_job_lock_busy_never_timeouts_unprobed_tail_and_separates_telemetry(self) -> None:
+        # Hold real Orca global BrowserUILock during Poll 1 while TWO jobs expire simultaneously!
+        j1 = self._seed_job("b1_head", dispatched_at=1000.0, timeout_sec=900, last_call_epoch=1400.0, account=1)
+        j2 = self._seed_job("b1_tail", dispatched_at=1000.0, timeout_sec=900, last_call_epoch=1400.0, account=2)
+
+        clk = {"t": 1900.0, "polls": 0, "probed_urls": []}
+        ui_lock = web_worker.BrowserUILock(self.state_dir, timeout_sec=1.0)
+        ui_lock.acquire()
+        lock_state = {"held": True}
+
+        def generating_for_tail_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "create":
+                url = args[args.index("--url") + 1]
+                clk["probed_urls"].append(url)
+                pid = "p_b1_tail" if "b1tail" in url else "p_b1_head"
+                return {"ok": True, "result": {"browserPageId": pid}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            pid = args[args.index("--page") + 1] if "--page" in args else ""
+            is_tail = pid == "p_b1_tail"
+            if args[0] == "snapshot":
+                if is_tail:
+                    return {"ok": True, "text": 'button "Stop generating" [ref=e99]\ntextbox "Enter a prompt for Gemini" [ref=e40]'}
+                return {"ok": True, "text": 'textbox "Enter a prompt for Gemini" [ref=e40]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j2["chat_url"] if is_tail else j1["chat_url"]}}
+                if "dom_generating" in expr:
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "page_text": "Working..." if is_tail else "Stopped body text with enough chars.",
+                                    "platform_err_text": "",
+                                    "dom_generating": is_tail,
+                                }
+                            )
+                        },
+                    }
+                if "turn_count" in expr:
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "found": True,
+                                    "turn_count": 1,
+                                    "busy": is_tail,
+                                    "text": "Working..." if is_tail else "Stopped body text with enough chars.",
+                                }
+                            )
+                        },
+                    }
+                if "button_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})}}
+                return {"ok": True, "result": {"result": is_tail}}
+            raise AssertionError(f"Unexpected args: {args}")
+
+        def step_sleep(sec: float) -> None:
+            clk["polls"] += 1
+            clk["t"] += sec
+            if clk["polls"] == 1:
+                # Right after Poll 1 (lock busy): NEITHER job may be timeout; BOTH must be deferred (not fake active grace)!
+                r1 = web_worker.load_job_record(self.state_dir, "b1_head")
+                r2 = web_worker.load_job_record(self.state_dir, "b1_tail")
+                self.assertEqual(r1["status"], "running")
+                self.assertEqual(r2["status"], "running")
+                self.assertIsNone(r1.get("grace_reason"))
+                self.assertIsNone(r2.get("grace_reason"))
+                self.assertEqual(r1.get("deadline_probe_deferred_reason"), "skipped_ui_busy")
+                self.assertEqual(r2.get("deadline_probe_deferred_reason"), "skipped_ui_busy")
+                if lock_state["held"]:
+                    ui_lock.release()
+                    lock_state["held"] = False
+            elif clk["polls"] == 2:
+                # Poll 2 probed both: b1_head stopped -> timeout, b1_tail confirmed still_generating -> submits done!
+                self.assertEqual(web_worker.load_job_record(self.state_dir, "b1_head")["status"], "timeout")
+                r2_live = web_worker.load_job_record(self.state_dir, "b1_tail")
+                self.assertEqual(r2_live["status"], "running")
+                self.assertEqual(r2_live.get("grace_reason"), "still_generating")
+                self.assertIsNone(r2_live.get("deadline_probe_deferred_reason"))
+                self.service.handle_tool(
+                    "submit_done",
+                    {"job_id": "b1_tail", "attempt": 1, "result": {"ok": True}, "summary_md": "Tail finished."},
+                )
+
+        try:
+            with patch.object(web_worker, "DEFAULT_WAIT_RESCUE_LOCK_TIMEOUT_SEC", 0.08):
+                res = web_worker.wait_for_jobs(
+                    ["b1_head", "b1_tail"],
+                    self.cfg,
+                    timeout_sec=None,
+                    poll_sec=5.0,
+                    auto_rescue=True,
+                    rescue_idle_sec=120.0,
+                    runner=generating_for_tail_runner,
+                    now_fn=lambda: clk["t"],
+                    sleep_fn=step_sleep,
+                )
+        finally:
+            if lock_state["held"]:
+                ui_lock.release()
+
+        by_id = {j["job_id"]: j for j in res["jobs"]}
+        self.assertEqual(by_id["b1_head"]["status"], "timeout")
+        self.assertEqual(by_id["b1_tail"]["status"], "done")
+        self.assertEqual(len(clk["probed_urls"]), 2)
+
+    def test_r1_b2_dispatched_zero_call_and_dc_jobs_get_readonly_generating_grace_without_nudge(self) -> None:
+        # Sub-test A: dispatched (0-call bridge) job actively generating -> grace without nudging -> submits done!
+        j_disp = self._seed_job("b2_disp_gen", status="dispatched", dispatched_at=1000.0, timeout_sec=900)
+        clk_d = {"t": 1900.0, "probes": 0, "fills": 0, "clicks": 0, "done": False}
+
+        def disp_gen_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "create":
+                clk_d["probes"] += 1
+                return {"ok": True, "result": {"browserPageId": "p_b2d"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "fill":
+                clk_d["fills"] += 1
+                return {"ok": True, "result": {}}
+            if args[0] == "click":
+                clk_d["clicks"] += 1
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {"ok": True, "text": 'button "Stop generating" [ref=e99]\ntextbox "Enter a prompt for Gemini" [ref=e40]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j_disp["chat_url"]}}
+                if "dom_generating" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"page_text": "Working on repo", "platform_err_text": "", "dom_generating": True})}}
+                if "turn_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"found": True, "turn_count": 1, "busy": True, "text": "Working on repo"})}}
+                if "button_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})}}
+                return {"ok": True, "result": {"result": True}}
+            raise AssertionError(f"Unexpected args: {args}")
+
+        def step_d(sec: float) -> None:
+            clk_d["t"] += sec
+            if not clk_d["done"]:
+                clk_d["done"] = True
+                self.assertEqual(web_worker.load_job_record(self.state_dir, "b2_disp_gen")["status"], "dispatched")
+                self.service.handle_tool("claim_job", {"job_id": "b2_disp_gen", "attempt": 1})
+                self.service.handle_tool(
+                    "submit_done",
+                    {"job_id": "b2_disp_gen", "attempt": 1, "result": {"ok": True}, "summary_md": "0-call job finished."},
+                )
+
+        res_d = web_worker.wait_for_jobs(
+            ["b2_disp_gen"],
+            self.cfg,
+            timeout_sec=None,
+            retries=0,
+            poll_sec=10.0,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            runner=disp_gen_runner,
+            now_fn=lambda: clk_d["t"],
+            sleep_fn=step_d,
+        )
+        self.assertTrue(res_d["ok"])
+        self.assertEqual(clk_d["probes"], 1)
+        self.assertEqual(clk_d["fills"], 0)
+        self.assertEqual(clk_d["clicks"], 0)
+        self.assertEqual(res_d["jobs"][0]["grace_reason"], "still_generating")
+
+        # Sub-test B: dc backend job actively generating -> readonly liveness probe grants grace (0 clicks/fills) -> DONE.json wins!
+        j_dc = self._seed_job("b2_dc_gen", status="dispatched", backend="dc", dispatched_at=1000.0, timeout_sec=900, account=2)
+        clk_dc = {"t": 1900.0, "probes": 0, "clicks": 0, "fills": 0, "done": False}
+
+        def dc_gen_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "create":
+                clk_dc["probes"] += 1
+                return {"ok": True, "result": {"browserPageId": "p_b2dc"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "click":
+                clk_dc["clicks"] += 1
+                return {"ok": True, "result": {}}
+            if args[0] == "fill":
+                clk_dc["fills"] += 1
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {"ok": True, "text": 'button "停止回答" [ref=e99]\ntextbox "为 Gemini 输入提示" [ref=e40]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j_dc["chat_url"]}}
+                if "dom_generating" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"page_text": "DC generating", "platform_err_text": "", "dom_generating": True})}}
+                if "turn_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"found": True, "turn_count": 1, "busy": True, "text": "DC generating"})}}
+                return {"ok": True, "result": {"result": True}}
+            raise AssertionError(f"Unexpected args: {args}")
+
+        def step_dc(sec: float) -> None:
+            clk_dc["t"] += sec
+            if not clk_dc["done"]:
+                clk_dc["done"] = True
+                self.assertEqual(web_worker.load_job_record(self.state_dir, "b2_dc_gen")["status"], "dispatched")
+                Path(j_dc["done_file"]).write_text(
+                    json.dumps({"job_id": "b2_dc_gen", "attempt": 1, "status": "done"}),
+                    encoding="utf-8",
+                )
+
+        res_dc = web_worker.wait_for_jobs(
+            ["b2_dc_gen"],
+            self.cfg,
+            timeout_sec=None,
+            retries=0,
+            poll_sec=10.0,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            runner=dc_gen_runner,
+            now_fn=lambda: clk_dc["t"],
+            sleep_fn=step_dc,
+        )
+        self.assertTrue(res_dc["ok"])
+        self.assertEqual(clk_dc["probes"], 1)
+        self.assertEqual(clk_dc["clicks"], 0)
+        self.assertEqual(clk_dc["fills"], 0)
+        self.assertEqual(res_dc["jobs"][0]["grace_reason"], "still_generating")
+
+        # Sub-test C: dc job NOT generating at deadline -> cleanly seals timeout after 1 readonly probe!
+        j_dc_dead = self._seed_job("b2_dc_dead", status="dispatched", backend="dc", dispatched_at=1000.0, timeout_sec=900, account=2)
+        dc_dead_probes = {"n": 0}
+
+        def dc_dead_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "create":
+                dc_dead_probes["n"] += 1
+                return {"ok": True, "result": {"browserPageId": "p_b2dcd"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {"ok": True, "text": 'textbox "为 Gemini 输入提示" [ref=e40]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j_dc_dead["chat_url"]}}
+                if "dom_generating" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"page_text": "All done text here.", "platform_err_text": "", "dom_generating": False})}}
+                if "turn_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"found": True, "turn_count": 1, "busy": False, "text": "All done text here."})}}
+                return {"ok": True, "result": {"result": False}}
+            raise AssertionError(f"Unexpected args: {args}")
+
+        res_dc_dead = web_worker.wait_for_jobs(
+            ["b2_dc_dead"],
+            self.cfg,
+            timeout_sec=None,
+            retries=0,
+            poll_sec=10.0,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            runner=dc_dead_runner,
+            now_fn=lambda: 1900.0,
+            sleep_fn=lambda _s: (_ for _ in ()).throw(AssertionError("Should timeout immediately without sleeping")),
+        )
+        self.assertFalse(res_dc_dead["ok"])
+        self.assertEqual(dc_dead_probes["n"], 1)
+        self.assertEqual(res_dc_dead["timeout_count"], 1)
+
+    def test_r1_b3_completed_static_prose_with_running_never_extends_grace(self) -> None:
+        # Exact reproduction: no Stop button, dom_generating=False, busy=False, static prose contains "running"!
+        j_prose = self._seed_job("b3_prose_running", dispatched_at=1000.0, timeout_sec=900, last_call_epoch=1200.0)
+        prose_text = "Finished running the checks. All passed. Done"
+        probes = {"n": 0}
+
+        def static_prose_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "create":
+                probes["n"] += 1
+                if probes["n"] > 3:
+                    raise AssertionError("B3 regression: static completed prose looped grace probes!")
+                return {"ok": True, "result": {"browserPageId": "p_b3"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {"ok": True, "text": 'textbox "Enter a prompt for Gemini" [ref=e40]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j_prose["chat_url"]}}
+                if "dom_generating" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"page_text": prose_text, "platform_err_text": "", "dom_generating": False})}}
+                if "turn_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"found": True, "turn_count": 1, "busy": False, "text": prose_text})}}
+                if "button_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})}}
+                return {"ok": True, "result": {"result": False}}
+            raise AssertionError(f"Unexpected args: {args}")
+
+        clk = {"t": 5000.0}
+        res = web_worker.wait_for_jobs(
+            ["b3_prose_running"],
+            self.cfg,
+            timeout_sec=None,
+            poll_sec=10.0,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            runner=static_prose_runner,
+            now_fn=lambda: clk["t"],
+            sleep_fn=lambda s: clk.__setitem__("t", clk["t"] + s),
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(probes["n"], 1)  # Immediately timed out on first probe, NOT looping every 72s!
+        self.assertEqual(res["timeout_count"], 1)
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "b3_prose_running")["status"], "timeout")
+
+        # Even if standalone pre-deadline rescue ran on that static prose, it MUST NOT report still_generating!
+        j_prose2 = self._seed_job("b3_prose_pre", dispatched_at=1000.0, timeout_sec=900, last_call_epoch=1200.0)
+        res_pre = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["b3_prose_pre"],
+            idle_sec=120.0,
+            max_nudges=0,
+            stale_reap_sec=99999.0,
+            runner=lambda a, **kw: (
+                {"ok": True, "result": {"result": j_prose2["chat_url"]}}
+                if a[0] == "eval" and a[a.index("--expression") + 1] == "location.href"
+                else static_prose_runner(a, **kw)
+            ),
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: 1500.0,
+        )
+        self.assertNotEqual(res_pre["actions"][0]["action"], "still_generating")
+
+    def test_r1_b4_live_bridge_call_during_probe_aborts_stale_reap_and_reattach_respects_window(self) -> None:
+        # Sub-test A: Job idle 3602s (> stale_reap_sec=3600s); during page render real BridgeService read_files succeeds!
+        # Stale reap MUST re-check inside job_lock and abort timeout -> subsequent submit_done succeeds!
+        j_live = self._seed_job("b4_mid_probe_call", dispatched_at=1000.0, timeout_sec=900, last_call_epoch=1000.0)
+        real_now = round(time.time(), 3)
+        # Align timestamps around real wall time so BridgeService's real time.time() call_log epoch is fresh!
+        j_live["dispatched_at"] = real_now - 3602.0
+        j_live["deadline_at"] = real_now - 2702.0
+        web_worker.save_job_record(self.state_dir, j_live)
+        cp = bridge_server.call_log_path(self.state_dir, "b4_mid_probe_call")
+        cp.write_text(
+            json.dumps({"job_id": "b4_mid_probe_call", "attempt": 1, "tool": "claim_job", "ok": True, "epoch": real_now - 3602.0}) + "\n",
+            encoding="utf-8",
+        )
+
+        called_bridge = {"done": False}
+
+        def mid_render_read_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "create":
+                return {"ok": True, "result": {"browserPageId": "p_b4"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                if not called_bridge["done"]:
+                    called_bridge["done"] = True
+                    # Real BridgeService executes read_files right during page render!
+                    rf = self.service.handle_tool("read_files", {"job_id": "b4_mid_probe_call", "attempt": 1, "paths": ["sample.txt"]})
+                    self.assertIn("alpha", rf)
+                return {"ok": True, "text": 'textbox "Enter a prompt for Gemini" [ref=e40]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j_live["chat_url"]}}
+                if "dom_generating" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"page_text": "Idle text content longer than forty characters.", "platform_err_text": "", "dom_generating": False})}}
+                if "turn_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"found": True, "turn_count": 1, "busy": False, "text": "Idle text content."})}}
+                if "button_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})}}
+                return {"ok": True, "result": {"result": False}}
+            raise AssertionError(f"Unexpected args: {args}")
+
+        # 1) Direct rescue_jobs with stale_reap_sec=3600 MUST abort reap inside job_lock!
+        r_direct = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["b4_mid_probe_call"],
+            idle_sec=120.0,
+            max_nudges=0,
+            stale_reap_sec=3600.0,
+            runner=mid_render_read_runner,
+            sleep_fn=lambda _s: None,
+            now_fn=time.time,
+        )
+        self.assertEqual(r_direct["reaped"], 0)
+        self.assertEqual(r_direct["actions"][0]["action"], "skipped_not_idle")
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "b4_mid_probe_call")["status"], "running")
+
+        # Subsequent real submit_done MUST succeed (NOT rejected as timeout)!
+        sd = json.loads(
+            self.service.handle_tool(
+                "submit_done",
+                {"job_id": "b4_mid_probe_call", "attempt": 1, "result": {"ok": True}, "summary_md": "Survived stale reap race."},
+            )
+        )
+        self.assertTrue(sd["ok"])
+
+        # Sub-test B (Advisory): wait --timeout 120 reattaching to 3800s-idle job MUST NOT be immediately stale-reaped at t_start!
+        j_old = self._seed_job("b4_reattach_old_idle", dispatched_at=1000.0, timeout_sec=900, last_call_epoch=1200.0)
+        clk_o = {"t": 5000.0, "done": False}  # idle 3800s > stale_reap_sec=3600!
+
+        def idle_noop_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "create":
+                return {"ok": True, "result": {"browserPageId": "p_b4old"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {"ok": True, "text": 'textbox "Enter a prompt for Gemini" [ref=e40]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j_old["chat_url"]}}
+                if "dom_generating" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"page_text": "Still waiting quietly with enough characters.", "platform_err_text": "", "dom_generating": False})}}
+                if "turn_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"found": True, "turn_count": 1, "busy": False, "text": "Still waiting quietly."})}}
+                if "button_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})}}
+                return {"ok": True, "result": {"result": False}}
+            raise AssertionError(f"Unexpected args: {args}")
+
+        def step_o(sec: float) -> None:
+            clk_o["t"] += sec
+            if clk_o["t"] >= 5060.0 and not clk_o["done"]:
+                clk_o["done"] = True
+                # MUST still be running (NOT immediately reaped at t=5000 by stale_reap_sec=3600)!
+                self.assertEqual(web_worker.load_job_record(self.state_dir, "b4_reattach_old_idle")["status"], "running")
+                Path(j_old["done_file"]).write_text(
+                    json.dumps({"job_id": "b4_reattach_old_idle", "attempt": 1, "status": "done"}),
+                    encoding="utf-8",
+                )
+
+        res_o = web_worker.wait_for_jobs(
+            ["b4_reattach_old_idle"],
+            self.cfg,
+            timeout_sec=120,
+            poll_sec=10.0,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            stale_reap_sec=3600.0,
+            runner=idle_noop_runner,
+            now_fn=lambda: clk_o["t"],
+            sleep_fn=step_o,
+        )
+        self.assertTrue(res_o["ok"])
+        self.assertEqual(res_o["jobs"][0]["status"], "done")
+
+    def test_r1_b5_retry_attempt_switch_isolation_and_queued_state_cleanup(self) -> None:
+        # Sub-test A: Retry queued at t=1899, real claim_job lands at t=1900, _reserve_job_attempt runs at t=1901 (>= 1900)
+        # -> MUST check attempt & calls BEFORE deadline and promote to running (NEVER seal timeout)!
+        self._seed_job("b5_retry_call_race", status="dispatched", dispatched_at=1000.0, timeout_sec=900)
+        self.service.handle_tool("claim_job", {"job_id": "b5_retry_call_race", "attempt": 1})
+        should_fire, rec_after, _ = web_worker._reserve_job_attempt(
+            self.state_dir,
+            "b5_retry_call_race",
+            1,
+            now_fn=lambda: 1901.0,
+            deadline_at=1900.0,
+            timeout_sec=900.0,
+            expected_attempt=1,
+            max_retries=1,
+        )
+        self.assertFalse(should_fire)
+        self.assertEqual(rec_after["status"], "running")
+        self.assertEqual(rec_after["active_attempt"], 1)
+
+        # Sub-test B: Attempt bumps from 1 -> 2 DURING attempt-1 deadline probe; attempt-1 noop MUST NOT kill attempt 2!
+        j_bump = self._seed_job("b5_probe_bump", status="running", dispatched_at=1000.0, timeout_sec=900, last_call_epoch=1400.0)
+        clk_b = {"t": 1900.0, "bumped": False, "done": False}
+
+        def bumping_probe(_cfg: dict[str, Any], *, job_ids: list[str] | None = None, **_kw: Any) -> dict[str, Any]:
+            jid = (job_ids or ["b5_probe_bump"])[0]
+            if not clk_b["bumped"]:
+                clk_b["bumped"] = True
+                # Concurrent retry switches job to attempt 2 with fresh dispatched_at=1902, deadline=2802!
+                cur = web_worker.load_job_record(self.state_dir, jid)
+                cur["attempt"] = 2
+                cur["active_attempt"] = 2
+                cur["attempts"] = 2
+                cur["status"] = "dispatched"
+                cur["dispatched_at"] = 1902.0
+                cur["deadline_at"] = 2802.0
+                web_worker.save_job_record(self.state_dir, cur)
+                clk_b["t"] = 1903.0
+                # Returns attempt-1 noop!
+                return {"ok": True, "actions": [{"job_id": jid, "action": "noop", "status": "running"}]}
+            return {"ok": True, "actions": [{"job_id": jid, "action": "noop", "status": "running"}]}
+
+        def step_b(sec: float) -> None:
+            clk_b["t"] += sec
+            if clk_b["bumped"] and not clk_b["done"]:
+                clk_b["done"] = True
+                # Attempt 2 MUST NOT have been sealed timeout at t=1903!
+                rec2 = web_worker.load_job_record(self.state_dir, "b5_probe_bump")
+                self.assertEqual(rec2["active_attempt"], 2)
+                self.assertEqual(rec2["status"], "dispatched")
+                Path(j_bump["done_file"]).write_text(
+                    json.dumps({"job_id": "b5_probe_bump", "attempt": 2, "status": "done"}),
+                    encoding="utf-8",
+                )
+
+        res_b = web_worker.wait_for_jobs(
+            ["b5_probe_bump"],
+            self.cfg,
+            timeout_sec=None,
+            retries=0,
+            poll_sec=10.0,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            rescue_fn=bumping_probe,
+            now_fn=lambda: clk_b["t"],
+            sleep_fn=step_b,
+        )
+        self.assertTrue(res_b["ok"])
+        self.assertEqual(res_b["jobs"][0]["status"], "done")
+        self.assertEqual(res_b["jobs"][0]["attempt"], 2)
+
+        # Sub-test C: Bumping to queued clears old dispatched_at & rescue/grace metadata (no spurious extra retry)!
+        j_clr = self._seed_job("b5_clear_queued", status="dispatched", dispatched_at=1000.0, timeout_sec=900)
+        j_clr["last_rescue_check_at"] = 1050.0
+        j_clr["last_rescue_reason"] = "still_generating"
+        j_clr["grace_started_at"] = 1040.0
+        j_clr["grace_reason"] = "still_generating"
+        web_worker.save_job_record(self.state_dir, j_clr)
+
+        ok_res, reserved, _ = web_worker._reserve_job_attempt(
+            self.state_dir,
+            "b5_clear_queued",
+            1,
+            now_fn=lambda: 1100.0,
+            deadline_at=1900.0,
+            timeout_sec=900.0,
+            expected_attempt=1,
+            max_retries=2,
+        )
+        self.assertTrue(ok_res)
+        self.assertEqual(reserved["status"], "queued")
+        self.assertIsNone(reserved.get("dispatched_at"))
+        self.assertNotIn("last_rescue_check_at", reserved)
+        self.assertNotIn("last_rescue_reason", reserved)
+        self.assertNotIn("grace_started_at", reserved)
+        self.assertNotIn("grace_reason", reserved)
+        self.assertEqual(reserved["history"][-1]["dispatched_at"], 1000.0)
+        # Queued job MUST NOT trigger should_retry_zero_call even with retries=2!
+        self.assertFalse(
+            web_worker.should_retry_zero_call(
+                reserved, now=1200.0, watchdog_sec=35.0, max_retries=2, calls_count=0, deadline_at=1900.0
+            )
+        )
+
+    def test_r1_b6_rejected_http_stale_call_without_attempt_never_forges_active_signal(self) -> None:
+        # Reproduce exact bridge_server.py:4080 HTTP rejection log (ok=False, missing attempt field)!
+        j_att2 = self._seed_job("b6_stale_reject", status="dispatched", dispatched_at=1000.0, timeout_sec=900, attempt=2)
+        srv = bridge_server.BridgeHTTPServer(("127.0.0.1", 0), self.service)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            body = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "claim_job", "arguments": {"job_id": "b6_stale_reject", "attempt": 1}},
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{VALID_TEST_SECRET}",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(payload["result"]["isError"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3.0)
+
+        # Verify bridge_server wrote ok=False without attempt field
+        log_lines = [
+            json.loads(ln)
+            for ln in bridge_server.call_log_path(self.state_dir, "b6_stale_reject").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        self.assertEqual(len(log_lines), 1)
+        self.assertIs(log_lines[0]["ok"], False)
+        self.assertNotIn("attempt", log_lines[0])
+
+        # web_worker MUST ignore rejected/unattributed logs for count, recent call, and wait_for_jobs!
+        self.assertEqual(web_worker.count_bridge_calls(self.state_dir, "b6_stale_reject", attempt=2), 0)
+        self.assertIsNone(web_worker.read_last_bridge_call(self.state_dir, "b6_stale_reject", attempt=2))
+        call_age, _ = web_worker._job_recent_bridge_call_age_sec(j_att2, self.state_dir, now=time.time())
+        self.assertIsNone(call_age)
+
+        # Expired attempt 2 MUST NOT be promoted to running or kept alive by rejected attempt-1 HTTP call!
+        now_exp = time.time() + 1.0
+        j_att2["dispatched_at"] = now_exp - 950.0
+        j_att2["deadline_at"] = now_exp - 50.0
+        web_worker.save_job_record(self.state_dir, j_att2)
+        res = web_worker.wait_for_jobs(
+            ["b6_stale_reject"],
+            self.cfg,
+            timeout_sec=None,
+            retries=0,
+            poll_sec=5.0,
+            auto_rescue=False,
+            now_fn=lambda: now_exp,
+            sleep_fn=lambda _s: (_ for _ in ()).throw(AssertionError("Must seal timeout without bogus grace")),
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["timeout_count"], 1)
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "b6_stale_reject")["status"], "timeout")
+
+    def test_r1_b7_orphaned_queued_job_exits_wait_cleanly_while_live_dispatcher_preserved(self) -> None:
+        # 1. Queued job whose dispatcher_pid has exited (using a REAL exited subprocess PID!) MUST NOT hang wait!
+        j_dead = web_worker.prepare_job_record(
+            {"job_id": "b7_orphan_dead", "mode": "content", "task": "orphan", "account": 1},
+            self.cfg,
+        )
+        self.assertEqual(j_dead["dispatcher_pid"], os.getpid())
+        exited_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        exited_proc.wait(timeout=10)
+        dead_pid = exited_proc.pid
+        j_dead["dispatcher_pid"] = dead_pid
+        web_worker.save_job_record(self.state_dir, j_dead)
+
+        res_dead = web_worker.wait_for_jobs(
+            ["b7_orphan_dead"],
+            self.cfg,
+            timeout_sec=None,
+            poll_sec=5.0,
+            auto_rescue=False,
+            now_fn=lambda: j_dead["created_at"] + 30.0,
+            sleep_fn=lambda _s: (_ for _ in ()).throw(AssertionError("Orphaned queued job must exit immediately")),
+        )
+        self.assertFalse(res_dead["ok"])
+        self.assertEqual(res_dead["failed_count"], 1)
+        rec_dead = web_worker.load_job_record(self.state_dir, "b7_orphan_dead")
+        self.assertEqual(rec_dead["status"], "failed")
+        self.assertIn("dispatcher", str(rec_dead.get("error") or "").lower())
+
+        # 2. Legacy ownerless queued job (no dispatcher_pid) MUST NOT be silently mutated to failed at 600s!
+        # It stays `queued` on disk and exits cleanly after its baseline wait window with diagnostic info.
+        j_legacy = web_worker.prepare_job_record(
+            {"job_id": "b7_orphan_legacy", "mode": "content", "task": "legacy", "account": 2, "timeout_sec": 90},
+            self.cfg,
+        )
+        j_legacy.pop("dispatcher_pid", None)
+        j_legacy["created_at"] = 1000.0
+        web_worker.save_job_record(self.state_dir, j_legacy)
+        clk_leg = {"t": 1000.0 + web_worker.DEFAULT_BROWSER_UI_LOCK_TIMEOUT_SEC + 6.0}
+        res_leg = web_worker.wait_for_jobs(
+            ["b7_orphan_legacy"],
+            self.cfg,
+            timeout_sec=None,
+            poll_sec=15.0,
+            auto_rescue=False,
+            now_fn=lambda: clk_leg["t"],
+            sleep_fn=lambda s: clk_leg.__setitem__("t", clk_leg["t"] + s),
+        )
+        self.assertFalse(res_leg["ok"])
+        self.assertEqual(res_leg["failed_count"], 0)
+        self.assertEqual(res_leg["timeout_count"], 0)
+        self.assertEqual(res_leg.get("unverified_ownerless_queued_count"), 1)
+        self.assertEqual(res_leg.get("unverified_ownerless_queued_ids"), ["b7_orphan_legacy"])
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "b7_orphan_legacy")["status"], "queued")
+
+        # 3. Queued job with ALIVE cross-process dispatcher_pid is NOT killed while legitimately waiting in queue!
+        j_alive = web_worker.prepare_job_record(
+            {"job_id": "b7_alive_disp", "mode": "content", "task": "alive", "account": 1, "timeout_sec": 100},
+            self.cfg,
+        )
+        other_alive_pid = os.getpid() + 12345
+        j_alive["dispatcher_pid"] = other_alive_pid
+        j_alive["created_at"] = 1000.0
+        web_worker.save_job_record(self.state_dir, j_alive)
+        clk_a = {"t": 2000.0, "step": 0}
+
+        def step_alive(sec: float) -> None:
+            clk_a["step"] += 1
+            clk_a["t"] += sec
+            if clk_a["step"] == 1:
+                cur = web_worker.load_job_record(self.state_dir, "b7_alive_disp")
+                self.assertEqual(cur["status"], "queued")
+                cur["status"] = "dispatched"
+                cur["attempt"] = 1
+                cur["active_attempt"] = 1
+                cur["attempts"] = 1
+                cur["dispatched_at"] = clk_a["t"]
+                cur["deadline_at"] = clk_a["t"] + 100.0
+                web_worker.save_job_record(self.state_dir, cur)
+            elif clk_a["step"] == 2:
+                Path(j_alive["done_file"]).write_text(
+                    json.dumps({"job_id": "b7_alive_disp", "attempt": 1, "status": "done"}),
+                    encoding="utf-8",
+                )
+
+        res_alive = web_worker.wait_for_jobs(
+            ["b7_alive_disp"],
+            self.cfg,
+            timeout_sec=None,
+            poll_sec=5.0,
+            auto_rescue=False,
+            now_fn=lambda: clk_a["t"],
+            sleep_fn=step_alive,
+            pid_alive_fn=lambda pid: pid == other_alive_pid,
+        )
+        self.assertTrue(res_alive["ok"])
+        self.assertEqual(res_alive["jobs"][0]["status"], "done")
+
+    def test_r1_b8_async_zero_timeout_reports_failure_and_negative_wait_timeout_rejected(self) -> None:
+        parser = web_worker.build_arg_parser()
+
+        # 1. run --async --timeout 0 MUST return non-zero rc and ok=False (not ok=True / rc=0)!
+        buf_run = io.StringIO()
+        with contextlib.redirect_stdout(buf_run):
+            rc_run = web_worker._cmd_run(
+                parser.parse_args(
+                    [
+                        "run",
+                        "--job-id",
+                        "b8_run_async_zero",
+                        "--mode",
+                        "content",
+                        "--task",
+                        "never fire",
+                        "--async",
+                        "--timeout",
+                        "0",
+                        "--json",
+                    ]
+                ),
+                self.cfg,
+            )
+        self.assertEqual(rc_run, 1)
+        payload_run = json.loads(buf_run.getvalue())
+        self.assertFalse(payload_run["ok"])
+        self.assertEqual(payload_run["jobs"][0]["status"], "timeout")
+        self.assertEqual(payload_run["jobs"][0]["attempts"], 0)
+
+        # 2. batch --async --timeout 0 MUST return ok=False and non-zero rc!
+        manifest_p = self.base / "b8_zero_manifest.json"
+        manifest_p.write_text(
+            json.dumps([{"job_id": "b8_batch_async_zero", "mode": "content", "task": "never fire", "account": 1}]),
+            encoding="utf-8",
+        )
+        buf_batch = io.StringIO()
+        with contextlib.redirect_stdout(buf_batch):
+            rc_batch = web_worker._cmd_batch(
+                parser.parse_args(["batch", "--jobs-file", str(manifest_p), "--async", "--timeout", "0", "--json"]),
+                self.cfg,
+            )
+        self.assertEqual(rc_batch, 1)
+        payload_batch = json.loads(buf_batch.getvalue())
+        self.assertFalse(payload_batch["ok"])
+        self.assertEqual(payload_batch["timeout_count"], 1)
+        self.assertEqual(payload_batch["jobs"][0]["status"], "timeout")
+
+        # 3. Advisory: explicit negative --timeout on wait / run / batch MUST raise ValueError (while 0 stays valid)!
+        self._seed_job("b8_neg_wait", dispatched_at=1000.0, timeout_sec=900)
+        with self.assertRaises(ValueError):
+            web_worker.wait_for_jobs(["b8_neg_wait"], self.cfg, timeout_sec=-5)
+        with self.assertRaises(ValueError):
+            web_worker._cmd_wait(
+                parser.parse_args(["wait", "--job-id", "b8_neg_wait", "--timeout", "-1"]),
+                self.cfg,
+            )
+        with self.assertRaises(ValueError):
+            web_worker._cmd_batch(
+                parser.parse_args(["batch", "--jobs-file", str(manifest_p), "--timeout", "-10"]),
+                self.cfg,
+            )
+
+    def test_r2_b4_hard_error_branch_protects_recent_active_bridge_call_before_tab_open(self) -> None:
+        # Part A (exact R2 counterexample): Two expired jobs probed together.
+        # While job 1 is probed, job 2 executes a real bridge `read_files` BEFORE job 2's tab opens.
+        # Job 2's tab then shows platform error "Something went wrong", yet job 2 MUST NOT be killed
+        # as timeout because its active-attempt call is within idle_sec (120s); real submit_done succeeds!
+        real_now = round(time.time(), 3)
+        j1 = self._seed_job("r2_b4_first", dispatched_at=real_now - 1000.0, timeout_sec=900, last_call_epoch=real_now - 950.0)
+        j2 = self._seed_job("r2_b4_second", dispatched_at=real_now - 1000.0, timeout_sec=900, last_call_epoch=real_now - 940.0)
+
+        clk = {"t": real_now}
+        j2_state = {"called_read": False, "submitted": False}
+
+        def two_job_err_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "create":
+                url = args[args.index("--url") + 1]
+                if url == j1["chat_url"]:
+                    return {"ok": True, "result": {"browserPageId": "p_first"}}
+                if url == j2["chat_url"]:
+                    return {"ok": True, "result": {"browserPageId": "p_second"}}
+                raise AssertionError(f"Unexpected chat url: {url}")
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                page = args[args.index("--page") + 1]
+                if page == "p_first" and not j2_state["called_read"]:
+                    j2_state["called_read"] = True
+                    # Real BridgeService read_files for job 2 succeeds BEFORE job 2's tab opens!
+                    rf = self.service.handle_tool(
+                        "read_files",
+                        {"job_id": "r2_b4_second", "attempt": 1, "paths": ["sample.txt"]},
+                    )
+                    self.assertIn("alpha", rf)
+                    # Advance clock 3s so job 2's tab_open_ts > read_files epoch, while age (3s) < idle_sec (120s)!
+                    clk["t"] = time.time() + 3.0
+                return {"ok": True, "text": 'textbox "Enter a prompt for Gemini" [ref=e40]'}
+            if args[0] == "eval":
+                page = args[args.index("--page") + 1]
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j1["chat_url"] if page == "p_first" else j2["chat_url"]}}
+                if "dom_generating" in expr:
+                    err_txt = "Something went wrong" if page == "p_second" else ""
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "page_text": "Long enough rendered conversation output text for test.",
+                                    "platform_err_text": err_txt,
+                                    "dom_generating": False,
+                                }
+                            )
+                        },
+                    }
+                if "turn_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"found": True, "turn_count": 1, "busy": False, "text": "Output text."})}}
+                if "button_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})}}
+                return {"ok": True, "result": {"result": False}}
+            raise AssertionError(f"Unexpected args: {args}")
+
+        def step_two(sec: float) -> None:
+            clk["t"] += sec
+            if not j2_state["submitted"]:
+                j2_state["submitted"] = True
+                cur2 = web_worker.load_job_record(self.state_dir, "r2_b4_second")
+                self.assertEqual(cur2["status"], "running")
+                self.assertEqual(cur2.get("grace_reason"), "recent_bridge_call")
+                sd = json.loads(
+                    self.service.handle_tool(
+                        "submit_done",
+                        {"job_id": "r2_b4_second", "attempt": 1, "result": {"ok": True}, "summary_md": "Survived R2 B4."},
+                    )
+                )
+                self.assertTrue(sd["ok"])
+
+        res_two = web_worker.wait_for_jobs(
+            ["r2_b4_first", "r2_b4_second"],
+            self.cfg,
+            timeout_sec=None,
+            retries=0,
+            poll_sec=5.0,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            runner=two_job_err_runner,
+            now_fn=lambda: clk["t"],
+            sleep_fn=step_two,
+        )
+        by_id = {j["job_id"]: j for j in res_two["jobs"]}
+        self.assertTrue(j2_state["called_read"])
+        self.assertEqual(by_id["r2_b4_first"]["status"], "timeout")
+        self.assertEqual(by_id["r2_b4_second"]["status"], "done")
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "r2_b4_second")["status"], "done")
+
+        # Part B (direct Branch 4a defense-in-depth): rescue_jobs(..., ignore_idle_threshold=True) opens
+        # tab AFTER a recent active-attempt read_files (5s before tab_open_ts, < idle_sec=120s) and sees
+        # "Something went wrong" -> Branch 4a MUST abort reap with skipped_not_idle!
+        t_b = round(time.time(), 3)
+        j_dir = self._seed_job("r2_b4_direct_recent", dispatched_at=t_b - 1000.0, timeout_sec=900, last_call_epoch=t_b - 950.0)
+        rf_dir = self.service.handle_tool(
+            "read_files",
+            {"job_id": "r2_b4_direct_recent", "attempt": 1, "paths": ["sample.txt"]},
+        )
+        self.assertIn("alpha", rf_dir)
+        now_dir = time.time() + 5.0  # 5s after read_files -> epoch < tab_open_ts, yet lock_call_age=5s < 120s!
+
+        dir_seen = {"err_rendered": False}
+
+        def direct_err_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "create":
+                return {"ok": True, "result": {"browserPageId": "p_dir"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {"ok": True, "text": 'textbox "Enter a prompt for Gemini" [ref=e40]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": j_dir["chat_url"]}}
+                if "dom_generating" in expr:
+                    dir_seen["err_rendered"] = True
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "page_text": "Rendered content longer than forty characters.",
+                                    "platform_err_text": "Something went wrong",
+                                    "dom_generating": False,
+                                }
+                            )
+                        },
+                    }
+                if "turn_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"found": True, "turn_count": 1, "busy": False, "text": "Text."})}}
+                if "button_count" in expr:
+                    return {"ok": True, "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})}}
+                return {"ok": True, "result": {"result": False}}
+            raise AssertionError(f"Unexpected args: {args}")
+
+        r_dir = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["r2_b4_direct_recent"],
+            idle_sec=120.0,
+            max_nudges=0,
+            ignore_idle_threshold=True,
+            runner=direct_err_runner,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: now_dir,
+        )
+        self.assertTrue(dir_seen["err_rendered"])
+        self.assertEqual(r_dir["reaped"], 0)
+        self.assertEqual(r_dir["actions"][0]["action"], "skipped_not_idle")
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "r2_b4_direct_recent")["status"], "running")
+        sd_dir = json.loads(
+            self.service.handle_tool(
+                "submit_done",
+                {"job_id": "r2_b4_direct_recent", "attempt": 1, "result": {"ok": True}, "summary_md": "Branch 4a safe."},
+            )
+        )
+        self.assertTrue(sd_dir["ok"])
+
+        # Part C (control group): genuinely idle (> idle_sec=120s, no active cmds, no recent calls) +
+        # HARD_ERROR_TEXT_RE ("Something went wrong") MUST still close as timeout in both wait and rescue!
+        t_c = round(time.time(), 3)
+        j_idle_wait = self._seed_job("r2_b4_ctrl_wait", dispatched_at=t_c - 1000.0, timeout_sec=900, last_call_epoch=t_c - 200.0)
+        j_idle_dir = self._seed_job("r2_b4_ctrl_direct", dispatched_at=t_c - 1000.0, timeout_sec=900, last_call_epoch=t_c - 200.0)
+
+        def _ctrl_runner(target_url: str):
+            def _run(args: list[str], **_kw: Any) -> dict[str, Any]:
+                if args[0] == "tab" and args[1] == "create":
+                    return {"ok": True, "result": {"browserPageId": "p_ctrl"}}
+                if args[0] == "tab" and args[1] == "close":
+                    return {"ok": True, "result": {}}
+                if args[0] == "snapshot":
+                    return {"ok": True, "text": 'textbox "Enter a prompt for Gemini" [ref=e40]'}
+                if args[0] == "eval":
+                    expr = args[args.index("--expression") + 1]
+                    if expr == "location.href":
+                        return {"ok": True, "result": {"result": target_url}}
+                    if "dom_generating" in expr:
+                        return {
+                            "ok": True,
+                            "result": {
+                                "result": json.dumps(
+                                    {
+                                        "page_text": "Rendered content longer than forty characters.",
+                                        "platform_err_text": "Something went wrong",
+                                        "dom_generating": False,
+                                    }
+                                )
+                            },
+                        }
+                    if "turn_count" in expr:
+                        return {"ok": True, "result": {"result": json.dumps({"found": True, "turn_count": 1, "busy": False, "text": "Text."})}}
+                    if "button_count" in expr:
+                        return {"ok": True, "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})}}
+                    return {"ok": True, "result": {"result": False}}
+                raise AssertionError(f"Unexpected args: {args}")
+            return _run
+
+        res_ctrl_wait = web_worker.wait_for_jobs(
+            ["r2_b4_ctrl_wait"],
+            self.cfg,
+            timeout_sec=None,
+            retries=0,
+            poll_sec=5.0,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            runner=_ctrl_runner(j_idle_wait["chat_url"]),
+            now_fn=lambda: t_c,
+            sleep_fn=lambda _s: (_ for _ in ()).throw(AssertionError("Truly idle hard-error job must seal timeout immediately")),
+        )
+        self.assertFalse(res_ctrl_wait["ok"])
+        self.assertEqual(res_ctrl_wait["timeout_count"], 1)
+        rec_cw = web_worker.load_job_record(self.state_dir, "r2_b4_ctrl_wait")
+        self.assertEqual(rec_cw["status"], "timeout")
+        self.assertEqual(rec_cw.get("last_rescue_reason"), "hard_error_or_rate_limit")
+
+        res_ctrl_dir = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["r2_b4_ctrl_direct"],
+            idle_sec=120.0,
+            max_nudges=0,
+            runner=_ctrl_runner(j_idle_dir["chat_url"]),
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: t_c,
+        )
+        self.assertEqual(res_ctrl_dir["reaped"], 1)
+        self.assertEqual(res_ctrl_dir["actions"][0]["action"], "reaped_timeout")
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "r2_b4_ctrl_direct")["status"], "timeout")
+
+    def test_r2_b7_ownerless_legacy_queued_never_mutated_on_disk_and_exits_with_diagnostic(self) -> None:
+        # Part A (exact R2 counterexample: legacy dispatcher queuing 7 jobs x 101s):
+        # At t+606s (> 600s), new `wait` scans tail job (no dispatcher_pid). It MUST NOT mutate
+        # disk status to failed/timeout; live legacy dispatcher dispatches at t+707s and job completes done!
+        j_tail = web_worker.prepare_job_record(
+            {"job_id": "r2_b7_legacy_tail", "mode": "content", "model": "neon", "task": "tail", "account": 1},
+            self.cfg,
+        )
+        j_tail.pop("dispatcher_pid", None)
+        j_tail["created_at"] = 1000.0
+        web_worker.save_job_record(self.state_dir, j_tail)
+
+        clk_live = {"t": 1606.0, "dispatched": False, "done": False}  # t + 606s > 600s!
+
+        def step_legacy_live(sec: float) -> None:
+            # Disk status MUST remain untouched `queued` while waiting before dispatch!
+            if not clk_live["dispatched"]:
+                self.assertEqual(
+                    web_worker.load_job_record(self.state_dir, "r2_b7_legacy_tail")["status"],
+                    "queued",
+                )
+            clk_live["t"] += sec
+            if clk_live["t"] >= 1707.0 and not clk_live["dispatched"]:
+                clk_live["dispatched"] = True
+                cur = web_worker.load_job_record(self.state_dir, "r2_b7_legacy_tail")
+                self.assertEqual(cur["status"], "queued")
+                cur["status"] = "dispatched"
+                cur["attempt"] = 1
+                cur["active_attempt"] = 1
+                cur["attempts"] = 1
+                cur["dispatched_at"] = clk_live["t"]
+                cur["deadline_at"] = clk_live["t"] + 900.0
+                web_worker.save_job_record(self.state_dir, cur)
+            elif clk_live["t"] >= 1730.0 and not clk_live["done"]:
+                clk_live["done"] = True
+                Path(j_tail["done_file"]).write_text(
+                    json.dumps({"job_id": "r2_b7_legacy_tail", "attempt": 1, "status": "done"}),
+                    encoding="utf-8",
+                )
+
+        res_live = web_worker.wait_for_jobs(
+            ["r2_b7_legacy_tail"],
+            self.cfg,
+            timeout_sec=None,
+            poll_sec=20.0,
+            auto_rescue=False,
+            now_fn=lambda: clk_live["t"],
+            sleep_fn=step_legacy_live,
+        )
+        self.assertTrue(res_live["ok"])
+        self.assertEqual(res_live["done_count"], 1)
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "r2_b7_legacy_tail")["status"], "done")
+
+        # Part B: Truly abandoned ownerless legacy queued job (no dispatcher_pid, created_at > 600s ago)
+        # MUST exit cleanly after baseline wait window with explicit diagnostic AND ZERO disk tampering!
+        j_stuck = web_worker.prepare_job_record(
+            {"job_id": "r2_b7_ownerless_stuck", "mode": "content", "model": "neon", "task": "stuck", "account": 1, "timeout_sec": 120},
+            self.cfg,
+        )
+        j_stuck.pop("dispatcher_pid", None)
+        j_stuck["created_at"] = 1000.0
+        web_worker.save_job_record(self.state_dir, j_stuck)
+
+        clk_stuck = {"t": 1606.0}
+        res_stuck = web_worker.wait_for_jobs(
+            ["r2_b7_ownerless_stuck"],
+            self.cfg,
+            timeout_sec=None,
+            poll_sec=30.0,
+            auto_rescue=False,
+            now_fn=lambda: clk_stuck["t"],
+            sleep_fn=lambda s: clk_stuck.__setitem__("t", clk_stuck["t"] + s),
+        )
+        self.assertFalse(res_stuck["ok"])
+        self.assertEqual(res_stuck["failed_count"], 0)
+        self.assertEqual(res_stuck["timeout_count"], 0)
+        self.assertEqual(res_stuck.get("unverified_ownerless_queued_count"), 1)
+        self.assertEqual(res_stuck.get("unverified_ownerless_queued_ids"), ["r2_b7_ownerless_stuck"])
+        self.assertIn("unverified_ownerless_queued", str(res_stuck.get("diagnostic") or ""))
+        self.assertEqual(res_stuck["jobs"][0]["status"], "queued")
+        self.assertEqual(res_stuck["jobs"][0].get("wait_diagnostic"), "unverified_ownerless_queued")
+        self.assertAlmostEqual(clk_stuck["t"], 1726.0, places=2)
+        # On-disk record MUST stay completely untouched (`queued`, no finished_at, no error)!
+        disk_stuck = web_worker.load_job_record(self.state_dir, "r2_b7_ownerless_stuck")
+        self.assertEqual(disk_stuck["status"], "queued")
+        self.assertIsNone(disk_stuck.get("finished_at"))
+        self.assertIsNone(disk_stuck.get("error"))
+
+        # Part C: Explicit `wait --timeout 60` on ownerless legacy queued job also exits cleanly
+        # at t_start + 60s without mutating disk status to timeout/failed!
+        clk_exp = {"t": 2000.0}
+        res_exp = web_worker.wait_for_jobs(
+            ["r2_b7_ownerless_stuck"],
+            self.cfg,
+            timeout_sec=60.0,
+            poll_sec=20.0,
+            auto_rescue=False,
+            now_fn=lambda: clk_exp["t"],
+            sleep_fn=lambda s: clk_exp.__setitem__("t", clk_exp["t"] + s),
+        )
+        self.assertFalse(res_exp["ok"])
+        self.assertEqual(res_exp["timeout_count"], 0)
+        self.assertEqual(res_exp.get("unverified_ownerless_queued_count"), 1)
+        self.assertAlmostEqual(clk_exp["t"], 2060.0, places=2)
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "r2_b7_ownerless_stuck")["status"], "queued")
 
 
 if __name__ == "__main__":
