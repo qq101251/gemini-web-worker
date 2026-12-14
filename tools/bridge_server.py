@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import ctypes
 import difflib
 import fnmatch
+import hashlib
 import hmac
 import json
 import os
@@ -93,7 +95,9 @@ PLACEHOLDER_SECRET_RE = re.compile(
 )
 
 GIT_PUSH_RE = re.compile(
-    r"(?i)(?:^|[\s;&|`$()'\"])git\s+(?:-[A-Za-z]\s+\S+\s+|--[A-Za-z0-9-]+(?:=\S+)?\s+)*push\b"
+    r"(?i)(?:^|[\s;&|`$()'\"\\/])git(?:\.exe)?(?:[\"'])?\s+"
+    r"(?:(?:-[cC]\s*(?:\S+|\"[^\"]*\"|'[^']*')|-[A-Za-z0-9]+|--[A-Za-z0-9-]+(?:=(?:\S+|\"[^\"]*\"|'[^']*'))?)\s+)*"
+    r"['\"]?(?:push|send-pack|http-push)['\"]?(?=$|[\s;&|`$()'\"])"
 )
 
 ALWAYS_BLOCKED_CMD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -272,7 +276,7 @@ HIGH_SIGNAL_LINE_RE = re.compile(
     r"|error\s+TS\d+|error\[E\d+\]|^\s*Ran\s+\d+\s+tests|^\s*OK\b|^\s*E\s+|^\s*File\s+\")"
 )
 
-# Readonly mode allows ONLY shell=False read-only git inspection commands.
+# Readonly mode allows ONLY shell=False read-only git and gh inspection commands.
 READONLY_SHELL_META_RE = re.compile(r"[;|&><`\r\n]|\$\(")
 READONLY_GIT_SAFE_GLOBAL_FLAGS = frozenset({
     "--no-pager",
@@ -310,11 +314,214 @@ READONLY_GIT_FORBIDDEN_PREFIXES = (
     "-C",
     "-o",
 )
+READONLY_GH_ALLOWED_SUBCOMMANDS: dict[str, frozenset[str]] = {
+    "pr": frozenset({"view", "diff", "checks", "list"}),
+    "issue": frozenset({"view", "list"}),
+    "run": frozenset({"view", "list"}),
+}
+READONLY_GH_REPO_SPEC_RE = re.compile(
+    r"^(?:github\.com/)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+    re.IGNORECASE,
+)
+READONLY_GH_FORBIDDEN_FLAGS = frozenset({
+    "-w",
+    "--web",
+    "--watch",
+    "-i",
+    "--interval",
+    "--hostname",
+})
+READONLY_GH_FORBIDDEN_PREFIXES = (
+    "-w=",
+    "--web=",
+    "--watch=",
+    "-i=",
+    "--interval=",
+    "--hostname=",
+)
+READONLY_GH_SAFE_SHORT_BOOL_CHARS = frozenset({"c", "d", "v", "p"})
+
+PROTECTED_PUSH_TARGETS = frozenset({
+    "main",
+    "master",
+    "heads/main",
+    "heads/master",
+    "refs/heads/main",
+    "refs/heads/master",
+    "refs/main",
+    "refs/master",
+    "remotes/origin/main",
+    "remotes/origin/master",
+    "refs/remotes/origin/main",
+    "refs/remotes/origin/master",
+    "tags/main",
+    "tags/master",
+    "refs/tags/main",
+    "refs/tags/master",
+    "head",
+    "heads/head",
+    "refs/heads/head",
+    "refs/head",
+})
+SAFE_GIT_GLOBAL_BOOL_FLAGS = frozenset({
+    "--no-pager",
+    "-p",
+    "--paginate",
+    "-P",
+    "--no-replace-objects",
+    "--literal-pathspecs",
+    "--glob-pathspecs",
+    "--noglob-pathspecs",
+    "--icase-pathspecs",
+    "--no-optional-locks",
+    "--no-lazy-fetch",
+})
+GIT_GLOBAL_VALUE_FLAGS = frozenset({
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--exec-path",
+    "--super-prefix",
+    "--config-env",
+})
+SAFE_GIT_PUSH_LONG_BOOL_FLAGS = frozenset({
+    "--set-upstream",
+    "--dry-run",
+    "--porcelain",
+    "--follow-tags",
+    "--atomic",
+    "--no-atomic",
+    "--verify",
+    "--no-verify",
+    "--quiet",
+    "--verbose",
+    "--progress",
+    "--no-progress",
+    "--thin",
+    "--no-thin",
+    "--ipv4",
+    "--ipv6",
+    "--signed",
+    "--no-signed",
+})
+SAFE_GIT_PUSH_LONG_EQ_PREFIXES = (
+    "--push-option=",
+    "--signed=",
+    "--recurse-submodules=",
+)
+BLOCKED_GIT_PUSH_LONG_FLAGS = frozenset({
+    "--force",
+    "--force-with-lease",
+    "--force-if-includes",
+    "--mirror",
+    "--all",
+    "--branches",
+    "--prune",
+    "--delete",
+})
+BLOCKED_GIT_PUSH_LONG_PREFIXES = (
+    "--force-with-lease=",
+    "--force=",
+    "--receive-pack=",
+    "--exec=",
+    "--repo=",
+)
+SAFE_GIT_PUSH_SHORT_BOOL_CHARS = frozenset({"u", "v", "q", "n", "4", "6"})
+SHELL_WRAPPER_EXES = frozenset({
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+    "eval",
+})
+TRANSPARENT_CMD_PREFIX_EXES = frozenset({"env", "command", "nohup"})
+CD_EXES = frozenset({
+    "cd",
+    "chdir",
+    "pushd",
+    "popd",
+    "set-location",
+    "sl",
+    "push-location",
+    "pop-location",
+})
+CD_CMD_COMPACT_RE = re.compile(r"(?i)^(?:cd|chdir)(?:$|[.\\/])")
+GIT_PUSH_PRECEDING_MUTATION_SUBCOMMANDS = frozenset({
+    "checkout",
+    "switch",
+    "branch",
+    "symbolic-ref",
+    "config",
+    "remote",
+    "update-ref",
+    "reset",
+    "worktree",
+    "init",
+    "clone",
+})
+GIT_PUSH_ISOLATION_HINT = "请将 `git push` 单独作为一条命令在目标工作树根目录执行"
+UNSAFE_GIT_ENV_ASSIGN_RE = re.compile(r"(?i)^GIT_")
+
+VERIFY_ALLOWED_READONLY_GIT_SUBCOMMANDS = frozenset({
+    "status",
+    "diff",
+    "log",
+    "show",
+    "rev-parse",
+    "rev-list",
+    "ls-files",
+    "ls-tree",
+    "ls-remote",
+    "grep",
+    "blame",
+    "annotate",
+    "shortlog",
+    "describe",
+    "cat-file",
+    "diff-tree",
+    "diff-files",
+    "diff-index",
+    "merge-base",
+    "for-each-ref",
+    "show-ref",
+    "show-branch",
+    "name-rev",
+    "check-ignore",
+    "check-attr",
+    "check-ref-format",
+    "count-objects",
+    "fsck",
+    "verify-commit",
+    "verify-tag",
+    "verify-pack",
+    "var",
+    "version",
+    "help",
+})
+VERIFY_ALLOWED_GH_SUBCOMMANDS: dict[str, frozenset[str]] = {
+    "pr": frozenset({"view", "diff", "checks", "list", "status", "--help", "-h"}),
+    "issue": frozenset({"view", "list", "status", "--help", "-h"}),
+    "run": frozenset({"view", "list", "--help", "-h"}),
+    "workflow": frozenset({"view", "list", "--help", "-h"}),
+    "search": frozenset({"prs", "issues", "commits", "code", "repos", "--help", "-h"}),
+}
 
 SENSITIVE_ENV_DENY_RE = re.compile(
     r"(?i)(?:^BITWARDEN|^BW_|^AWS_|^AZURE_|^GCP_|^GOOGLE_APPLICATION_CREDENTIALS$"
     r"|^SSH_AUTH_SOCK$|^SSH_AGENT_PID$|^GH_|^GITHUB_|^GWW_|^DOCKER_AUTH"
     r"|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE|API_?KEY|ACCESS_KEY|AUTH_KEY|KEY)"
+)
+ENV_VALUE_EMBEDDED_CRED_RE = re.compile(
+    r"(?i)(?:[a-z][a-z0-9+.-]{1,15}://[^/\s?#\"'`<>]*@|//[^/\s?#\"'`<>]+/:_auth(?:token)?\s*=)"
 )
 
 ALLOWED_ENV_KEYS = frozenset({
@@ -332,19 +539,28 @@ ALLOWED_ENV_KEYS = frozenset({
     "HOMEDRIVE",
     "HOMEPATH",
     "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
     "LANG",
     "LC_ALL",
     "LC_CTYPE",
     "TERM",
     "CI",
+    "PROGRAMDATA",
     "PROGRAMFILES",
     "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
     "COMMONPROGRAMFILES",
+    "COMMONPROGRAMW6432",
     "SYSTEMDRIVE",
     "NUMBER_OF_PROCESSORS",
     "PROCESSOR_ARCHITECTURE",
     "OS",
     "VIRTUAL_ENV",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
 })
 ALLOWED_ENV_PREFIXES = ("NODE_", "NPM_", "PNPM_", "PYTHON", "CONDA_")
 
@@ -981,7 +1197,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "write_file",
         "description": (
             "Atomically create or overwrite a full UTF-8 text file inside the job workspace "
-            "(no line limit; per-file lock; forbidden when job is readonly or terminal)."
+            "(no line limit; per-file lock; forbidden when job is readonly, mode='verify', or terminal)."
         ),
         "inputSchema": {
             "type": "object",
@@ -1005,7 +1221,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Atomic single or batch (`edits: [{old_text, new_text, replace_all?}]`) search-and-replace "
             "inside an existing workspace file; preserves CRLF/LF and returns closest_match_hint on miss "
-            "(forbidden when job is readonly or terminal)."
+            "(forbidden when job is readonly, mode='verify', or terminal)."
         ),
         "inputSchema": {
             "type": "object",
@@ -1043,7 +1259,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Run a command in workspace root (or poll an async command via `cmd_id` + `wait_sec`<=25). "
             "Use `background=true` for >30s builds/tests to avoid HTTP timeouts; readonly allows only "
-            "shell-free read-only git queries; cleans ANSI/CLIXML and redacts secrets."
+            "shell-free read-only git and gh queries; cleans ANSI/CLIXML and redacts secrets."
         ),
         "inputSchema": {
             "type": "object",
@@ -1468,8 +1684,8 @@ def is_origin_allowed(origin: str | None, allowed_origins: set[str] | frozenset[
     return norm in allowed_origins
 
 
-def sanitize_subprocess_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Allowlist-only subprocess environment filter; strips all unlisted secrets/URLs."""
+def build_sanitized_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Allowlist-only subprocess environment filter; strips GH_TOKEN/GITHUB_TOKEN & unlisted secrets/URLs."""
     source = os.environ if env is None else env
     cleaned: dict[str, str] = {}
     for key, value in source.items():
@@ -1478,9 +1694,18 @@ def sanitize_subprocess_env(env: Mapping[str, str] | None = None) -> dict[str, s
             continue
         if SENSITIVE_ENV_DENY_RE.search(key):
             continue
+        if upper not in ("PATH", "PATHEXT") and ENV_VALUE_EMBEDDED_CRED_RE.search(str(value)):
+            continue
         cleaned[key] = value
     cleaned.setdefault("PYTHONIOENCODING", "utf-8")
+    cleaned.setdefault("GIT_TERMINAL_PROMPT", "0")
+    cleaned.setdefault("GCM_INTERACTIVE", "never")
     return cleaned
+
+
+def sanitize_subprocess_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Backward-compatible alias for build_sanitized_env()."""
+    return build_sanitized_env(env)
 
 
 def normalize_accounts(raw_accounts: Any) -> list[dict[str, Any]]:
@@ -1969,10 +2194,1993 @@ def parse_readonly_git_argv(command: str, root: Path) -> list[str]:
     ]
 
 
+def _is_verify_mode(job: Mapping[str, Any]) -> bool:
+    return str(job.get("mode") or "").strip().lower() == "verify"
+
+
+def _is_file_write_forbidden(job: Mapping[str, Any]) -> bool:
+    return bool(job.get("readonly", False)) or _is_verify_mode(job)
+
+
+def _requires_external_output_dir(job: Mapping[str, Any]) -> bool:
+    return bool(job.get("readonly", False)) or _is_verify_mode(job)
+
+
+def _is_valid_git_worktree_dir(root_res: Path, git_bin: str, env: dict[str, str]) -> bool:
+    """Return True iff `root_res` belongs to an actual target git worktree (never an outer temp parent)."""
+    if not root_res.is_dir():
+        return False
+    if (root_res / ".git").exists():
+        return True
+    try:
+        top_proc = subprocess.run(
+            [git_bin, "--no-pager", "--no-optional-locks", "rev-parse", "--show-toplevel"],
+            cwd=str(root_res),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if top_proc.returncode != 0:
+        return False
+    top_raw = (top_proc.stdout or "").strip()
+    if not top_raw:
+        return False
+    try:
+        top_res = Path(top_raw).resolve()
+        tmp_res = Path(tempfile.gettempdir()).resolve()
+        if (tmp_res == top_res or tmp_res.is_relative_to(top_res)) and root_res.is_relative_to(tmp_res):
+            return False
+    except OSError:
+        return False
+    return True
+
+
+def _fingerprint_dirty_worktree_entry(root_res: Path, status_xy: str, rel_path: str) -> str:
+    """Compute a deterministic content/stat fingerprint for a porcelain dirty entry."""
+    target = root_res / rel_path
+    try:
+        st = os.lstat(target)
+    except OSError:
+        return f"{status_xy}:missing"
+    try:
+        safe_target = resolve_safe_path(root_res, rel_path)
+    except (PermissionError, ValueError, OSError):
+        return f"{status_xy}:skipped_sensitive_or_link:{st.st_mode}:{st.st_size}:{st.st_mtime_ns}"
+    if stat.S_ISREG(st.st_mode) and st.st_size <= 4 * 1024 * 1024:
+        try:
+            digest = hashlib.sha256(safe_target.read_bytes()).hexdigest()
+            return f"{status_xy}:sha256:{digest}"
+        except OSError:
+            pass
+    return f"{status_xy}:stat:{st.st_mode}:{st.st_size}:{st.st_mtime_ns}"
+
+
+def inspect_git_worktree_dirty_full(
+    root: Path | str,
+    *,
+    secret_path: str = "",
+) -> tuple[list[str], dict[str, str]] | None:
+    """Inspect full uncapped dirty file list & fingerprints via shell-free `git status --porcelain -uall`.
+
+    Returns `(dirty_files, fingerprints_by_file)` when `root` is a git worktree,
+    or `None` if `root` is not a git repository.
+    """
+    root_res = Path(root).resolve()
+    git_bin = shutil.which("git") or "git"
+    env = build_sanitized_env()
+    if not _is_valid_git_worktree_dir(root_res, git_bin, env):
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                git_bin,
+                "--no-pager",
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.quotepath=false",
+                "status",
+                "--porcelain",
+                "-uall",
+            ],
+            cwd=str(root_res),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ["<git_status_error>"], {"<git_status_error>": "error"}
+    if proc.returncode != 0:
+        return ["<git_status_error>"], {"<git_status_error>": f"rc={proc.returncode}"}
+
+    dirty_files: list[str] = []
+    fingerprints: dict[str, str] = {}
+    for raw_line in (proc.stdout or "").splitlines():
+        line = raw_line.rstrip("\r")
+        if not line:
+            continue
+        if len(line) >= 4 and line[2] == " ":
+            status_xy = line[:2]
+            path_part = line[3:]
+        else:
+            parts = line.strip().split(None, 1)
+            status_xy = parts[0] if parts else ""
+            path_part = parts[1] if len(parts) > 1 else line.strip()
+        if ("R" in status_xy or "C" in status_xy) and " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1]
+        path_part = path_part.strip()
+        if len(path_part) >= 2 and path_part[0] == '"' and path_part[-1] == '"':
+            path_part = path_part[1:-1]
+        safe_path = redact_output_secrets(path_part, secret_path=secret_path)
+        if safe_path:
+            dirty_files.append(safe_path)
+            fingerprints[safe_path] = _fingerprint_dirty_worktree_entry(
+                root_res, status_xy, path_part
+            )
+
+    return dirty_files, fingerprints
+
+
+def inspect_git_worktree_dirty(
+    root: Path | str,
+    *,
+    secret_path: str = "",
+    max_files: int = 20,
+) -> tuple[bool, list[str]] | None:
+    """Inspect a git worktree via shell-free `git status --porcelain`.
+
+    Returns `(git_dirty, git_dirty_files[:max_files])` when `root` is a git worktree,
+    or `None` if `root` is not a git repository.
+    """
+    full = inspect_git_worktree_dirty_full(root, secret_path=secret_path)
+    if full is None:
+        return None
+    dirty_files, _ = full
+    return (len(dirty_files) > 0), dirty_files[: max(1, int(max_files))]
+
+
+def inspect_git_worktree_head_sha(root: Path | str) -> str | None:
+    """Return current `HEAD` commit SHA for a valid git worktree, or None if not a git worktree."""
+    root_res = Path(root).resolve()
+    git_bin = shutil.which("git") or "git"
+    env = build_sanitized_env()
+    if not _is_valid_git_worktree_dir(root_res, git_bin, env):
+        return None
+    try:
+        proc = subprocess.run(
+            [git_bin, "--no-pager", "--no-optional-locks", "rev-parse", "--verify", "HEAD"],
+            cwd=str(root_res),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "<head_error>"
+    if proc.returncode != 0:
+        return "<unborn_head>"
+    return (proc.stdout or "").strip() or "<unborn_head>"
+
+
+def compute_verify_dirty_report(
+    root: Path | str,
+    job: Mapping[str, Any],
+    *,
+    secret_path: str = "",
+    max_files: int = 20,
+) -> dict[str, Any] | None:
+    """Compare current git worktree dirty state against job baseline (`baseline_dirty_files`)."""
+    cur_snap = inspect_git_worktree_dirty_full(root, secret_path=secret_path)
+    if cur_snap is None:
+        return None
+    cur_files, cur_fps = cur_snap
+    raw_base_files = job.get("baseline_dirty_files")
+    base_files = [str(x) for x in raw_base_files] if isinstance(raw_base_files, list) else []
+    base_set = set(base_files)
+    raw_base_fps = job.get("baseline_dirty_fingerprints")
+    has_base_fps = isinstance(raw_base_fps, dict)
+    base_fps = raw_base_fps if has_base_fps else {}
+
+    newly_dirty_all: list[str] = []
+    for f in cur_files:
+        if f not in base_set:
+            newly_dirty_all.append(f)
+        elif has_base_fps and f in base_fps and cur_fps.get(f) != base_fps.get(f):
+            newly_dirty_all.append(f)
+    for f in base_files:
+        if f not in cur_fps and f not in newly_dirty_all:
+            newly_dirty_all.append(f)
+
+    has_status_error = (
+        "<git_status_error>" in cur_files
+        or "<git_status_error>" in base_set
+        or "<git_status_error>" in cur_fps
+        or "<git_status_error>" in base_fps
+    )
+    if has_status_error and "<git_status_error>" not in newly_dirty_all:
+        newly_dirty_all.insert(0, "<git_status_error>")
+
+    has_head_error = False
+    base_head = job.get("baseline_head_sha")
+    cur_head = inspect_git_worktree_head_sha(root)
+    if base_head == "<head_error>" or cur_head == "<head_error>":
+        has_head_error = True
+        if "<head_error>" not in newly_dirty_all:
+            newly_dirty_all.insert(0, "<head_error>")
+    elif isinstance(base_head, str) and base_head and cur_head != base_head:
+        newly_dirty_all.append(f"<HEAD_changed:{base_head[:8]}->{(cur_head or 'none')[:8]}>")
+
+    cap = max(1, int(max_files))
+    return {
+        "git_dirty": len(cur_files) > 0,
+        "git_dirty_files": cur_files[:cap],
+        "newly_dirty_files": newly_dirty_all[:cap],
+        "verify_clean": (len(newly_dirty_all) == 0) and not has_status_error and not has_head_error,
+    }
+
+
+def parse_readonly_gh_argv(command: str, root: Path) -> list[str]:
+    """Parse and strictly validate a shell-free read-only `gh` query command.
+
+    Permits ONLY:
+      - `gh pr view|diff|checks|list`
+      - `gh issue view|list`
+      - `gh run view|list`
+    Blocks all shell metacharacters, write subcommands, `gh api`, `--web`/`-w`, `--watch`, and `--hostname`.
+    """
+    _ = root
+    cmd = str(command or "").strip()
+    if not cmd:
+        raise ValueError("command must be a non-empty string")
+    if READONLY_SHELL_META_RE.search(cmd):
+        raise PermissionError(
+            "Command blocked by readonly policy: shell operators and chaining are forbidden"
+        )
+    try:
+        tokens = shlex.split(cmd, posix=True)
+    except ValueError as exc:
+        raise PermissionError(f"Command blocked by readonly policy: invalid syntax ({exc})") from exc
+    if len(tokens) < 3 or tokens[0].lower() not in ("gh", "gh.exe"):
+        raise PermissionError(
+            "Command blocked by readonly policy: only read-only gh queries "
+            "(gh pr view/diff/checks/list, gh issue view/list, gh run view/list) are permitted"
+        )
+
+    def _validate_repo_spec(spec: str) -> None:
+        if not READONLY_GH_REPO_SPEC_RE.fullmatch(spec.strip()):
+            raise PermissionError(
+                f"Command blocked by readonly policy: invalid gh --repo value {spec!r}"
+            )
+
+    idx = 1
+    global_args: list[str] = []
+    while idx < len(tokens) and tokens[idx].startswith("-"):
+        flag = tokens[idx]
+        if flag in ("-R", "--repo"):
+            if idx + 1 >= len(tokens):
+                raise PermissionError(f"Command blocked by readonly policy: {flag} missing value")
+            _validate_repo_spec(tokens[idx + 1])
+            global_args.extend([flag, tokens[idx + 1]])
+            idx += 2
+            continue
+        if flag.startswith("-R") and len(flag) > 2:
+            _validate_repo_spec(flag[2:])
+            global_args.append(flag)
+            idx += 1
+            continue
+        if flag.startswith("--repo="):
+            _validate_repo_spec(flag.split("=", 1)[1])
+            global_args.append(flag)
+            idx += 1
+            continue
+        raise PermissionError(
+            f"Command blocked by readonly policy: gh global option {flag!r} is forbidden"
+        )
+
+    if idx + 1 >= len(tokens):
+        raise PermissionError(
+            "Command blocked by readonly policy: missing gh <pr|issue|run> <subcommand>"
+        )
+
+    group = tokens[idx].lower()
+    subcmd = tokens[idx + 1].lower()
+    allowed_subs = READONLY_GH_ALLOWED_SUBCOMMANDS.get(group)
+    if allowed_subs is None:
+        raise PermissionError(
+            f"Command blocked by readonly policy: gh command group {group!r} is not in "
+            f"read-only allowlist {sorted(READONLY_GH_ALLOWED_SUBCOMMANDS)}"
+        )
+    if subcmd not in allowed_subs:
+        raise PermissionError(
+            f"Command blocked by readonly policy: 'gh {group} {subcmd}' is not in "
+            f"read-only allowlist {sorted(allowed_subs)}"
+        )
+
+    rest = tokens[idx + 2 :]
+    r_idx = 0
+    while r_idx < len(rest):
+        arg = rest[r_idx]
+        low = arg.lower()
+        if low in READONLY_GH_FORBIDDEN_FLAGS or any(
+            low.startswith(pref) for pref in READONLY_GH_FORBIDDEN_PREFIXES
+        ):
+            raise PermissionError(
+                f"Command blocked by readonly policy: gh option {arg!r} is forbidden"
+            )
+        if "://" in arg and not low.startswith("https://github.com/"):
+            raise PermissionError(
+                f"Command blocked by readonly policy: non-github.com URL argument {arg!r} is forbidden"
+            )
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) >= 2:
+            # Block -w / -w=... / -i / -i=... and clustered short flags containing -w or -i (e.g. -cw, -wc, -cw=true).
+            s_pos = 1
+            while s_pos < len(arg):
+                s_ch = arg[s_pos]
+                if s_ch == "=":
+                    break
+                if s_ch in ("w", "i"):
+                    raise PermissionError(
+                        f"Command blocked by readonly policy: gh option {arg!r} (-w/--web or -i/--interval) is forbidden"
+                    )
+                if s_ch in READONLY_GH_SAFE_SHORT_BOOL_CHARS:
+                    s_pos += 1
+                    continue
+                break
+        if arg in ("-R", "--repo"):
+            if r_idx + 1 >= len(rest):
+                raise PermissionError(f"Command blocked by readonly policy: {arg} missing value")
+            _validate_repo_spec(rest[r_idx + 1])
+            r_idx += 2
+            continue
+        if arg.startswith("-R") and len(arg) > 2:
+            _validate_repo_spec(arg[2:])
+        elif low.startswith("--repo="):
+            _validate_repo_spec(arg.split("=", 1)[1])
+        r_idx += 1
+
+    gh_bin = shutil.which("gh") or "gh"
+    return [gh_bin, *global_args, group, subcmd, *rest]
+
+
+def parse_readonly_command_argv(command: str, root: Path) -> list[str]:
+    """Dispatch a readonly command strictly to shell-free git or gh read-only parsers."""
+    cmd = str(command or "").strip()
+    if not cmd:
+        raise ValueError("command must be a non-empty string")
+    if READONLY_SHELL_META_RE.search(cmd):
+        raise PermissionError(
+            "Command blocked by readonly policy: shell operators and chaining are forbidden"
+        )
+    try:
+        tokens = shlex.split(cmd, posix=True)
+    except ValueError as exc:
+        raise PermissionError(f"Command blocked by readonly policy: invalid syntax ({exc})") from exc
+    if not tokens:
+        raise PermissionError("Command blocked by readonly policy: empty command")
+    exe = tokens[0].lower()
+    if exe in ("git", "git.exe"):
+        return parse_readonly_git_argv(cmd, root)
+    if exe in ("gh", "gh.exe"):
+        return parse_readonly_gh_argv(cmd, root)
+    raise PermissionError(
+        "Command blocked by readonly policy: arbitrary host commands are forbidden; "
+        "only read-only git (status/diff/log/show/rev-parse) and gh "
+        "(pr view/diff/checks/list, issue view/list, run view/list) queries are permitted"
+    )
+
+
+class _ParsedShellToken:
+    __slots__ = ("value", "raw", "has_dynamic", "had_quotes")
+
+    def __init__(self, *, value: str, raw: str, has_dynamic: bool, had_quotes: bool) -> None:
+        self.value = value
+        self.raw = raw
+        self.has_dynamic = has_dynamic
+        self.had_quotes = had_quotes
+
+
+def _extract_balanced_dollar_paren(cmd: str, dollar_idx: int) -> tuple[str, int]:
+    """Extract inner command of `$(...)` starting at `dollar_idx` (where cmd[dollar_idx:dollar_idx+2] == '$(')."""
+    depth = 1
+    i = dollar_idx + 2
+    n = len(cmd)
+    in_sq = False
+    in_dq = False
+    while i < n and depth > 0:
+        ch = cmd[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+                i += 1
+                continue
+        if ch == "'":
+            in_sq = True
+        elif ch == '"':
+            in_dq = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return cmd[dollar_idx + 2 : i], i + 1
+        i += 1
+    raise ValueError("unclosed $(...) command substitution")
+
+
+_CMD_VAR_EXPANSION_RE = re.compile(r"%[^%\s]+%|![A-Za-z_][A-Za-z0-9_]*!")
+
+
+def _split_shell_segments_with_subs(
+    cmd: str,
+) -> list[tuple[list[_ParsedShellToken], list[str]]]:
+    """Tokenize `cmd` into ordered `(segment_tokens, segment_subcommands)` pairs."""
+    pairs: list[tuple[list[_ParsedShellToken], list[str]]] = []
+    cur_seg: list[_ParsedShellToken] = []
+    cur_subs: list[str] = []
+    cur_val: list[str] = []
+    cur_raw: list[str] = []
+    cur_dyn = False
+    cur_quoted = False
+    in_token = False
+    skip_next_redir_target = False
+
+    def _flush_token() -> None:
+        nonlocal cur_dyn, cur_quoted, in_token, skip_next_redir_target
+        if not in_token:
+            return
+        raw_s = "".join(cur_raw)
+        val_s = "".join(cur_val)
+        is_dyn = cur_dyn or bool(_CMD_VAR_EXPANSION_RE.search(raw_s))
+        tok = _ParsedShellToken(
+            value=val_s, raw=raw_s, has_dynamic=is_dyn, had_quotes=cur_quoted
+        )
+        cur_val.clear()
+        cur_raw.clear()
+        cur_dyn = False
+        cur_quoted = False
+        in_token = False
+        if skip_next_redir_target:
+            skip_next_redir_target = False
+        else:
+            cur_seg.append(tok)
+
+    def _flush_segment() -> None:
+        nonlocal skip_next_redir_target
+        _flush_token()
+        skip_next_redir_target = False
+        if cur_seg or cur_subs:
+            pairs.append((list(cur_seg), list(cur_subs)))
+            cur_seg.clear()
+            cur_subs.clear()
+
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch in (" ", "\t"):
+            _flush_token()
+            i += 1
+            continue
+        if ch == "\r":
+            i += 1
+            continue
+        if ch in ("\n", ";"):
+            _flush_segment()
+            i += 1
+            continue
+
+        if ch == "'":
+            in_token = True
+            cur_quoted = True
+            end_sq = cmd.find("'", i + 1)
+            if end_sq == -1:
+                raise ValueError("unclosed single quote")
+            inner = cmd[i + 1 : end_sq]
+            cur_val.append(inner)
+            cur_raw.append(cmd[i : end_sq + 1])
+            i = end_sq + 1
+            continue
+
+        if ch == '"':
+            in_token = True
+            cur_quoted = True
+            cur_raw.append('"')
+            i += 1
+            closed = False
+            while i < n:
+                c = cmd[i]
+                if c == "\\" and i + 1 < n and cmd[i + 1] in ('"', "$", "`", "\\"):
+                    cur_raw.append(cmd[i : i + 2])
+                    cur_val.append(cmd[i + 1])
+                    i += 2
+                    continue
+                if c == '"':
+                    cur_raw.append('"')
+                    i += 1
+                    closed = True
+                    break
+                if c == "`":
+                    end_bt = cmd.find("`", i + 1)
+                    if end_bt == -1:
+                        raise ValueError("unclosed backtick in double quotes")
+                    cur_subs.append(cmd[i + 1 : end_bt])
+                    cur_dyn = True
+                    cur_raw.append(cmd[i : end_bt + 1])
+                    cur_val.append(cmd[i : end_bt + 1])
+                    i = end_bt + 1
+                    continue
+                if c == "$":
+                    if i + 1 < n and cmd[i + 1] == "(":
+                        inner_sub, next_i = _extract_balanced_dollar_paren(cmd, i)
+                        cur_subs.append(inner_sub)
+                        cur_dyn = True
+                        cur_raw.append(cmd[i:next_i])
+                        cur_val.append(cmd[i:next_i])
+                        i = next_i
+                        continue
+                    if i + 1 < n and (
+                        cmd[i + 1] == "{"
+                        or cmd[i + 1].isalnum()
+                        or cmd[i + 1] in "_?@#*"
+                    ):
+                        cur_dyn = True
+                cur_raw.append(c)
+                cur_val.append(c)
+                i += 1
+            if not closed:
+                raise ValueError("unclosed double quote")
+            continue
+
+        if ch == "`":
+            in_token = True
+            cur_dyn = True
+            end_bt = cmd.find("`", i + 1)
+            if end_bt == -1:
+                raise ValueError("unclosed backtick")
+            cur_subs.append(cmd[i + 1 : end_bt])
+            cur_raw.append(cmd[i : end_bt + 1])
+            cur_val.append(cmd[i : end_bt + 1])
+            i = end_bt + 1
+            continue
+
+        if ch == "$":
+            in_token = True
+            if i + 1 < n and cmd[i + 1] == "(":
+                cur_dyn = True
+                inner_sub, next_i = _extract_balanced_dollar_paren(cmd, i)
+                cur_subs.append(inner_sub)
+                cur_raw.append(cmd[i:next_i])
+                cur_val.append(cmd[i:next_i])
+                i = next_i
+                continue
+            if i + 1 < n and (
+                cmd[i + 1] in "{("
+                or cmd[i + 1].isalnum()
+                or cmd[i + 1] in "_?@#*!"
+            ):
+                cur_dyn = True
+            cur_raw.append("$")
+            cur_val.append("$")
+            i += 1
+            continue
+
+        if ch in ("(", ")"):
+            _flush_segment()
+            i += 1
+            continue
+
+        if ch in ("{", "}") and not in_token and not cur_seg:
+            i += 1
+            continue
+
+        if ch in (">", "<"):
+            # Handle optional leading unquoted fd number like `2>&1` or `2>err.log`.
+            if in_token and not cur_quoted and "".join(cur_val).isdigit():
+                cur_val.clear()
+                cur_raw.clear()
+                cur_dyn = False
+                in_token = False
+            else:
+                _flush_token()
+            m_red = re.match(r"^(?:>>?&[0-9-]+|<&[0-9-]+|<<<|<<|>>|>|<)", cmd[i:])
+            op = m_red.group(0) if m_red else ch
+            i += len(op)
+            if not re.search(r"&[0-9-]+$", op):
+                skip_next_redir_target = True
+            continue
+
+        if cmd[i : i + 2] == "&>":
+            _flush_token()
+            i += 3 if cmd[i : i + 3] == "&>>" else 2
+            skip_next_redir_target = True
+            continue
+
+        if cmd[i : i + 2] in ("&&", "||", "|&"):
+            _flush_segment()
+            i += 2
+            continue
+
+        if ch in ("|", "&"):
+            _flush_segment()
+            i += 1
+            continue
+
+        in_token = True
+        if ch == "\\" and i + 1 < n and cmd[i + 1] in (
+            " ",
+            '"',
+            "'",
+            ";",
+            "&",
+            "|",
+            "$",
+            "`",
+            "(",
+            ")",
+        ):
+            cur_raw.append(cmd[i : i + 2])
+            cur_val.append(cmd[i + 1])
+            i += 2
+            continue
+
+        cur_raw.append(ch)
+        cur_val.append(ch)
+        i += 1
+
+    _flush_segment()
+    return pairs
+
+
+def _split_shell_segments_for_push_guard(
+    cmd: str,
+) -> tuple[list[list[_ParsedShellToken]], list[str]]:
+    """Tokenize `cmd` into command segments and extracted `$(...)` / `` `...` `` subcommands."""
+    pairs = _split_shell_segments_with_subs(cmd)
+    segments = [seg for seg, _ in pairs if seg]
+    subcommands = [s for _, subs in pairs for s in subs]
+    return segments, subcommands
+
+
+def _normalize_git_ref_target(ref: str) -> str:
+    cleaned = str(ref or "").strip().replace("\\", "/")
+    cleaned = re.sub(r"/+", "/", cleaned).strip("/")
+    return cleaned.lower()
+
+
+def _extract_git_branch_name_preserve_case(ref: str) -> str:
+    cleaned = re.sub(r"/+", "/", str(ref or "").strip().replace("\\", "/")).strip("/")
+    low = cleaned.lower()
+    if low.startswith("refs/heads/"):
+        return cleaned[len("refs/heads/") :]
+    if low.startswith("heads/"):
+        return cleaned[len("heads/") :]
+    return cleaned
+
+
+def _validate_configured_push_refspec(cfg_refspec: str) -> None:
+    """Validate a `remote.<name>.push` config refspec (fail-closed on force, wildcard, deletion, or protected target)."""
+    rs = str(cfg_refspec or "")
+    if not rs or rs != rs.strip() or any(ch.isspace() for ch in rs):
+        raise PermissionError(
+            f"Command blocked by git push safety policy: malformed configured push refspec {cfg_refspec!r}"
+        )
+    if rs.startswith("+"):
+        raise PermissionError(
+            f"Command blocked by git push safety policy: force push refspec {cfg_refspec!r} in git config is forbidden"
+        )
+    if rs.startswith("^"):
+        raise PermissionError(
+            f"Command blocked by git push safety policy: negative push refspec {cfg_refspec!r} in git config is forbidden"
+        )
+    if any(c in rs for c in ("*", "?", "[", "$", "%", "!", "`", "\x00")):
+        raise PermissionError(
+            f"Command blocked by git push safety policy: wildcard/ambiguous push refspec {cfg_refspec!r} in git config is forbidden"
+        )
+    if rs.count(":") > 1:
+        raise PermissionError(
+            f"Command blocked by git push safety policy: invalid configured push refspec {cfg_refspec!r}"
+        )
+    if ":" in rs:
+        src, dst = rs.split(":", 1)
+        if not src or re.fullmatch(r"0{4,64}", src) or not dst:
+            raise PermissionError(
+                f"Command blocked by git push safety policy: deletion/empty push refspec {cfg_refspec!r} in git config is forbidden"
+            )
+        norm_dst = _normalize_git_ref_target(dst)
+        if not norm_dst or norm_dst in PROTECTED_PUSH_TARGETS:
+            raise PermissionError(
+                f"Command blocked by git push safety policy: configured push refspec {cfg_refspec!r} maps to protected target {dst!r}"
+            )
+        return
+    norm_single = _normalize_git_ref_target(rs)
+    if not norm_single or norm_single in PROTECTED_PUSH_TARGETS or norm_single in ("head", "@"):
+        raise PermissionError(
+            f"Command blocked by git push safety policy: configured push refspec {cfg_refspec!r} targets protected/ambiguous ref"
+        )
+
+
+def _verify_single_source_push_target_config(
+    src_branch: str,
+    push_root: Path | None,
+    *,
+    remote_name: str | None = None,
+    is_bare_push: bool = False,
+) -> None:
+    """Verify `remote.<remote>.push`, `push.default`, and `branch.<src>.merge` for single-source or bare git push."""
+    if push_root is None or not push_root.is_dir():
+        raise PermissionError(
+            f"Command blocked by git push safety policy: cannot verify push target without valid worktree; {GIT_PUSH_ISOLATION_HINT}"
+        )
+    git_bin = shutil.which("git") or "git"
+    env = build_sanitized_env()
+    if not _is_valid_git_worktree_dir(push_root, git_bin, env):
+        if is_bare_push:
+            raise PermissionError(
+                "Command blocked by git push safety policy: bare/HEAD git push requires a valid git worktree"
+            )
+        # Non-worktree dir: fail-closed if an outer ancestor git repo exists; otherwise not a git repo at all.
+        try:
+            gd = subprocess.run(
+                [git_bin, "--no-pager", "--no-optional-locks", "rev-parse", "--git-dir"],
+                cwd=str(push_root),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise PermissionError(
+                f"Command blocked by git push safety policy: failed to inspect git worktree ({exc})"
+            ) from exc
+        if gd.returncode == 0:
+            raise PermissionError(
+                f"Command blocked by git push safety policy: directory is not a dedicated git worktree; {GIT_PUSH_ISOLATION_HINT}"
+            )
+        return
+
+    def _git_cfg_strict(args_cfg: list[str]) -> tuple[int, str]:
+        try:
+            cp = subprocess.run(
+                [git_bin, "--no-pager", "--no-optional-locks", "config", *args_cfg],
+                cwd=str(push_root),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise PermissionError(
+                f"Command blocked by git push safety policy: failed to query git config ({exc})"
+            ) from exc
+        if cp.returncode not in (0, 1):
+            raise PermissionError(
+                f"Command blocked by git push safety policy: git config query failed (rc={cp.returncode})"
+            )
+        return cp.returncode, (cp.stdout or "").strip()
+
+    eff_remote = (remote_name or "").strip()
+    if not eff_remote:
+        for cfg_key in (
+            f"branch.{src_branch}.pushRemote",
+            "remote.pushDefault",
+            f"branch.{src_branch}.remote",
+        ):
+            rc, val = _git_cfg_strict(["--get", cfg_key])
+            if rc == 0 and val:
+                eff_remote = val.splitlines()[0].strip()
+                break
+        if not eff_remote:
+            eff_remote = "origin"
+
+    rc_push, raw_push_specs = _git_cfg_strict(["--get-all", f"remote.{eff_remote}.push"])
+    if rc_push == 0 and raw_push_specs:
+        for cfg_spec in raw_push_specs.splitlines():
+            if cfg_spec.strip():
+                _validate_configured_push_refspec(cfg_spec.strip())
+
+    rc_def, push_def_raw = _git_cfg_strict(["--get", "push.default"])
+    push_def = (
+        push_def_raw.splitlines()[0].strip().lower()
+        if rc_def == 0 and push_def_raw.strip()
+        else "simple"
+    )
+    if push_def not in ("simple", "current", "upstream", "tracking", "matching", "nothing"):
+        raise PermissionError(
+            f"Command blocked by git push safety policy: unrecognized push.default={push_def!r}"
+        )
+    if push_def == "matching":
+        raise PermissionError(
+            "Command blocked by git push safety policy: git push with push.default=matching is forbidden"
+        )
+    if push_def == "nothing" and is_bare_push:
+        raise PermissionError(
+            "Command blocked by git push safety policy: git push with push.default=nothing has no target"
+        )
+
+    merge_effective_modes = (
+        ("upstream", "tracking", "simple") if is_bare_push else ("upstream", "tracking")
+    )
+    if src_branch and push_def in merge_effective_modes:
+        rc_merge, merge_val = _git_cfg_strict(["--get", f"branch.{src_branch}.merge"])
+        if rc_merge == 0 and merge_val:
+            norm_merge = _normalize_git_ref_target(merge_val)
+            if norm_merge in PROTECTED_PUSH_TARGETS:
+                raise PermissionError(
+                    f"Command blocked by git push safety policy: branch {src_branch!r} maps to protected upstream {merge_val!r} under push.default={push_def!r}"
+                )
+
+
+def _verify_worktree_branch_safe_for_implicit_push(
+    push_root: Path | None,
+    *,
+    remote_name: str | None = None,
+    is_explicit_head: bool = False,
+) -> None:
+    """Verify worktree is on an attached non-protected feature branch for implicit/HEAD git push."""
+    if push_root is None or not push_root.is_dir():
+        raise PermissionError(
+            f"Command blocked by git push safety policy: cannot verify current branch without valid worktree; {GIT_PUSH_ISOLATION_HINT}"
+        )
+    git_bin = shutil.which("git") or "git"
+    env = build_sanitized_env()
+    if not _is_valid_git_worktree_dir(push_root, git_bin, env):
+        raise PermissionError(
+            "Command blocked by git push safety policy: bare/HEAD git push requires a valid git worktree"
+        )
+    try:
+        sym_proc = subprocess.run(
+            [git_bin, "--no-pager", "--no-optional-locks", "symbolic-ref", "--quiet", "HEAD"],
+            cwd=str(push_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise PermissionError(
+            f"Command blocked by git push safety policy: failed to inspect HEAD branch ({exc})"
+        ) from exc
+
+    if sym_proc.returncode != 0:
+        raise PermissionError(
+            "Command blocked by git push safety policy: bare/HEAD git push is forbidden on detached HEAD"
+        )
+    symref = (sym_proc.stdout or "").strip()
+    if not symref.startswith("refs/heads/"):
+        raise PermissionError(
+            f"Command blocked by git push safety policy: unexpected HEAD symbolic ref {symref!r}"
+        )
+    branch = symref[len("refs/heads/") :].strip()
+    norm_branch = _normalize_git_ref_target(branch)
+    if not norm_branch or norm_branch in PROTECTED_PUSH_TARGETS:
+        raise PermissionError(
+            f"Command blocked by git push safety policy: direct push from protected branch {branch!r} is forbidden"
+        )
+
+    _verify_single_source_push_target_config(
+        branch,
+        push_root,
+        remote_name=remote_name,
+        is_bare_push=not is_explicit_head,
+    )
+
+
+def _validate_explicit_push_refspec(
+    refspec: str,
+    push_root: Path | None,
+    *,
+    remote_name: str | None = None,
+) -> None:
+    """Validate a single explicit `<refspec>` argument to `git push` (fail-closed)."""
+    rs = str(refspec or "")
+    if not rs or rs != rs.strip() or any(ch.isspace() for ch in rs):
+        raise PermissionError(
+            f"Command blocked by git push safety policy: malformed refspec {refspec!r}"
+        )
+    if rs.startswith("+"):
+        raise PermissionError(
+            f"Command blocked by git push safety policy: force refspec {refspec!r} ('+' prefix) is forbidden"
+        )
+    if rs.startswith("^"):
+        raise PermissionError(
+            f"Command blocked by git push safety policy: negative refspec {refspec!r} is forbidden"
+        )
+    if any(c in rs for c in ("*", "?", "[", "$", "%", "!", "`", "\x00")):
+        raise PermissionError(
+            f"Command blocked by git push safety policy: wildcard or dynamic refspec {refspec!r} is forbidden"
+        )
+    if rs.count(":") > 1:
+        raise PermissionError(
+            f"Command blocked by git push safety policy: invalid multi-colon refspec {refspec!r}"
+        )
+
+    if ":" in rs:
+        src, dst = rs.split(":", 1)
+        if not src or re.fullmatch(r"0{4,64}", src):
+            raise PermissionError(
+                f"Command blocked by git push safety policy: remote branch deletion refspec {refspec!r} is forbidden"
+            )
+        if not dst:
+            raise PermissionError(
+                f"Command blocked by git push safety policy: empty destination in refspec {refspec!r} is forbidden"
+            )
+        if (
+            ".." in dst
+            or "@{" in dst
+            or dst.endswith((".lock", "."))
+            or any(c in dst for c in ("~", "^", "\\"))
+        ):
+            raise PermissionError(
+                f"Command blocked by git push safety policy: invalid destination ref {dst!r}"
+            )
+        norm_dst = _normalize_git_ref_target(dst)
+        if not norm_dst or norm_dst in PROTECTED_PUSH_TARGETS:
+            raise PermissionError(
+                f"Command blocked by git push safety policy: pushing to protected branch/ref {dst!r} is forbidden"
+            )
+        return
+
+    # Single refspec without colon (`<ref>`):
+    if (
+        ".." in rs
+        or "@{" in rs
+        or rs.endswith((".lock", "."))
+        or any(c in rs for c in ("~", "^", "\\"))
+    ):
+        raise PermissionError(
+            f"Command blocked by git push safety policy: unqualified revision {refspec!r} without ':dst' is forbidden"
+        )
+    if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", rs):
+        raise PermissionError(
+            f"Command blocked by git push safety policy: unqualified commit SHA {refspec!r} without ':dst' is forbidden"
+        )
+    norm_ref = _normalize_git_ref_target(rs)
+    if norm_ref in ("head", "@", "refs/head"):
+        _verify_worktree_branch_safe_for_implicit_push(
+            push_root, remote_name=remote_name, is_explicit_head=True
+        )
+        return
+    if not norm_ref or norm_ref in PROTECTED_PUSH_TARGETS:
+        raise PermissionError(
+            f"Command blocked by git push safety policy: direct push to protected branch/ref {refspec!r} is forbidden"
+        )
+    src_branch = _extract_git_branch_name_preserve_case(rs)
+    _verify_single_source_push_target_config(
+        src_branch, push_root, remote_name=remote_name, is_bare_push=False
+    )
+
+
+class _PushScanState:
+    __slots__ = ("prior_dir_mutation", "prior_git_state_mutation")
+
+    def __init__(self) -> None:
+        self.prior_dir_mutation: str | None = None
+        self.prior_git_state_mutation: str | None = None
+
+
+def _is_cd_command(eff_exe_str: str, exe_base: str) -> bool:
+    return exe_base in CD_EXES or bool(CD_CMD_COMPACT_RE.match(eff_exe_str.strip()))
+
+
+_WIN_IF_COMPARE_OPS = frozenset({"==", "equ", "neq", "lss", "leq", "gtr", "geq"})
+_WIN_IF_UNARY_KEYWORDS = frozenset({"exist", "defined", "errorlevel", "cmdextversion"})
+
+
+def _strip_win_cmd_control_prefix(
+    seg: list[_ParsedShellToken],
+    cmd_idx: int,
+) -> tuple[int, bool]:
+    """Strip a single Windows `cmd.exe` IF/FOR/DO/ELSE (or POSIX `then`) control prefix at `cmd_idx`."""
+    tok = seg[cmd_idx]
+    if tok.had_quotes:
+        return cmd_idx, False
+    raw_clean = tok.value.replace("^", "").strip()
+    kw = raw_clean.lstrip("@").lower()
+    if raw_clean and not kw:
+        return cmd_idx + 1, False
+    if kw in ("else", "do", "then"):
+        return cmd_idx + 1, False
+    if kw == "for":
+        for j in range(cmd_idx + 1, len(seg)):
+            if (
+                not seg[j].had_quotes
+                and seg[j].value.replace("^", "").strip().lower() == "do"
+            ):
+                return j + 1, False
+        return cmd_idx, True
+    if kw == "if":
+        j = cmd_idx + 1
+        if (
+            j < len(seg)
+            and not seg[j].had_quotes
+            and seg[j].value.replace("^", "").strip().lower() == "/i"
+        ):
+            j += 1
+        if (
+            j < len(seg)
+            and not seg[j].had_quotes
+            and seg[j].value.replace("^", "").strip().lower() == "not"
+        ):
+            j += 1
+        if j >= len(seg):
+            return len(seg), False
+        cond_tok = seg[j]
+        cond_low = (
+            cond_tok.value if cond_tok.had_quotes else cond_tok.value.replace("^", "")
+        ).strip().lower()
+        if not cond_tok.had_quotes and cond_low in _WIN_IF_UNARY_KEYWORDS:
+            return (j + 2 if j + 1 < len(seg) else len(seg)), False
+        if "==" in cond_tok.raw:
+            if cond_tok.raw.endswith("==") and j + 1 < len(seg):
+                return j + 2, False
+            return j + 1, False
+        if (
+            j + 2 < len(seg)
+            and not seg[j + 1].had_quotes
+            and seg[j + 1].value.replace("^", "").strip().lower() in _WIN_IF_COMPARE_OPS
+        ):
+            return j + 3, False
+        if j + 1 < len(seg) and seg[j + 1].raw.startswith("=="):
+            return j + 2, False
+        return cmd_idx, True
+    return cmd_idx, False
+
+
+def _scan_git_push_invocations(
+    command: str,
+    root: Path | str | None = None,
+    *,
+    allow_push: bool,
+    _depth: int = 0,
+    _state: _PushScanState | None = None,
+) -> None:
+    """Scan `command` across all chained segments/wrappers/substitutions and enforce git push policy."""
+    if _depth > 6:
+        raise PermissionError(
+            "Command blocked by git push safety policy: excessive shell nesting depth"
+        )
+    cmd = str(command or "").strip()
+    if not cmd:
+        return
+    base_root = Path(root).resolve() if root is not None else None
+    state = _state if _state is not None else _PushScanState()
+
+    try:
+        seg_pairs = _split_shell_segments_with_subs(cmd)
+    except ValueError as exc:
+        caret_free = cmd.replace("^", "")
+        if re.search(r"(?i)\bgit\b|push|send-pack|http-push", caret_free):
+            if not allow_push:
+                raise PermissionError(
+                    "Command blocked by bridge safety policy: git push is forbidden"
+                ) from exc
+            raise PermissionError(
+                f"Command blocked by git push safety policy: unparseable shell syntax ({exc})"
+            ) from exc
+        return
+
+    current_root: Path | None = base_root
+
+    for seg, seg_subs in seg_pairs:
+        for sub_cmd in seg_subs:
+            _scan_git_push_invocations(
+                sub_cmd,
+                current_root,
+                allow_push=allow_push,
+                _depth=_depth + 1,
+                _state=state,
+            )
+        if not seg:
+            continue
+        cmd_idx = 0
+        has_unsafe_git_env = False
+
+        while cmd_idx < len(seg):
+            next_ctrl_idx, ctrl_unresolved = _strip_win_cmd_control_prefix(seg, cmd_idx)
+            if ctrl_unresolved:
+                tail_words = [
+                    re.split(
+                        r"[/\\]",
+                        (t.value if t.had_quotes else t.value.replace("^", "")).strip().lstrip("@"),
+                    )[-1].lower()
+                    for t in seg[cmd_idx + 1 :]
+                ]
+                if any(
+                    w in ("git", "git.exe", "push", "send-pack", "http-push")
+                    or w in SHELL_WRAPPER_EXES
+                    for w in tail_words
+                ):
+                    if not allow_push:
+                        raise PermissionError(
+                            "Command blocked by bridge safety policy: git push is forbidden"
+                        )
+                    raise PermissionError(
+                        "Command blocked by git push safety policy: unsupported conditional/loop command near git push"
+                    )
+                if any(_is_cd_command(w, w) for w in tail_words):
+                    state.prior_dir_mutation = state.prior_dir_mutation or "conditional cd"
+                    current_root = None
+                cmd_idx = len(seg)
+                break
+            if next_ctrl_idx != cmd_idx:
+                cmd_idx = next_ctrl_idx
+                continue
+            tok = seg[cmd_idx]
+            val_clean = tok.value if tok.had_quotes else tok.value.replace("^", "")
+            if not tok.had_quotes and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", val_clean):
+                var_name = val_clean.split("=", 1)[0]
+                if UNSAFE_GIT_ENV_ASSIGN_RE.match(var_name):
+                    has_unsafe_git_env = True
+                cmd_idx += 1
+                continue
+            exe_cand = re.split(r"[/\\]", val_clean.strip())[-1].lower()
+            if exe_cand in TRANSPARENT_CMD_PREFIX_EXES:
+                cmd_idx += 1
+                while cmd_idx < len(seg):
+                    pt = seg[cmd_idx]
+                    pv = pt.value if pt.had_quotes else pt.value.replace("^", "")
+                    if exe_cand == "env":
+                        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", pv):
+                            if UNSAFE_GIT_ENV_ASSIGN_RE.match(pv.split("=", 1)[0]):
+                                has_unsafe_git_env = True
+                            cmd_idx += 1
+                            continue
+                        if pv in ("-C", "--chdir") or pv.startswith("--chdir="):
+                            has_unsafe_git_env = True
+                            state.prior_dir_mutation = state.prior_dir_mutation or f"env {pv}"
+                            cmd_idx += 1 if pv.startswith("--chdir=") else 2
+                            continue
+                        if pv in ("-u", "--unset"):
+                            has_unsafe_git_env = True
+                            cmd_idx += 2
+                            continue
+                        if pv.startswith("-"):
+                            cmd_idx += 1
+                            continue
+                    elif exe_cand == "command" and pv in ("-p", "--"):
+                        cmd_idx += 1
+                        continue
+                    break
+                continue
+            break
+
+        if cmd_idx >= len(seg):
+            continue
+
+        first_tok = seg[cmd_idx]
+        eff_exe_str = (
+            first_tok.value
+            if first_tok.had_quotes
+            else first_tok.value.replace("^", "").lstrip("@")
+        )
+        exe_base = re.split(r"[/\\]", eff_exe_str.strip())[-1].lower()
+
+        if _is_cd_command(eff_exe_str, exe_base):
+            state.prior_dir_mutation = state.prior_dir_mutation or eff_exe_str.strip()
+            current_root = None
+            continue
+
+        if exe_base in SHELL_WRAPPER_EXES:
+            w_args = seg[cmd_idx + 1 :]
+            eff_wrapper_root = current_root if not has_unsafe_git_env else None
+            if exe_base == "eval" and w_args:
+                _scan_git_push_invocations(
+                    " ".join(t.raw for t in w_args),
+                    eff_wrapper_root,
+                    allow_push=allow_push,
+                    _depth=_depth + 1,
+                    _state=state,
+                )
+            is_ps_wrapper = exe_base in ("powershell", "powershell.exe", "pwsh", "pwsh.exe")
+            w_idx = 0
+            while w_idx < len(w_args):
+                wt = w_args[w_idx]
+                wv = wt.value if wt.had_quotes else wt.value.replace("^", "")
+                wlow = wv.lower()
+                is_enc_flag = wlow in ("-enc", "-encodedcommand", "/enc") or (
+                    is_ps_wrapper and bool(re.fullmatch(r"[-/](?:e|ec|en|enc[a-z]*)", wlow))
+                )
+                is_cmd_flag = wlow in ("/c", "/k", "-c", "-command") or (
+                    is_ps_wrapper and bool(re.fullmatch(r"[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?", wlow))
+                )
+                if is_enc_flag:
+                    if w_idx + 1 >= len(w_args) or w_args[w_idx + 1].has_dynamic:
+                        raise PermissionError(
+                            "Command blocked by git push safety policy: dynamic or missing -EncodedCommand payload"
+                        )
+                    b64_raw = w_args[w_idx + 1].value.strip()
+                    try:
+                        decoded = base64.b64decode(b64_raw, validate=True).decode("utf-16-le")
+                    except Exception as exc:
+                        raise PermissionError(
+                            f"Command blocked by git push safety policy: invalid -EncodedCommand ({exc})"
+                        ) from exc
+                    _scan_git_push_invocations(
+                        decoded,
+                        eff_wrapper_root,
+                        allow_push=allow_push,
+                        _depth=_depth + 1,
+                        _state=state,
+                    )
+                    w_idx += 2
+                    continue
+                if is_cmd_flag:
+                    tail_tokens = w_args[w_idx + 1 :]
+                    for tt in tail_tokens:
+                        if tt.has_dynamic and re.search(
+                            r"(?i)git|push|send-pack|http-push", tt.raw.replace("^", "")
+                        ):
+                            if not allow_push:
+                                raise PermissionError(
+                                    "Command blocked by bridge safety policy: git push is forbidden"
+                                )
+                            raise PermissionError(
+                                "Command blocked by git push safety policy: dynamic expansion in shell wrapper"
+                            )
+                    if tail_tokens:
+                        _scan_git_push_invocations(
+                            tail_tokens[0].value,
+                            eff_wrapper_root,
+                            allow_push=allow_push,
+                            _depth=_depth + 1,
+                            _state=state,
+                        )
+                    if len(tail_tokens) > 1:
+                        _scan_git_push_invocations(
+                            " ".join(t.raw for t in tail_tokens),
+                            eff_wrapper_root,
+                            allow_push=allow_push,
+                            _depth=_depth + 1,
+                            _state=state,
+                        )
+                    break
+                if (wlow.startswith("/c") or wlow.startswith("/k")) and len(wv) > 2:
+                    _scan_git_push_invocations(
+                        wv[2:],
+                        eff_wrapper_root,
+                        allow_push=allow_push,
+                        _depth=_depth + 1,
+                        _state=state,
+                    )
+                    w_idx += 1
+                    continue
+                if wt.has_dynamic and re.search(
+                    r"(?i)git|push|send-pack|http-push", wt.raw.replace("^", "")
+                ):
+                    if not allow_push:
+                        raise PermissionError(
+                            "Command blocked by bridge safety policy: git push is forbidden"
+                        )
+                    raise PermissionError(
+                        "Command blocked by git push safety policy: dynamic expansion in shell wrapper"
+                    )
+                if not wv.startswith("-"):
+                    _scan_git_push_invocations(
+                        wv,
+                        eff_wrapper_root,
+                        allow_push=allow_push,
+                        _depth=_depth + 1,
+                        _state=state,
+                    )
+                w_idx += 1
+            continue
+
+        if first_tok.has_dynamic or (not first_tok.had_quotes and eff_exe_str.startswith("%")):
+            if any(
+                (t.value if t.had_quotes else t.value.replace("^", "")).lower()
+                in ("push", "send-pack", "http-push")
+                for t in seg[cmd_idx + 1 :]
+            ):
+                if not allow_push:
+                    raise PermissionError(
+                        "Command blocked by bridge safety policy: git push is forbidden"
+                    )
+                raise PermissionError(
+                    "Command blocked by git push safety policy: dynamic executable with push is forbidden"
+                )
+            state.prior_dir_mutation = state.prior_dir_mutation or first_tok.raw
+            continue
+
+        if exe_base not in ("git", "git.exe"):
+            continue
+
+        # Parse git global options before subcommand.
+        push_root = current_root
+        unsafe_global_opts: list[str] = []
+        i = cmd_idx + 1
+        while i < len(seg):
+            gt = seg[i]
+            gv = gt.value if gt.had_quotes else gt.value.replace("^", "")
+            if not gv.startswith("-") or gv == "-":
+                break
+            if gt.has_dynamic:
+                unsafe_global_opts.append(gt.raw)
+                i += 1
+                continue
+            if gv == "--":
+                unsafe_global_opts.append("--")
+                i += 1
+                break
+            if gv in SAFE_GIT_GLOBAL_BOOL_FLAGS:
+                i += 1
+                continue
+            if gv == "-C" or gv.startswith("-C"):
+                if gv == "-C":
+                    if i + 1 >= len(seg):
+                        unsafe_global_opts.append("-C")
+                        i += 1
+                        break
+                    dir_tok = seg[i + 1]
+                    dir_str = dir_tok.value
+                    dir_dyn = dir_tok.has_dynamic
+                    i += 2
+                else:
+                    dir_str = gv[2:]
+                    dir_dyn = gt.has_dynamic
+                    i += 1
+                if dir_dyn or push_root is None or base_root is None:
+                    push_root = None
+                    unsafe_global_opts.append("-C")
+                else:
+                    cand_c = (
+                        Path(dir_str)
+                        if Path(dir_str).is_absolute()
+                        else (push_root / dir_str)
+                    )
+                    try:
+                        push_root = resolve_safe_path(base_root, str(cand_c))
+                    except (PermissionError, ValueError, OSError):
+                        push_root = None
+                        unsafe_global_opts.append(f"-C {dir_str}")
+                continue
+            if gv == "-c" or gv.startswith("-c"):
+                unsafe_global_opts.append("-c")
+                i += 2 if gv == "-c" else 1
+                continue
+            if gv in GIT_GLOBAL_VALUE_FLAGS:
+                unsafe_global_opts.append(gv)
+                i += 2
+                continue
+            if any(
+                gv.startswith(f + "=")
+                for f in GIT_GLOBAL_VALUE_FLAGS
+                if f.startswith("--")
+            ):
+                unsafe_global_opts.append(gv)
+                i += 1
+                continue
+            unsafe_global_opts.append(gv)
+            i += 1
+
+        if i >= len(seg):
+            continue
+
+        sub_tok = seg[i]
+        if sub_tok.has_dynamic:
+            if not allow_push:
+                raise PermissionError(
+                    "Command blocked by bridge safety policy: dynamic git subcommand is forbidden"
+                )
+            raise PermissionError(
+                "Command blocked by git push safety policy: dynamic git subcommand is forbidden"
+            )
+        sub_val = (
+            sub_tok.value if sub_tok.had_quotes else sub_tok.value.replace("^", "")
+        ).lower()
+        if sub_val in ("send-pack", "http-push"):
+            if not allow_push:
+                raise PermissionError(
+                    "Command blocked by bridge safety policy: git push is forbidden"
+                )
+            raise PermissionError(
+                f"Command blocked by git push safety policy: plumbing {sub_val!r} is forbidden"
+            )
+        if sub_val != "push":
+            if sub_val in GIT_PUSH_PRECEDING_MUTATION_SUBCOMMANDS:
+                state.prior_git_state_mutation = (
+                    state.prior_git_state_mutation or f"git {sub_val}"
+                )
+            continue
+
+        if not allow_push:
+            raise PermissionError("Command blocked by bridge safety policy: git push is forbidden")
+
+        if state.prior_dir_mutation:
+            raise PermissionError(
+                f"Command blocked by git push safety policy: directory change ({state.prior_dir_mutation!r}) before git push is forbidden; {GIT_PUSH_ISOLATION_HINT}"
+            )
+        if state.prior_git_state_mutation:
+            raise PermissionError(
+                f"Command blocked by git push safety policy: branch/config command ({state.prior_git_state_mutation!r}) before git push is forbidden; {GIT_PUSH_ISOLATION_HINT}"
+            )
+        if has_unsafe_git_env:
+            raise PermissionError(
+                "Command blocked by git push safety policy: GIT_* environment override on git push is forbidden"
+            )
+        if unsafe_global_opts:
+            raise PermissionError(
+                f"Command blocked by git push safety policy: unsafe git global option(s) {unsafe_global_opts!r} on git push"
+            )
+        if base_root is None or push_root is None or not push_root.is_dir() or push_root != base_root:
+            raise PermissionError(
+                f"Command blocked by git push safety policy: git push must execute at worktree root; {GIT_PUSH_ISOLATION_HINT}"
+            )
+
+        push_args = seg[i + 1 :]
+        for ptok in push_args:
+            if ptok.has_dynamic:
+                raise PermissionError(
+                    f"Command blocked by git push safety policy: variable or command expansion {ptok.raw!r} in git push is forbidden"
+                )
+
+        positionals: list[str] = []
+        end_of_opts = False
+        k = 0
+        while k < len(push_args):
+            ptok = push_args[k]
+            arg = ptok.value if ptok.had_quotes else ptok.value.replace("^", "")
+            if end_of_opts:
+                positionals.append(arg)
+                k += 1
+                continue
+            if arg == "--":
+                end_of_opts = True
+                k += 1
+                continue
+            if arg.startswith("--"):
+                low_arg = arg.lower()
+                if low_arg in BLOCKED_GIT_PUSH_LONG_FLAGS or any(
+                    low_arg.startswith(p) for p in BLOCKED_GIT_PUSH_LONG_PREFIXES
+                ):
+                    raise PermissionError(
+                        f"Command blocked by git push safety policy: flag {arg!r} is forbidden"
+                    )
+                if low_arg in SAFE_GIT_PUSH_LONG_BOOL_FLAGS:
+                    k += 1
+                    continue
+                if low_arg == "--push-option":
+                    if k + 1 >= len(push_args):
+                        raise PermissionError(
+                            "Command blocked by git push safety policy: --push-option missing value"
+                        )
+                    k += 2
+                    continue
+                if any(low_arg.startswith(p) for p in SAFE_GIT_PUSH_LONG_EQ_PREFIXES):
+                    k += 1
+                    continue
+                raise PermissionError(
+                    f"Command blocked by git push safety policy: disallowed or unrecognized option {arg!r}"
+                )
+            if arg.startswith("-") and len(arg) >= 2:
+                m_idx = 1
+                while m_idx < len(arg):
+                    ch = arg[m_idx]
+                    if ch == "f":
+                        raise PermissionError(
+                            f"Command blocked by git push safety policy: force push (-f in {arg!r}) is forbidden"
+                        )
+                    if ch == "d":
+                        raise PermissionError(
+                            f"Command blocked by git push safety policy: remote branch delete (-d in {arg!r}) is forbidden"
+                        )
+                    if ch == "o":
+                        if m_idx + 1 < len(arg):
+                            break
+                        if k + 1 >= len(push_args):
+                            raise PermissionError(
+                                "Command blocked by git push safety policy: -o missing value"
+                            )
+                        k += 1
+                        break
+                    if ch in SAFE_GIT_PUSH_SHORT_BOOL_CHARS:
+                        m_idx += 1
+                        continue
+                    raise PermissionError(
+                        f"Command blocked by git push safety policy: disallowed short option '-{ch}' in {arg!r}"
+                    )
+                k += 1
+                continue
+            positionals.append(arg)
+            k += 1
+
+        if positionals:
+            remote_arg = positionals[0].strip()
+            if not remote_arg or any(
+                c in remote_arg for c in ("$", "%", "`", "\x00", "\n", "\r")
+            ):
+                raise PermissionError(
+                    f"Command blocked by git push safety policy: invalid remote {positionals[0]!r}"
+                )
+
+        if len(positionals) <= 1:
+            _verify_worktree_branch_safe_for_implicit_push(
+                push_root, remote_name=(positionals[0] if positionals else None)
+            )
+        else:
+            remote_name = positionals[0]
+            for refspec in positionals[1:]:
+                _validate_explicit_push_refspec(
+                    refspec, push_root, remote_name=remote_name
+                )
+
+
+def validate_git_push_safety(command: str, root: Path | str | None = None) -> None:
+    """Strictly validate feature-branch `git push` safety (fail-closed)."""
+    _scan_git_push_invocations(command, root, allow_push=True)
+
+
+def _validate_verify_git_invocation(sub_val: str, sub_args: list[_ParsedShellToken]) -> None:
+    """Allow strictly read-only `git` inspection subcommands in `mode='verify'`; block all write/mutating git calls."""
+    cleaned_args: list[str] = []
+    for tok in sub_args:
+        v = tok.value if tok.had_quotes else tok.value.replace("^", "")
+        low = v.lower()
+        if low in ("--output", "-o") and sub_val in ("diff", "log", "show", "format-patch", "archive"):
+            raise PermissionError(
+                f"Command blocked by verify mode policy: 'git {sub_val} {v}' file output is forbidden"
+            )
+        if low.startswith("--output="):
+            raise PermissionError(
+                f"Command blocked by verify mode policy: 'git {sub_val} {v}' file output is forbidden"
+            )
+        cleaned_args.append(v)
+
+    if sub_val in VERIFY_ALLOWED_READONLY_GIT_SUBCOMMANDS:
+        return
+
+    if sub_val == "branch":
+        has_list_flag = any(a in ("-l", "--list") for a in cleaned_args)
+        safe_bool = {
+            "--show-current",
+            "-l",
+            "--list",
+            "-a",
+            "--all",
+            "-r",
+            "--remotes",
+            "-v",
+            "-vv",
+            "--verbose",
+            "--color",
+            "--no-color",
+            "-h",
+            "--help",
+        }
+        safe_prefixes = ("--format=", "--sort=", "--color=", "--points-at=", "--contains=", "--merged=", "--no-merged=")
+        for a in cleaned_args:
+            if a in safe_bool or any(a.startswith(p) for p in safe_prefixes):
+                continue
+            if has_list_flag and not a.startswith("-"):
+                continue
+            raise PermissionError(
+                f"Command blocked by verify mode policy: mutating 'git branch' ({a!r}) is forbidden"
+            )
+        return
+
+    if sub_val == "tag":
+        if not cleaned_args:
+            return
+        if any(a in ("-l", "--list", "-h", "--help") for a in cleaned_args) and not any(
+            a in ("-d", "--delete", "-a", "--annotate", "-s", "--sign", "-u", "-f", "--force", "-m", "-F")
+            for a in cleaned_args
+        ):
+            return
+        raise PermissionError("Command blocked by verify mode policy: mutating 'git tag' is forbidden")
+
+    if sub_val == "config":
+        ro_flags = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list", "-h", "--help"}
+        mut_flags = {
+            "--unset",
+            "--unset-all",
+            "--add",
+            "--replace-all",
+            "--remove-section",
+            "--rename-section",
+            "-e",
+            "--edit",
+        }
+        if any(a in ro_flags for a in cleaned_args) and not any(a in mut_flags for a in cleaned_args):
+            return
+        raise PermissionError("Command blocked by verify mode policy: mutating 'git config' is forbidden")
+
+    if sub_val == "remote":
+        if not cleaned_args or cleaned_args[0] in ("-v", "--verbose", "show", "get-url", "-h", "--help"):
+            return
+        raise PermissionError(
+            f"Command blocked by verify mode policy: mutating 'git remote {cleaned_args[0]}' is forbidden"
+        )
+
+    if sub_val == "worktree":
+        if cleaned_args and cleaned_args[0] in ("list", "-h", "--help"):
+            return
+        raise PermissionError("Command blocked by verify mode policy: mutating 'git worktree' is forbidden")
+
+    if sub_val == "symbolic-ref":
+        non_flags = [a for a in cleaned_args if not a.startswith("-")]
+        if len(non_flags) <= 1 and not any(a in ("-d", "--delete") for a in cleaned_args):
+            return
+        raise PermissionError("Command blocked by verify mode policy: mutating 'git symbolic-ref' is forbidden")
+
+    raise PermissionError(
+        f"Command blocked by verify mode policy: write-state git subcommand 'git {sub_val}' is forbidden"
+    )
+
+
+def _validate_verify_gh_invocation(gh_tokens: list[_ParsedShellToken]) -> None:
+    """Allow strictly read-only `gh` queries in `mode='verify'`; block write-state PR/Issue/Repo/Release/API calls."""
+    idx = 0
+    while idx < len(gh_tokens):
+        tok = gh_tokens[idx]
+        v = tok.value if tok.had_quotes else tok.value.replace("^", "")
+        if not v.startswith("-"):
+            break
+        if tok.has_dynamic:
+            raise PermissionError("Command blocked by verify mode policy: dynamic gh global option is forbidden")
+        if v in ("--version", "-v", "--help", "-h"):
+            return
+        if v in ("-R", "--repo", "--hostname"):
+            idx += 2
+            continue
+        if v.startswith("-R") or v.startswith("--repo=") or v.startswith("--hostname="):
+            idx += 1
+            continue
+        raise PermissionError(f"Command blocked by verify mode policy: unsupported gh global option {v!r}")
+
+    if idx >= len(gh_tokens):
+        return
+
+    group_tok = gh_tokens[idx]
+    if group_tok.has_dynamic:
+        raise PermissionError("Command blocked by verify mode policy: dynamic gh command group is forbidden")
+    group = (group_tok.value if group_tok.had_quotes else group_tok.value.replace("^", "")).lower()
+
+    if group in ("version", "help", "status"):
+        return
+
+    if group in VERIFY_ALLOWED_GH_SUBCOMMANDS:
+        if idx + 1 >= len(gh_tokens):
+            raise PermissionError(f"Command blocked by verify mode policy: missing subcommand for 'gh {group}'")
+        sub_tok = gh_tokens[idx + 1]
+        if sub_tok.has_dynamic:
+            raise PermissionError(f"Command blocked by verify mode policy: dynamic 'gh {group}' subcommand is forbidden")
+        subcmd = (sub_tok.value if sub_tok.had_quotes else sub_tok.value.replace("^", "")).lower()
+        if subcmd not in VERIFY_ALLOWED_GH_SUBCOMMANDS[group]:
+            raise PermissionError(
+                f"Command blocked by verify mode policy: write-state 'gh {group} {subcmd}' is forbidden"
+            )
+        return
+
+    if group == "api":
+        rest = gh_tokens[idx + 1 :]
+        explicit_method: str | None = None
+        has_body_fields = False
+        has_graphql_endpoint = False
+        has_graphql_mutation = False
+        k = 0
+        while k < len(rest):
+            rt = rest[k]
+            rv = rt.value if rt.had_quotes else rt.value.replace("^", "")
+            rlow = rv.lower()
+            if rlow in ("-x", "--method"):
+                if k + 1 >= len(rest) or rest[k + 1].has_dynamic:
+                    raise PermissionError("Command blocked by verify mode policy: missing or dynamic gh api -X/--method")
+                m_val = (
+                    rest[k + 1].value
+                    if rest[k + 1].had_quotes
+                    else rest[k + 1].value.replace("^", "")
+                ).upper()
+                explicit_method = m_val
+                if explicit_method not in ("GET", "HEAD"):
+                    raise PermissionError(
+                        f"Command blocked by verify mode policy: 'gh api -X {m_val}' write request is forbidden"
+                    )
+                k += 2
+                continue
+            if rv.startswith("-X") and len(rv) > 2:
+                if rt.has_dynamic:
+                    raise PermissionError("Command blocked by verify mode policy: dynamic gh api -X is forbidden")
+                explicit_method = rv[2:].upper()
+                if explicit_method not in ("GET", "HEAD"):
+                    raise PermissionError(
+                        f"Command blocked by verify mode policy: 'gh api {rv}' write request is forbidden"
+                    )
+                k += 1
+                continue
+            if rlow.startswith("--method="):
+                if rt.has_dynamic:
+                    raise PermissionError("Command blocked by verify mode policy: dynamic gh api --method is forbidden")
+                explicit_method = rv.split("=", 1)[1].upper()
+                if explicit_method not in ("GET", "HEAD"):
+                    raise PermissionError(
+                        f"Command blocked by verify mode policy: 'gh api {rv}' write request is forbidden"
+                    )
+                k += 1
+                continue
+            if rv in ("-f", "--raw-field", "-F", "--field", "--input") or rlow.startswith(
+                ("--raw-field=", "--field=", "--input=")
+            ) or (rv.startswith(("-f", "-F")) and len(rv) > 2):
+                has_body_fields = True
+                val_blob = rv
+                if rv in ("-f", "--raw-field", "-F", "--field", "--input") and k + 1 < len(rest):
+                    val_blob += " " + rest[k + 1].value
+                if re.search(r"(?i)\bmutation\b", val_blob):
+                    has_graphql_mutation = True
+            if rlow.strip("/") == "graphql":
+                has_graphql_endpoint = True
+            if re.search(r"(?i)\bmutation\b", rv):
+                has_graphql_mutation = True
+            k += 1
+
+        if has_graphql_endpoint and has_graphql_mutation:
+            raise PermissionError(
+                "Command blocked by verify mode policy: 'gh api graphql' mutation is forbidden"
+            )
+        if has_body_fields and explicit_method not in ("GET", "HEAD"):
+            raise PermissionError(
+                "Command blocked by verify mode policy: 'gh api' with field/--input parameters defaults to POST unless '-X GET' is explicit"
+            )
+        return
+
+    raise PermissionError(
+        f"Command blocked by verify mode policy: 'gh {group}' is forbidden in verify mode"
+    )
+
+
+def _scan_verify_mode_commands(command: str, *, _depth: int = 0) -> None:
+    """Enforce `mode='verify'` git/gh write-command blocking while keeping test & check runners free."""
+    if _depth > 6:
+        raise PermissionError("Command blocked by verify mode policy: excessive shell nesting depth")
+    cmd = str(command or "").strip()
+    if not cmd:
+        return
+    try:
+        seg_pairs = _split_shell_segments_with_subs(cmd)
+    except ValueError as exc:
+        caret_free = cmd.replace("^", "")
+        if re.search(r"(?i)\b(?:git|gh)(?:\.exe)?\b", caret_free):
+            raise PermissionError(
+                f"Command blocked by verify mode policy: unparseable shell syntax near git/gh ({exc})"
+            ) from exc
+        return
+
+    for seg, seg_subs in seg_pairs:
+        for sub_cmd in seg_subs:
+            _scan_verify_mode_commands(sub_cmd, _depth=_depth + 1)
+        if not seg:
+            continue
+        cmd_idx = 0
+        while cmd_idx < len(seg):
+            next_ctrl_idx, ctrl_unresolved = _strip_win_cmd_control_prefix(seg, cmd_idx)
+            if ctrl_unresolved:
+                tail_words = [
+                    re.split(
+                        r"[/\\]",
+                        (t.value if t.had_quotes else t.value.replace("^", "")).strip().lstrip("@"),
+                    )[-1].lower()
+                    for t in seg[cmd_idx + 1 :]
+                ]
+                if any(
+                    w in ("git", "git.exe", "gh", "gh.exe") or w in SHELL_WRAPPER_EXES
+                    for w in tail_words
+                ):
+                    raise PermissionError(
+                        "Command blocked by verify mode policy: unsupported conditional/loop command near git/gh"
+                    )
+                cmd_idx = len(seg)
+                break
+            if next_ctrl_idx != cmd_idx:
+                cmd_idx = next_ctrl_idx
+                continue
+            tok = seg[cmd_idx]
+            val_clean = tok.value if tok.had_quotes else tok.value.replace("^", "")
+            if not tok.had_quotes and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", val_clean):
+                cmd_idx += 1
+                continue
+            exe_cand = re.split(r"[/\\]", val_clean.strip())[-1].lower()
+            if exe_cand in TRANSPARENT_CMD_PREFIX_EXES:
+                cmd_idx += 1
+                while cmd_idx < len(seg):
+                    pt = seg[cmd_idx]
+                    pv = pt.value if pt.had_quotes else pt.value.replace("^", "")
+                    if exe_cand == "env":
+                        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", pv):
+                            cmd_idx += 1
+                            continue
+                        if pv in ("-u", "--unset", "-C", "--chdir"):
+                            cmd_idx += 2
+                            continue
+                        if pv.startswith("-"):
+                            cmd_idx += 1
+                            continue
+                    elif exe_cand == "command" and pv in ("-p", "--"):
+                        cmd_idx += 1
+                        continue
+                    break
+                continue
+            break
+
+        if cmd_idx >= len(seg):
+            continue
+
+        first_tok = seg[cmd_idx]
+        eff_exe_str = (
+            first_tok.value
+            if first_tok.had_quotes
+            else first_tok.value.replace("^", "").lstrip("@")
+        )
+        exe_base = re.split(r"[/\\]", eff_exe_str.strip())[-1].lower()
+
+        if exe_base in SHELL_WRAPPER_EXES:
+            w_args = seg[cmd_idx + 1 :]
+            if exe_base == "eval" and w_args:
+                _scan_verify_mode_commands(" ".join(t.raw for t in w_args), _depth=_depth + 1)
+            is_ps_wrapper = exe_base in ("powershell", "powershell.exe", "pwsh", "pwsh.exe")
+            w_idx = 0
+            while w_idx < len(w_args):
+                wt = w_args[w_idx]
+                wv = wt.value if wt.had_quotes else wt.value.replace("^", "")
+                wlow = wv.lower()
+                is_enc_flag = wlow in ("-enc", "-encodedcommand", "/enc") or (
+                    is_ps_wrapper and bool(re.fullmatch(r"[-/](?:e|ec|en|enc[a-z]*)", wlow))
+                )
+                is_cmd_flag = wlow in ("/c", "/k", "-c", "-command") or (
+                    is_ps_wrapper and bool(re.fullmatch(r"[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?", wlow))
+                )
+                if is_enc_flag:
+                    if w_idx + 1 >= len(w_args) or w_args[w_idx + 1].has_dynamic:
+                        raise PermissionError(
+                            "Command blocked by verify mode policy: dynamic or missing -EncodedCommand payload"
+                        )
+                    try:
+                        decoded = base64.b64decode(w_args[w_idx + 1].value.strip(), validate=True).decode(
+                            "utf-16-le"
+                        )
+                    except Exception as exc:
+                        raise PermissionError(
+                            f"Command blocked by verify mode policy: invalid -EncodedCommand ({exc})"
+                        ) from exc
+                    _scan_verify_mode_commands(decoded, _depth=_depth + 1)
+                    w_idx += 2
+                    continue
+                if is_cmd_flag:
+                    tail_tokens = w_args[w_idx + 1 :]
+                    for tt in tail_tokens:
+                        if tt.has_dynamic and re.search(r"(?i)\b(?:git|gh)\b", tt.raw.replace("^", "")):
+                            raise PermissionError(
+                                "Command blocked by verify mode policy: dynamic expansion near git/gh in shell wrapper"
+                            )
+                    if tail_tokens:
+                        _scan_verify_mode_commands(tail_tokens[0].value, _depth=_depth + 1)
+                    if len(tail_tokens) > 1:
+                        _scan_verify_mode_commands(
+                            " ".join(t.raw for t in tail_tokens), _depth=_depth + 1
+                        )
+                    break
+                if (wlow.startswith("/c") or wlow.startswith("/k")) and len(wv) > 2:
+                    _scan_verify_mode_commands(wv[2:], _depth=_depth + 1)
+                    w_idx += 1
+                    continue
+                if wt.has_dynamic and re.search(r"(?i)\b(?:git|gh)\b", wt.raw.replace("^", "")):
+                    raise PermissionError(
+                        "Command blocked by verify mode policy: dynamic expansion near git/gh in shell wrapper"
+                    )
+                if not wv.startswith("-"):
+                    _scan_verify_mode_commands(wv, _depth=_depth + 1)
+                w_idx += 1
+            continue
+
+        if first_tok.has_dynamic or (not first_tok.had_quotes and eff_exe_str.startswith("%")):
+            if any(
+                (t.value if t.had_quotes else t.value.replace("^", "")).lower()
+                in (
+                    "restore",
+                    "checkout",
+                    "switch",
+                    "reset",
+                    "clean",
+                    "commit",
+                    "merge",
+                    "rebase",
+                    "cherry-pick",
+                    "apply",
+                    "am",
+                    "stash",
+                    "add",
+                    "rm",
+                    "mv",
+                    "push",
+                    "pr",
+                    "issue",
+                    "repo",
+                    "release",
+                )
+                for t in seg[cmd_idx + 1 :]
+            ):
+                raise PermissionError(
+                    "Command blocked by verify mode policy: dynamic executable with mutating git/gh subcommand"
+                )
+            continue
+
+        if exe_base in ("git", "git.exe"):
+            i = cmd_idx + 1
+            while i < len(seg):
+                gt = seg[i]
+                gv = gt.value if gt.had_quotes else gt.value.replace("^", "")
+                if not gv.startswith("-") or gv == "-":
+                    break
+                if gt.has_dynamic:
+                    raise PermissionError(
+                        "Command blocked by verify mode policy: dynamic git global option is forbidden"
+                    )
+                if gv in ("--version", "-v", "--help", "-h"):
+                    i = len(seg)
+                    break
+                if gv in SAFE_GIT_GLOBAL_BOOL_FLAGS or gv == "--bare":
+                    i += 1
+                    continue
+                if gv in GIT_GLOBAL_VALUE_FLAGS:
+                    i += 2
+                    continue
+                if gv.startswith(("-C", "-c")) or any(
+                    gv.startswith(f + "=") for f in GIT_GLOBAL_VALUE_FLAGS if f.startswith("--")
+                ):
+                    i += 1
+                    continue
+                raise PermissionError(
+                    f"Command blocked by verify mode policy: unsupported git global option {gv!r}"
+                )
+            if i < len(seg):
+                sub_tok = seg[i]
+                if sub_tok.has_dynamic:
+                    raise PermissionError(
+                        "Command blocked by verify mode policy: dynamic git subcommand is forbidden"
+                    )
+                sub_val = (
+                    sub_tok.value if sub_tok.had_quotes else sub_tok.value.replace("^", "")
+                ).lower()
+                _validate_verify_git_invocation(sub_val, seg[i + 1 :])
+            continue
+
+        if exe_base in ("gh", "gh.exe"):
+            _validate_verify_gh_invocation(seg[cmd_idx + 1 :])
+            continue
+
+
 def validate_command(command: str, job: dict[str, Any], root: Path | None = None) -> list[str] | None:
     """Enforce bridge command security policy.
 
-    Returns a shell-free argv list for readonly jobs, or None for writable shell commands.
+    Returns a shell-free argv list for readonly jobs, or None for writable/verify shell commands.
     """
     cmd = str(command or "").strip()
     if not cmd:
@@ -1980,16 +4188,26 @@ def validate_command(command: str, job: dict[str, Any], root: Path | None = None
     if job.get("allow_commands", True) is False:
         raise PermissionError("Commands are disabled for this job (allow_commands=false)")
 
-    allow_git_push = bool(job.get("allow_git_push", False))
-    if not allow_git_push and GIT_PUSH_RE.search(cmd):
-        raise PermissionError("Command blocked by bridge safety policy: git push is forbidden")
+    eff_root = root or (Path(job["root_dir"]).resolve() if job.get("root_dir") else None)
+    is_readonly = bool(job.get("readonly", False))
+    is_verify = _is_verify_mode(job)
+    allow_git_push = bool(job.get("allow_git_push", False)) and not is_readonly and not is_verify
+
+    if not allow_git_push:
+        if GIT_PUSH_RE.search(cmd):
+            raise PermissionError("Command blocked by bridge safety policy: git push is forbidden")
+        _scan_git_push_invocations(cmd, eff_root, allow_push=False)
+    else:
+        validate_git_push_safety(cmd, eff_root)
 
     for rule_name, rx in ALWAYS_BLOCKED_CMD_PATTERNS:
         if rx.search(cmd):
             raise PermissionError(f"Command blocked by bridge safety policy: {rule_name}")
 
-    if bool(job.get("readonly", False)):
-        return parse_readonly_git_argv(cmd, root or Path(job.get("root_dir") or "."))
+    if is_readonly:
+        return parse_readonly_command_argv(cmd, eff_root or Path("."))
+    if is_verify:
+        _scan_verify_mode_commands(cmd)
     return None
 
 
@@ -2580,7 +4798,24 @@ def _build_tool_error_hint(tool_name: str, exc: Exception) -> str | None:
     if "winerror 206" in low or "windows safe shell limit" in low or "command-line length limit" in low:
         return "Write the script to a file via write_file (e.g. _tmp_run.py) then run it with run_command."
     if "readonly policy" in low and tool_name == "run_command":
-        return "Readonly jobs only allow shell-free git queries: git status/diff/log/show/rev-parse."
+        return (
+            "Readonly jobs only allow shell-free git queries (git status/diff/log/show/rev-parse) "
+            "and gh queries (gh pr view/diff/checks/list, gh issue view/list, gh run view/list)."
+        )
+    if "git push safety policy" in low and tool_name == "run_command":
+        return (
+            f"Only fast-forward pushes to non-protected feature branches are permitted ({GIT_PUSH_ISOLATION_HINT}); "
+            "pushing to main/master, force-pushing, or deleting remote branches is blocked."
+        )
+    if "verify mode policy" in low and tool_name == "run_command":
+        return (
+            "Verify-mode jobs allow unit tests, typechecks, and read-only git/gh queries, "
+            "but forbid write-state git and gh commands."
+        )
+    if tool_name == "submit_done" and ("commands are still running" in low or "active_sync=" in low):
+        return "Wait for all running synchronous and background commands to exit before calling submit_done."
+    if "mode=verify" in low and tool_name in ("write_file", "edit_file"):
+        return "Verify-mode jobs forbid write_file and edit_file; run tests/checks via run_command and submit via submit_done(summary_md=...)."
     if "escapes job root_dir" in low or "sensitive path blocked" in low or "hard-linked" in low or "ntfs" in low:
         return "Use relative paths strictly inside the job workspace and avoid secrets, keys, ADS colons, or hardlinks."
     if tool_name == "edit_file" and ("old_text not found" in low or "matched" in low):
@@ -2619,8 +4854,10 @@ class BridgeService:
         # Consistent lock order: _active_cmds_pub_lock -> _async_cmds_lock -> rec.lock
         self._active_cmds_pub_lock = threading.Lock()
         self._async_cmds_lock = threading.Lock()
+        self._sync_cmds_lock = self._async_cmds_lock
         self._async_cmds: dict[str, _AsyncCommandRecord] = {}
-        self._sync_cmds_by_job: dict[str, int] = {}
+        self._active_sync_cmds_by_job: dict[str, int] = {}
+        self._sync_cmds_by_job = self._active_sync_cmds_by_job
         self._watchdog_interval_sec = ASYNC_CMD_WATCHDOG_INTERVAL_SEC
         self._cmd_ttl_sec = ASYNC_CMD_TERMINAL_TTL_SEC
         self._max_cmd_buffer_chars = ASYNC_CMD_MAX_BUFFER_CHARS
@@ -2634,10 +4871,19 @@ class BridgeService:
         for rec in self._async_cmds.values():
             if rec.running:
                 by_job[rec.job_id] = by_job.get(rec.job_id, 0) + 1
-        for jid, cnt in self._sync_cmds_by_job.items():
+        for jid, cnt in self._active_sync_cmds_by_job.items():
             if cnt > 0:
                 by_job[jid] = by_job.get(jid, 0) + cnt
         return by_job
+
+    def _count_active_job_commands(self, job_id: str) -> tuple[int, int]:
+        """Return `(active_sync_count, active_bg_count)` currently running for `job_id`."""
+        with self._async_cmds_lock:
+            sync_cnt = int(self._active_sync_cmds_by_job.get(job_id, 0) or 0)
+            bg_cnt = sum(
+                1 for rec in self._async_cmds.values() if rec.job_id == job_id and rec.running
+            )
+        return max(0, sync_cnt), max(0, bg_cnt)
 
     def _sync_active_cmds_snapshot(self) -> dict[str, Any]:
         # Serialize snapshot computation + temp write + os.replace under one publication lock.
@@ -3096,8 +5342,18 @@ class BridgeService:
         active_attempt = int(record.get("active_attempt", record.get("attempt", 1)) or 1)
         record["attempt"] = active_attempt
         record["active_attempt"] = active_attempt
-        if bool(record.get("readonly", False)) and record.get("root_dir") and record.get("output_dir"):
+        if _requires_external_output_dir(record) and record.get("root_dir") and record.get("output_dir"):
             validate_readonly_output_dir(record["root_dir"], record["output_dir"])
+        if _is_verify_mode(record) and record.get("root_dir") and "baseline_dirty_files" not in record:
+            root_p = Path(record["root_dir"])
+            if root_p.is_dir():
+                base_snap = inspect_git_worktree_dirty_full(root_p, secret_path=self.secret_path)
+                if base_snap is not None:
+                    record["baseline_dirty_files"] = base_snap[0]
+                    record["baseline_dirty_fingerprints"] = base_snap[1]
+                    head_sha = inspect_git_worktree_head_sha(root_p)
+                    if head_sha is not None:
+                        record["baseline_head_sha"] = head_sha
         return create_job_record_exclusive(self.state_dir, record)
 
     def load_job(self, job_id: str) -> dict[str, Any]:
@@ -3214,11 +5470,24 @@ class BridgeService:
             raise ValueError(f"Job {job_id} is missing root_dir")
         root = Path(root_raw).resolve()
         readonly = bool(job.get("readonly", False))
+        verify_mode = _is_verify_mode(job)
+        write_forbidden = readonly or verify_mode
         telemetry_extra: dict[str, Any] = {}
 
         if name == "claim_job":
-            if str(job.get("status") or "").lower() in ("queued", "dispatched"):
-                self._update_job_status(job_id, "running")
+            claim_updates: dict[str, Any] = {}
+            if verify_mode and "baseline_dirty_files" not in job and root.is_dir():
+                base_snap = inspect_git_worktree_dirty_full(root, secret_path=self.secret_path)
+                if base_snap is not None:
+                    claim_updates["baseline_dirty_files"] = base_snap[0]
+                    claim_updates["baseline_dirty_fingerprints"] = base_snap[1]
+                    head_sha = inspect_git_worktree_head_sha(root)
+                    if head_sha is not None:
+                        claim_updates["baseline_head_sha"] = head_sha
+            cur_st = str(job.get("status") or "").lower()
+            if cur_st in ("queued", "dispatched") or claim_updates:
+                target_st = "running" if cur_st in ("queued", "dispatched") else (cur_st or "running")
+                self._update_job_status(job_id, target_st, **claim_updates)
             all_files = walk_safe_files(root) if root.is_dir() else []
             total_files = len(all_files)
             preview_limit = DEFAULT_CLAIM_PREVIEW_FILES
@@ -3229,6 +5498,7 @@ class BridgeService:
                 "attempt": active_attempt,
                 "mode": job.get("mode", "coding"),
                 "readonly": readonly,
+                "allow_git_push": bool(job.get("allow_git_push", False)) and not write_forbidden,
                 "root_dir": str(root),
                 "task_prompt": redact_output_secrets(
                     str(job.get("task_prompt", "")), secret_path=self.secret_path
@@ -3471,8 +5741,9 @@ class BridgeService:
             res = "\n".join(hits) if hits else "(no matches)"
 
         elif name == "write_file":
-            if readonly:
-                raise PermissionError(f"Job {job_id} is readonly: write_file is forbidden")
+            if write_forbidden:
+                reason = "is readonly" if readonly else "has mode=verify"
+                raise PermissionError(f"Job {job_id} {reason}: write_file is forbidden")
             rel_path = args.get("path")
             if not isinstance(rel_path, str) or not rel_path.strip():
                 raise ValueError("path must be a non-empty string")
@@ -3485,8 +5756,11 @@ class BridgeService:
             with job_lock(self.state_dir, job_id):
                 fresh_job = self.load_job(job_id)
                 active_attempt = self._enforce_job_fence(fresh_job, args)
-                if bool(fresh_job.get("readonly", False)):
-                    raise PermissionError(f"Job {job_id} is readonly: write_file is forbidden")
+                if _is_file_write_forbidden(fresh_job):
+                    fresh_reason = (
+                        "is readonly" if bool(fresh_job.get("readonly", False)) else "has mode=verify"
+                    )
+                    raise PermissionError(f"Job {job_id} {fresh_reason}: write_file is forbidden")
                 with _get_file_write_lock(fp):
                     atomic_write_text(fp, content)
             telemetry_extra["truncated"] = False
@@ -3501,8 +5775,9 @@ class BridgeService:
             )
 
         elif name == "edit_file":
-            if readonly:
-                raise PermissionError(f"Job {job_id} is readonly: edit_file is forbidden")
+            if write_forbidden:
+                reason = "is readonly" if readonly else "has mode=verify"
+                raise PermissionError(f"Job {job_id} {reason}: edit_file is forbidden")
             rel_path = args.get("path")
             if not isinstance(rel_path, str) or not rel_path.strip():
                 raise ValueError("path must be a non-empty string")
@@ -3547,8 +5822,11 @@ class BridgeService:
             with job_lock(self.state_dir, job_id):
                 fresh_job = self.load_job(job_id)
                 active_attempt = self._enforce_job_fence(fresh_job, args)
-                if bool(fresh_job.get("readonly", False)):
-                    raise PermissionError(f"Job {job_id} is readonly: edit_file is forbidden")
+                if _is_file_write_forbidden(fresh_job):
+                    fresh_reason = (
+                        "is readonly" if bool(fresh_job.get("readonly", False)) else "has mode=verify"
+                    )
+                    raise PermissionError(f"Job {job_id} {fresh_reason}: edit_file is forbidden")
                 if not fp.is_file():
                     raise FileNotFoundError(f"File not found: {rel_path}")
                 with _get_file_write_lock(fp):
@@ -3655,9 +5933,11 @@ class BridgeService:
                         fresh_root = Path(fresh_job["root_dir"]).resolve()
                         readonly_argv = validate_command(cmd, fresh_job, root=fresh_root)
                         with self._async_cmds_lock:
-                            self._sync_cmds_by_job[job_id] = self._sync_cmds_by_job.get(job_id, 0) + 1
-                    self._sync_active_cmds_snapshot()
+                            self._active_sync_cmds_by_job[job_id] = (
+                                self._active_sync_cmds_by_job.get(job_id, 0) + 1
+                            )
                     try:
+                        self._sync_active_cmds_snapshot()
                         if readonly_argv is not None:
                             payload = _run_command_process(
                                 readonly_argv,
@@ -3678,11 +5958,11 @@ class BridgeService:
                             )
                     finally:
                         with self._async_cmds_lock:
-                            cur_cnt = self._sync_cmds_by_job.get(job_id, 0) - 1
+                            cur_cnt = self._active_sync_cmds_by_job.get(job_id, 0) - 1
                             if cur_cnt <= 0:
-                                self._sync_cmds_by_job.pop(job_id, None)
+                                self._active_sync_cmds_by_job.pop(job_id, None)
                             else:
-                                self._sync_cmds_by_job[job_id] = cur_cnt
+                                self._active_sync_cmds_by_job[job_id] = cur_cnt
                         self._sync_active_cmds_snapshot()
                     telemetry_extra["truncated"] = bool(payload.get("compacted", False))
                     telemetry_extra["exit_code"] = int(payload.get("exit_code", 0))
@@ -3698,14 +5978,35 @@ class BridgeService:
             if not has_summary_path and not isinstance(summary_md, str):
                 raise ValueError("summary_md must be a string (or provide summary_path)")
 
+            verify_dirty_report: dict[str, Any] | None = None
             with job_lock(self.state_dir, job_id):
                 fresh_job = self.load_job(job_id)
                 active_attempt = self._enforce_job_fence(fresh_job, args)
                 fresh_root = Path(fresh_job["root_dir"]).resolve()
+                fresh_verify = _is_verify_mode(fresh_job)
                 fresh_readonly = bool(fresh_job.get("readonly", False))
                 output_dir = self._job_output_dir(fresh_job, job_id)
-                if fresh_readonly:
+                if _requires_external_output_dir(fresh_job):
                     validate_readonly_output_dir(fresh_root, output_dir)
+
+                active_sync_count, active_bg_count = self._count_active_job_commands(job_id)
+                if active_sync_count > 0 or ((fresh_verify or fresh_readonly) and active_bg_count > 0):
+                    raise PermissionError(
+                        f"Job {job_id} cannot submit_done while commands are still running "
+                        f"(active_sync={active_sync_count}, active_background={active_bg_count}); "
+                        "wait for all running commands to exit before calling submit_done"
+                    )
+                if active_bg_count > 0:
+                    # Writable coding/content jobs may leave background servers running (no kill tool in 8 MCP tools):
+                    # reap and verify exit BEFORE reading summary_path or writing SUMMARY.md/DONE.json.
+                    self._reap_job_commands(job_id, release_terminal=True)
+                    active_sync_count, active_bg_count = self._count_active_job_commands(job_id)
+                    if active_sync_count > 0 or active_bg_count > 0:
+                        raise PermissionError(
+                            f"Job {job_id} cannot submit_done while commands are still running "
+                            f"(active_sync={active_sync_count}, active_background={active_bg_count}); "
+                            "wait for all running commands to exit before calling submit_done"
+                        )
 
                 if has_summary_path:
                     src_summary = self._resolve_summary_path(
@@ -3725,6 +6026,21 @@ class BridgeService:
                 done_payload["job_id"] = job_id
                 done_payload["attempt"] = active_attempt
                 done_payload.setdefault("status", "done")
+                if fresh_verify:
+                    verify_dirty_report = compute_verify_dirty_report(
+                        fresh_root, fresh_job, secret_path=self.secret_path, max_files=20
+                    )
+                    if verify_dirty_report is not None:
+                        done_payload.update(verify_dirty_report)
+                        fresh_job.update(verify_dirty_report)
+                    else:
+                        for k_dirty in (
+                            "git_dirty",
+                            "git_dirty_files",
+                            "newly_dirty_files",
+                            "verify_clean",
+                        ):
+                            done_payload.pop(k_dirty, None)
                 atomic_write_json(done_file, done_payload)
 
                 finished_at = round(time.time(), 3)
@@ -3737,18 +6053,18 @@ class BridgeService:
 
             self._reap_job_commands(job_id, release_terminal=True)
             telemetry_extra["truncated"] = False
-            res = json.dumps(
-                {
-                    "ok": True,
-                    "job_id": job_id,
-                    "attempt": active_attempt,
-                    "done_sec": fresh_job.get("done_sec"),
-                    "output_dir": str(output_dir),
-                    "done_file": str(done_file),
-                    "summary_file": str(summary_file),
-                },
-                ensure_ascii=False,
-            )
+            resp_payload: dict[str, Any] = {
+                "ok": True,
+                "job_id": job_id,
+                "attempt": active_attempt,
+                "done_sec": fresh_job.get("done_sec"),
+                "output_dir": str(output_dir),
+                "done_file": str(done_file),
+                "summary_file": str(summary_file),
+            }
+            if verify_dirty_report is not None:
+                resp_payload.update(verify_dirty_report)
+            res = json.dumps(resp_payload, ensure_ascii=False)
 
         else:
             raise ValueError(f"Unknown tool: {name}")

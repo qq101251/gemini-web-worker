@@ -25,7 +25,7 @@
 - **原生多模态附件上传（`--attach` / `attachments`）**：支持随单上传本地图片、PDF、视频与文档（自动校验可读性与敏感路径黑名单，按图片与 PDF/文档分组执行原生上传，CDP 下通过重复 `--file` / `DOM.setFileInputFiles` 精确传参避免含逗号文件名错传，逐组+总计校验挂载就绪后复检任务态与模型），让 `web-neon` / `web-carbon` 原生直接看原图、读 PDF。
 - **流式回收 `wait --any` 与清理后终态保留**：`wait --any` 支持任意一单先完即返实现流水线即时补位；已完结任务即使外部临时输出目录事后被清理，`status` 仍保留终态 `done` 并标记 `output_cleaned: true`（而现存损坏或代次失配的 `DONE.json` 严格标 `failed` + `done_valid: false`）。
 - **分模型默认超时、按单发单计时与活跃宽限**：默认超时按模型与模式区分（`neon` 保持 `900s`、`carbon` 审稿/内容默认 `1800s`、写码默认 `3600s`，显式 `--timeout` 与清单项 `timeout_sec` 优先）；并发批单按每单实际发单时刻 `dispatched_at` 独立计时（`queued` 排队不扣运行时间），到期前先核查在途命令、近期桥调用与网页实时生成态，确认仍在工作即自动宽限直至交卷或停转后再封为 `timeout`，并自动安全清理已退出的孤立排队单。
-- **隔离桥性能与安全全面加固（0 第三方依赖、保留 8 工具）**：`grep_files` 优先本机 `rg`（`ripgrep`）、`read_files` 逐文件切片（`items` + 行号 + 符号大纲）、`edit_file` 原子多处编辑与 CRLF/模糊行号纠偏、`run_command` 支持 `background=true` + `cmd_id` / `wait_sec` 异步长轮询突破 120s 断连、**流式先脱敏后截断**防边界泄密、CLIXML/长日志压缩、纯 `sleep` 拦截与 `WinError 206` 预检。
+- **隔离桥性能、模式围栏与安全全面加固（0 第三方依赖、保留 8 工具）**：`coding` 模式支持向远程推送隔离功能分支并开 PR（`gh pr create` / `edit` / `view` / `checks`），同时从代码层硬拦 `main`/`master` 保护分支、强推、删远程分支、配置隐式目标映射与 `gh pr merge`；新增 **`--mode verify` 验收跑测模式**（硬禁 `write_file`/`edit_file` 与写态 `git`/`gh`，放行单测/构建/只读批验，强制等待在途命令收尾并在 `DONE.json` 记录基线与交卷前后目录对比 `verify_clean`/`newly_dirty_files`）；`review --readonly` 放行无 shell 安全只读 `git` 与只读 `gh` 查询；`grep_files` 优先本机 `rg`（`ripgrep`）、`read_files` 逐文件切片（`items` + 行号 + 符号大纲）、`edit_file` 原子多处编辑与 CRLF/模糊行号纠偏、`run_command` 支持 `background=true` + `cmd_id` / `wait_sec` 异步长轮询突破 120s 断连、**流式先脱敏后截断**防边界泄密、CLIXML/长日志压缩、纯 `sleep` 拦截与 `WinError 206` 预检。
 - **单会话原生并行子代理**：大型只读审计/多文件分析可在任务书中开启单会话并行子代理分头调桥读切片（硬护栏：写码严禁多子代理同时改同一文件，且仅主代理调用 `submit_done`）。
 
 ---
@@ -277,11 +277,17 @@ web-worker run --driver cdp --mode coding --model neon \
   --output-dir /path/to/outputs/job-02 \
   --task-file /path/to/task.md --async
 
-# 硬只读跨家族审查（output-dir 必须严格落在 worktree 之外！）
+# 硬只读审查（output-dir 必须严格落在 worktree 之外！）
 web-worker run --mode review --readonly --model carbon \
   --worktree /path/to/worktrees/pr-123 \
   --output-dir /path/to/outputs/review-123 \
   --task "审查当前工作树 git diff，检查边界条件与并发安全" --async
+
+# 独立验收跑测模式（verify 不传 --readonly，output-dir 同样必须落在 worktree 之外）
+web-worker run --mode verify --model neon \
+  --worktree /path/to/worktrees/pr-123 \
+  --output-dir /path/to/outputs/verify-123 \
+  --task "运行全套单测与静态校验并输出验收报告" --async
 
 # 纯内容生成（可不传 --worktree，工具自动建隔离工作目录）
 web-worker run --mode content --model neon \
@@ -326,10 +332,10 @@ web-worker status --active-only --json
 
 ## 四条硬安全红线
 
-1. **写码必须工作树隔离**：改代码一律派到独立的 git worktree（如 `orca worktree` 新建子工作树），严禁指向主分支、主仓库根目录或他人正在改的目录；每单必须独占一个 `output_dir`。
-2. **只读审查硬锁 + 外部交卷**：审查任务务必开 `--mode review --readonly` 且 `output_dir` 落在 `worktree` 之外；`bridge` 模式下后端会从代码层锁死写文件和 shell 命令（仅放行无 shell 的只读 `git` 查询）。要求硬只读的审查单严禁回退 `--backend dc`。
-3. **敏感与本机交互禁区**：严禁投喂密码、Token、SSH/密码库凭据、正式数据库直连操作、未脱敏隐私，以及需要本机交互终端、GUI 或真机视觉验收的任务。
-4. **跨家族审查避嫌**：`web-neon` / `web-carbon` 同属 Google 家族，**不要拿它们去审 Google 家族模型的产出**，专审 GPT / Claude / DeepSeek 等非 Google 家族产出效果最好。
+1. **写码工作树隔离与推送围栏（`coding`）**：改代码一律派到独立的 git worktree，严禁指向主分支、主仓库根目录或他人活跃工作树；每单独占 `output_dir`。`coding` 允许推送非保护功能分支并运行 `gh pr create`/`edit`/`view`/`checks`，同时从桥代码层硬拦 `main`/`master` 等保护分支、强推、删远程分支与 `gh pr merge`。
+2. **只读审查（`review --readonly`）与验收跑测（`verify`）围栏**：两者 `output_dir` 均须严格落在 `worktree` 之外且禁回退 `--backend dc`；`review --readonly` 锁死写文件与通用 shell，仅放行安全只读 `git`/`gh` 查询；`verify`（不传 `--readonly`）硬禁 `write_file`/`edit_file` 与写态 `git`/`gh`，放行单测/构建/只读批验并在交卷前校验在途命令退出与基线对比（`verify_clean`）。
+3. **本机物理安全底线**：单任务严格锁死单工作树、禁读私钥/密码库/系统敏感路径及硬链接、输出流式先脱敏后截断、禁破坏性磁盘/关机/控制端口命令；需本地交互终端、GUI 或真机视觉操作的任务仍交本地执行。
+4. **按风险分级审查避嫌**：严禁同模型自审；常规功能/工具 PR 可由不同模型独立新会话盲审（如 `web-carbon` 硬只读盲审 `web-neon`），高危改动（核心规则/安全鉴权/资金隐私/核心生产迁移等）仍严守真跨家族避嫌（Google 产出高危项禁 `web-*` 审）。
 
 ---
 
@@ -369,7 +375,7 @@ gemini-web-worker/
 │   ├── cloudflared-config.example.yml     # Cloudflare Tunnel ingress 示例
 │   └── Caddyfile.example                  # Linux 服务器 Caddyfile 示例
 └── tests/
-    └── test_gemini_web_worker.py          # 零外网依赖离线单元测试（138 条用例）
+    └── test_gemini_web_worker.py          # 零外网依赖离线单元测试（151 条用例）
 ```
 
 在仓库根目录可直接运行全套离线单元测试（无需浏览器、无需公网、零第三方依赖）：

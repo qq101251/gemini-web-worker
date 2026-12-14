@@ -1,6 +1,6 @@
 ---
 name: gemini-web-worker
-description: 调度 Gemini 网页版 20x 独享并发池（web-neon / web-carbon）的本机隔离桥与 web-worker 并发派单规范；适用于隔离工作树内的代码/脚本并发、大批量中文内容量产、多路调研、原生多模态看图读 PDF 与跨家族只读盲审，密钥凭据、正式库直连、未脱敏隐私、本机交互与 Google 同族审查不用。
+description: 调度 Gemini 网页版 20x 独享并发池（web-neon / web-carbon）的本机隔离桥与 web-worker 并发派单规范；作为端到端正式工主力覆盖隔离工作树内写码/修测/推功能分支开 PR、verify 模式跑测与只读批验、大批量中文内容量产、多模态看图读 PDF 及常规异模/跨家族只读盲审，物理红线外不设额外业务禁区。
 disable-model-invocation: false
 ---
 
@@ -10,18 +10,21 @@ disable-model-invocation: false
 
 ## 1. 何时用与型号分工
 
-- **额度定位**：消耗 Google AI Ultra 20x 家庭组**独立网页版额度**，不消耗 Antigravity 共享池或本地 API 额度，适合高并发、大吞吐任务。
+- **正式工端到端包干定位**：消耗 Google AI Ultra 20x 家庭组**独立网页版额度**，不消耗 Antigravity 共享池或本地 API 额度；适合把「改码/产内容 → 跑单测或门禁校验 → 报错自修到全绿 → 推隔离功能分支开 PR 或整波交卷」整段打包端到端完成，不再拆成半成品交本地收尾。
 - **型号分工**：
-  - **`web-neon`**（`--model neon`）：高并发常规代码/脚本与修 Bug、边界清晰轻量小后端、大批量中文内容与题库量产、非涉密常规多路只读调研与常规跨家族审查。
-  - **`web-carbon`**（`--model carbon`）：深度推理、复杂代码与重构、核心业务逻辑、核心方案起草、高难度专业模块、重度只读审计与高危跨家族终审。
-- **前提条件**：本机已安装 Orca 且内置浏览器已登录配置的 Google 20x 账号（网页版界面语言建议设为**简体中文**，支持中英文关键控件兜底），`web-worker` 命令已就绪。
+  - **`web-neon`**（`--model neon`）：常规至复杂前后端代码与修 Bug（端到端改码、跑测、推隔离功能分支开 PR）、大批量中文内容与题库量产、`--mode verify` 跑测与只读批验、多路只读调研与原生多模态看图读 PDF。
+  - **`web-carbon`**（`--model carbon`）：深度推理、高危核心代码与复杂重构、核心方案起草、重度只读审计、常规同族异模盲审（审 `web-neon`/本地 Gemini 常规产出）及非 Google 家族高危跨家族终审。
+- **前提条件**：本机已安装 Orca 或 Chrome/Edge（CDP 模式），所配 Google 20x 账号已登录并绑定自定义 MCP（网页版界面语言建议设为**简体中文**，支持中英文关键控件兜底），`web-worker` 命令已就绪。
 
 ## 2. 四条硬安全边界
 
-1. **写码严格工作树隔离**：代码或脚本改动必须指定独立隔离的工作树（单任务 `web-worker run` 传 `--worktree`，并发批 `web-worker batch` 在清单每条任务项内配 `worktree`），严禁指向主分支、主仓库根目录或他人活跃工作树；多路并发写码时，每单各自独占独立工作树与独立输出目录（`--output-dir` / 清单 `output_dir`）。
-2. **只读审查强制锁只读与外部交卷**：只读审查须设为审查只读模式（`run` 传 `--mode review --readonly` 且 `--output-dir` 落在 `--worktree` 之外；`batch` 在清单每条任务项内配 `mode: "review"`、`readonly: true` 且 `output_dir` 落在 `worktree` 之外），严禁向被审目录写入任何文件。代码级硬只读锁与 `attempt` 代次围栏仅在默认 `bridge` 隔离桥生效；**要求硬只读或涉及敏感边界的审查单严禁回退 `--backend dc`**（桥异常时改回落本地其他通道）。
-3. **敏感与本机交互禁区**：严禁投喂密钥、Token、密码库/SSH 凭据、正式库直连操作、未脱敏隐私数据，以及需要本机交互终端、本地 GUI 或真机视觉验收的任务。
-4. **Google 家族避嫌红线**：`web-neon` / `web-carbon` 同属 **Google 家族**，严禁审查 Google 家族模型（如 Gemini / `web-*`）的产出；仅用于非 Google 家族（GPT / Claude / DeepSeek）产出的跨家族独立审查与抽检。
+1. **写码工作树隔离与推送围栏（`coding`）**：代码或脚本改动必须指定独立隔离的工作树（`--worktree` / `batch` 清单 `worktree`）与独占输出目录（`--output-dir` / `output_dir`），严禁指向主分支、主仓库根目录或他人活跃工作树。`coding` 模式允许向远程推送**非保护功能分支**并执行 `gh pr create` / `gh pr edit` / `gh pr view` / `gh pr checks`（仍硬拦截 `main`/`master` 等保护分支、强制推送 `--force`/`-f`/`+refspec`、删远程分支 `:<branch>`/`--delete`、`gh pr merge` 与非目标路径推送）。
+2. **只读审查（`review`）与独立验收（`verify`）围栏**：
+   - **只读审查（`--mode review --readonly`）**：必须开启 `--readonly` 且 `--output-dir` 严格落在 `--worktree` 之外，后端代码级锁死写文件与通用 shell，仅放行无 shell 的安全只读 `git` 与只读 `gh` 查询（禁 `--web`、写子命令与 shell 元字符）；
+   - **独立验收跑测（`--mode verify`，不传 `--readonly`）**：`--output-dir` 同样必须落在 `--worktree` 之外；硬禁 `write_file` / `edit_file` 与写态 `git` / `gh`（`add`/`commit`/`push`/`checkout`/`reset`/`restore`/`pr create`/`pr merge` 等），放行单测、构建、lint 与只读批验命令，交卷前先校验在途命令全部退出，并在 `DONE.json` 记录基线与交卷前后目录对比（`verify_clean` / `newly_dirty_files`）。
+   - 以上模式围栏与 `attempt` 代次校验仅在默认 `bridge` 隔离桥生效；**要求硬只读、verify 围栏或推送围栏的单子严禁回退 `--backend dc`**。
+3. **本机物理安全底线**：单任务严格锁死单隔离工作树；禁止读取私钥/密码库/系统敏感路径与硬链接绕过；所有输出流式先脱敏后截断；禁止执行破坏性磁盘/关机/控制端口命令；需要本机交互终端、本地 GUI 或真机视觉操作的任务仍交本地执行。
+4. **按风险分级审稿边界**：常规功能/工具/脚本 PR 与常规内容初检可放开不同模型独立新会话盲审（如 `web-carbon` 硬只读盲审 `web-neon` 产出，严禁同模型自审）；高危改动（核心规则/安全鉴权/资金隐私/关键生产迁移/单向门大方案等）仍严守**真跨家族避嫌**——Google 家族产出的高危项严禁由 `web-*` 审查，`web-*` 仅承接非 Google 家族（GPT / Claude / DeepSeek）的高危跨家族终审。
 
 ## 3. 最小标准调用流程与高并发自愈
 
@@ -37,7 +40,7 @@ disable-model-invocation: false
 ## 4. 任务书、隔离契约与单会话并行子代理
 
 - **任务书与隔离**：喂给网页版工人的任务书写清目标与完整需求原文、不可动边界、验收命令与预期交付物，也不把密钥、私密路径或公网秘钥入口写进任务书或代码仓库。
-- **独占输出目录与工作树**：每单必须独占输出目录（`run` 用 `--output-dir`，`batch` 在清单项配 `output_dir`；工具会写入 `.gww-owner.json` 原子独占并拒绝复用已有 `DONE.json` 的目录）；`content` 模式未指定工作树时由工具自动在仓外状态目录创建隔离工作目录，`coding` 与 `review` 模式必须显式指定工作树（`run` 传 `--worktree`，`batch` 清单项配 `worktree`）。账号列表、状态目录与鉴权路径统一由仓外配置 `~/.orca/gemini-web-worker/config.json`（或环境变量 `GWW_CONFIG`）维护，不写死在技能或业务提示词里。
+- **独占输出目录与工作树**：每单必须独占输出目录（`run` 用 `--output-dir`，`batch` 在清单项配 `output_dir`；工具会写入 `.gww-owner.json` 原子独占并拒绝复用已有 `DONE.json` 的目录）；`content` 模式未指定工作树时由工具自动在仓外状态目录创建隔离工作目录，`coding`、`review` 与 `verify` 模式必须显式指定工作树（`run` 传 `--worktree`，`batch` 清单项配 `worktree`），其中 `review` 与 `verify` 的输出目录必须严格落在工作树之外。账号列表、状态目录与鉴权路径统一由仓外配置 `~/.orca/gemini-web-worker/config.json`（或环境变量 `GWW_CONFIG`）维护，不写死在技能或业务提示词里。
 - **单会话原生并行子代理**：单笔重型**只读审计 / 多文件分析**任务可在任务书中明确允许模型在单会话内开并行子代理分头调桥读切片，既防单轮超步数又保独立干净上下文；**硬护栏**：写码任务严禁多子代理同时改同一文件，且无论读写**只能由主代理调用 `submit_done` 交卷**；多笔独立交付仍优先用外层 `web-worker batch` 跨账号并发。
 - **实盘效率避坑**：
   - 大语料只读审计建议预切小文件，或引导模型用 `read_files` 逐项切片（`items` + `line_numbers=true` / `symbol="__outline__"`）与 `grep_files`（底层优先调用 `rg`）分段读取；

@@ -14970,5 +14970,1676 @@ class R1BlindReviewGraceTimeoutFixesTests(unittest.TestCase):
         self.assertEqual(web_worker.load_job_record(self.state_dir, "r2_b7_ownerless_stuck")["status"], "queued")
 
 
+class Stage1FullUnlockPushAndVerifyTests(unittest.TestCase):
+    """Feature-branch git push guard, --mode verify, and readonly gh queries tests: feature-branch git push guard, --mode verify, and readonly gh queries."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.base = Path(self._tmp.name)
+        self.state_dir = self.base / "state"
+        self.work_dir = self.base / "repo"
+        self.remote_dir = self.base / "remote.git"
+        self.work_dir.mkdir(parents=True)
+        self.cfg_path = self.base / "config.json"
+        self.cfg_data = {
+            "local_host": "127.0.0.1",
+            "local_port": 18791,
+            "secret_path": VALID_TEST_SECRET,
+            "public_url": f"https://example.invalid{VALID_TEST_SECRET}",
+            "state_dir": str(self.state_dir),
+            "default_backend": "bridge",
+            "default_model": "neon",
+            "accounts": [1, 2],
+        }
+        self.cfg_path.write_text(json.dumps(self.cfg_data), encoding="utf-8")
+        self.cfg = bridge_server.load_config(self.cfg_path)
+        self.service = bridge_server.BridgeService(self.state_dir, secret_path=VALID_TEST_SECRET)
+
+        self.git_env = dict(
+            bridge_server.build_sanitized_env(),
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_AUTHOR_NAME="Tester",
+            GIT_COMMITTER_NAME="Tester",
+            GIT_AUTHOR_EMAIL="tester@example.invalid",
+            GIT_COMMITTER_EMAIL="tester@example.invalid",
+        )
+        subprocess.run(
+            ["git", "init", "--bare", str(self.remote_dir)],
+            env=self.git_env,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "init", "-b", "main"],
+            cwd=str(self.work_dir),
+            env=self.git_env,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "config", "user.name", "Tester"],
+            cwd=str(self.work_dir),
+            env=self.git_env,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "config", "user.email", "tester@example.invalid"],
+            cwd=str(self.work_dir),
+            env=self.git_env,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "remote", "add", "origin", str(self.remote_dir)],
+            cwd=str(self.work_dir),
+            env=self.git_env,
+            check=True,
+            capture_output=True,
+        )
+        (self.work_dir / "app.py").write_text("VALUE = 1\n", encoding="utf-8", newline="\n")
+        subprocess.run(
+            ["git", "add", "app.py"],
+            cwd=str(self.work_dir),
+            env=self.git_env,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "commit", "-m", "init main"],
+            cwd=str(self.work_dir),
+            env=self.git_env,
+            check=True,
+            capture_output=True,
+        )
+        self.main_sha = (
+            subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=str(self.work_dir), env=self.git_env
+            )
+            .decode("utf-8")
+            .strip()
+        )
+        subprocess.run(
+            ["git", "push", "-u", "origin", "main"],
+            cwd=str(self.work_dir),
+            env=self.git_env,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", " update-ref" if False else "symbolic-ref", "HEAD", "refs/heads/main"],
+            cwd=str(self.remote_dir),
+            env=self.git_env,
+            check=True,
+            capture_output=True,
+        )
+
+    def tearDown(self) -> None:
+        self.service.shutdown()
+        self._tmp.cleanup()
+
+    def _git(self, *args: str, cwd: Path | None = None) -> str:
+        res = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd or self.work_dir),
+            env=self.git_env,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        return res.stdout.strip()
+
+    def test_git_push_safety_positive_and_real_local_feature_branch_push_and_pr_cmd(self) -> None:
+        self.assertEqual(len(bridge_server.TOOLS), 8)
+        self._git("checkout", "-b", "feat/stage1-304")
+        (self.work_dir / "app.py").write_text("VALUE = 2\n", encoding="utf-8", newline="\n")
+        self._git("add", "app.py")
+        self._git("commit", "-m", "feat: update value")
+        feat_sha = self._git("rev-parse", "HEAD")
+
+        job = web_worker.prepare_job_record(
+            {
+                "job_id": "coding_push_ok",
+                "mode": "coding",
+                "worktree": str(self.work_dir),
+                "task": "Implement feature and push branch",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        self.assertTrue(job["allow_git_push"])
+        claimed = json.loads(self.service.handle_tool("claim_job", {"job_id": "coding_push_ok", "attempt": 1}))
+        self.assertTrue(claimed["allow_git_push"])
+
+        for allowed_cmd in (
+            "git push origin feat/stage1-304",
+            "git push -u origin feat/stage1-304",
+            "git push --set-upstream origin HEAD:feat/stage1-304",
+            "git push origin HEAD:refs/heads/feat/stage1-304",
+            "git push origin HEAD^:feat/stage1-304",
+            "git push --dry-run -v origin feat/stage1-304",
+            "git push --no-verify -u origin feat/stage1-304 2>&1",
+            "git -C . push -u origin feat/stage1-304",
+            "git push origin feat/main",
+            "git push origin main-feature",
+            "git push origin master-v2",
+            "git push",
+            "git push origin",
+            "git push -u origin",
+            "git push origin HEAD",
+            'git commit -m "guard: block git push origin main" && git push -u origin feat/stage1-304 && gh pr create --title "feat: full-unlock" --body "block git push --force origin main"',
+        ):
+            self.assertIsNone(
+                bridge_server.validate_command(allowed_cmd, job, root=self.work_dir),
+                msg=f"Expected feature push command to be allowed: {allowed_cmd}",
+            )
+
+        # Execute a real feature-branch git push through BridgeService.handle_tool("run_command")!
+        push_res = json.loads(
+            self.service.handle_tool(
+                "run_command",
+                {
+                    "job_id": "coding_push_ok",
+                    "attempt": 1,
+                    "command": "git push -u origin feat/stage1-304",
+                },
+            )
+        )
+        self.assertEqual(push_res["exit_code"], 0, msg=f"Real feature branch push failed: {push_res}")
+        remote_feat_sha = self._git("rev-parse", "refs/heads/feat/stage1-304", cwd=self.remote_dir)
+        remote_main_sha = self._git("rev-parse", "refs/heads/main", cwd=self.remote_dir)
+        self.assertEqual(remote_feat_sha, feat_sha)
+        self.assertEqual(remote_main_sha, self.main_sha)
+
+    def test_git_push_safety_blocks_force_delete_protected_branches_detached_and_chaining_bypasses(self) -> None:
+        self._git("checkout", "-b", "feat/guard-check")
+        push_job = {
+            "job_id": "push_guard_job",
+            "mode": "coding",
+            "readonly": False,
+            "allow_git_push": True,
+            "root_dir": str(self.work_dir),
+        }
+
+        enc_bad = base64.b64encode("git push origin main".encode("utf-16-le")).decode("ascii")
+        enc_ok = base64.b64encode("Write-Output ok".encode("utf-16-le")).decode("ascii")
+        bridge_server.validate_command(f"powershell -EncodedCommand {enc_ok}", push_job, root=self.work_dir)
+
+        blocked_cmds = (
+            # 1. Force & bulk push flags and '+' refspecs
+            "git push --force origin feat/guard-check",
+            "git push -f origin feat/guard-check",
+            "git push -uf origin feat/guard-check",
+            "git push -fu origin feat/guard-check",
+            "git push --force-with-lease origin feat/guard-check",
+            "git push --force-with-lease=feat/guard-check:1234567 origin feat/guard-check",
+            "git push --force-if-includes origin feat/guard-check",
+            "git push --forc origin feat/guard-check",
+            "git push --mirror origin",
+            "git push --all origin",
+            "git push --branches origin",
+            "git push --prune origin feat/guard-check",
+            "git push origin +feat/guard-check",
+            "git push origin +HEAD:feat/guard-check",
+            "git push origin +refs/heads/feat/guard-check:refs/heads/feat/guard-check",
+            # 2. Delete remote branch flags and empty/zero-OID refspecs
+            "git push --delete origin feat/guard-check",
+            "git push -d origin feat/guard-check",
+            "git push -ud origin feat/guard-check",
+            "git push origin :feat/guard-check",
+            "git push origin :refs/heads/feat/guard-check",
+            "git push origin :main",
+            "git push origin 0000000000000000000000000000000000000000:refs/heads/feat/guard-check",
+            # 3. Protected branches main / master & ambiguous refspecs
+            "git push origin main",
+            "git push origin master",
+            "git push origin MAIN",
+            "git push origin refs/heads/main",
+            "git push origin refs/heads/master",
+            "git push origin heads/main",
+            "git push origin heads/master",
+            "git push origin HEAD:main",
+            "git push origin HEAD:master",
+            "git push origin HEAD:refs/heads/main",
+            "git push origin HEAD:refs/heads/master",
+            "git push origin feat/guard-check:main",
+            "git push origin feat/guard-check:refs/heads/master",
+            "git push origin feat/guard-check HEAD:main",
+            "git push origin feat/guard-check:HEAD",
+            "git push origin HEAD:",
+            "git push origin HEAD~1",
+            f"git push origin {self.main_sha}",
+            "git push origin refs/heads/*:refs/heads/*",
+            "git push origin HEAD:m*",
+            # 4. Chaining, subshells, command/var substitution, wrappers, carets, git config/env
+            "git push origin feat/guard-check && git push origin main",
+            "git push origin feat/guard-check ; git push -f origin feat/guard-check",
+            "git push origin feat/guard-check || git push --delete origin feat/guard-check",
+            "echo ok | git push origin master",
+            "(git push origin main)",
+            'echo "$(git push origin main)"',
+            "echo `git push --force origin feat/guard-check`",
+            "BR=main && git push origin $BR",
+            "git push origin ${TARGET_BRANCH}",
+            "git push origin %TARGET_BRANCH%",
+            "git push origin !TARGET_BRANCH!",
+            'cmd /c "git push origin main"',
+            "cmd /c git push origin main",
+            'bash -c "git push --force origin feat/guard-check"',
+            'powershell -Command "git push origin master"',
+            "powershell -Command git push origin master",
+            "eval git push -f origin feat/guard-check",
+            f"powershell -EncodedCommand {enc_bad}",
+            "git -c remote.origin.push=HEAD:main push origin",
+            "GIT_DIR=../other/.git git push origin feat/guard-check",
+            "git -C ../outside push origin feat/guard-check",
+            "g^it pu^sh origin main",
+            "git send-pack origin HEAD:refs/heads/main",
+        )
+        for bad_cmd in blocked_cmds:
+            with self.assertRaises(PermissionError, msg=f"Must block unsafe push: {bad_cmd}"):
+                bridge_server.validate_command(bad_cmd, push_job, root=self.work_dir)
+
+        # Bare git push / git push origin / HEAD when checked out on main, master, detached HEAD, or non-git dir
+        self._git("checkout", "main")
+        for bare_cmd in (
+            "git push",
+            "git push origin",
+            "git push -u origin",
+            "git push origin HEAD",
+            "git push origin @",
+            "git push > push.log 2>&1",
+        ):
+            with self.assertRaises(PermissionError, msg=f"Must block bare push on main: {bare_cmd}"):
+                bridge_server.validate_command(bare_cmd, push_job, root=self.work_dir)
+
+        self._git("checkout", "-b", "master")
+        for bare_cmd in ("git push", "git push origin", "git push origin HEAD"):
+            with self.assertRaises(PermissionError, msg=f"Must block bare push on master: {bare_cmd}"):
+                bridge_server.validate_command(bare_cmd, push_job, root=self.work_dir)
+
+        self._git("checkout", "--detach", self.main_sha)
+        for bare_cmd in ("git push", "git push origin", "git push origin HEAD"):
+            with self.assertRaises(PermissionError, msg=f"Must block bare push on detached HEAD: {bare_cmd}"):
+                bridge_server.validate_command(bare_cmd, push_job, root=self.work_dir)
+
+        plain_dir = self.base / "plain_not_git"
+        plain_dir.mkdir()
+        plain_job = dict(push_job, root_dir=str(plain_dir))
+        with self.assertRaises(PermissionError):
+            bridge_server.validate_command("git push origin", plain_job, root=plain_dir)
+
+        # Bare push on feature branch tracking main or configured with remote.origin.push=HEAD:main / matching
+        self._git("checkout", "feat/guard-check")
+        self._git("config", "branch.feat/guard-check.remote", "origin")
+        self._git("config", "branch.feat/guard-check.merge", "refs/heads/main")
+        with self.assertRaises(PermissionError):
+            bridge_server.validate_command("git push", push_job, root=self.work_dir)
+        self._git("config", "--unset", "branch.feat/guard-check.merge")
+
+        self._git("config", "push.default", "matching")
+        with self.assertRaises(PermissionError):
+            bridge_server.validate_command("git push origin", push_job, root=self.work_dir)
+        self._git("config", "--unset", "push.default")
+
+        self._git("config", "remote.origin.push", "HEAD:refs/heads/main")
+        with self.assertRaises(PermissionError):
+            bridge_server.validate_command("git push origin", push_job, root=self.work_dir)
+        self._git("config", "--unset", "remote.origin.push")
+
+    def test_allow_git_push_defaults_cli_no_git_push_and_sanitized_env(self) -> None:
+        j_coding = web_worker.prepare_job_record(
+            {"job_id": "p_cod", "mode": "coding", "worktree": str(self.work_dir), "task": "a", "account": 1},
+            self.cfg,
+        )
+        j_coding_off = web_worker.prepare_job_record(
+            {
+                "job_id": "p_cod_off",
+                "mode": "coding",
+                "worktree": str(self.work_dir),
+                "task": "a",
+                "account": 1,
+                "allow_git_push": False,
+            },
+            self.cfg,
+        )
+        j_coding_ro = web_worker.prepare_job_record(
+            {
+                "job_id": "p_cod_ro",
+                "mode": "coding",
+                "readonly": True,
+                "worktree": str(self.work_dir),
+                "task": "a",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        j_verify = web_worker.prepare_job_record(
+            {"job_id": "p_ver", "mode": "verify", "worktree": str(self.work_dir), "task": "a", "account": 1},
+            self.cfg,
+        )
+        j_review = web_worker.prepare_job_record(
+            {"job_id": "p_rev", "mode": "review", "worktree": str(self.work_dir), "task": "a", "account": 1},
+            self.cfg,
+        )
+        j_content = web_worker.prepare_job_record(
+            {"job_id": "p_cnt", "mode": "content", "task": "a", "account": 1},
+            self.cfg,
+        )
+        self.assertTrue(j_coding["allow_git_push"])
+        self.assertFalse(j_coding_off["allow_git_push"])
+        self.assertFalse(j_coding_ro["allow_git_push"])
+        self.assertFalse(j_verify["allow_git_push"])
+        self.assertFalse(j_review["allow_git_push"])
+        self.assertFalse(j_content["allow_git_push"])
+
+        with self.assertRaises(PermissionError):
+            bridge_server.validate_command("git push origin feat/x", j_coding_off, root=self.work_dir)
+        # Legacy raw dict without allow_git_push key keeps safe False default
+        with self.assertRaises(PermissionError):
+            bridge_server.validate_command(
+                "git push origin feat/x", {"mode": "coding", "readonly": False}, root=self.work_dir
+            )
+
+        for bad_spec in (
+            {"job_id": "bad_p1", "mode": "verify", "worktree": str(self.work_dir), "task": "x", "allow_git_push": True},
+            {"job_id": "bad_p2", "mode": "review", "worktree": str(self.work_dir), "task": "x", "allow_git_push": True},
+            {"job_id": "bad_p3", "mode": "coding", "worktree": str(self.work_dir), "task": "x", "allow_git_push": "false"},
+        ):
+            with self.assertRaises(ValueError):
+                web_worker.prepare_job_record(bad_spec, self.cfg)
+
+        # CLI --no-git-push vs default coding allow_git_push=True
+        parser = web_worker.build_arg_parser()
+        with self.assertRaises(SystemExit):
+            parser.parse_args(
+                ["run", "--mode", "coding", "--allow-git-push", "--no-git-push", "--worktree", str(self.work_dir), "--task", "x"]
+            )
+
+        def fake_dispatch(jobs: list[dict[str, Any]], _cfg: dict[str, Any], **_kw: Any) -> list[dict[str, Any]]:
+            for j in jobs:
+                j["status"] = "dispatched"
+                j["attempts"] = 1
+                j["dispatched_at"] = 1000.0
+                web_worker.save_job_record(self.state_dir, j)
+            return jobs
+
+        with (
+            patch.object(web_worker, "dispatch_jobs", side_effect=fake_dispatch),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc1 = web_worker._cmd_run(
+                parser.parse_args(
+                    ["run", "--async", "--job-id", "cli_cod_def", "--mode", "coding", "--worktree", str(self.work_dir), "--task", "t"]
+                ),
+                self.cfg,
+            )
+            rc2 = web_worker._cmd_run(
+                parser.parse_args(
+                    ["run", "--async", "--job-id", "cli_cod_nopush", "--mode", "coding", "--no-git-push", "--worktree", str(self.work_dir), "--task", "t"]
+                ),
+                self.cfg,
+            )
+        self.assertEqual(rc1, 0)
+        self.assertEqual(rc2, 0)
+        self.assertTrue(web_worker.load_job_record(self.state_dir, "cli_cod_def")["allow_git_push"])
+        self.assertFalse(web_worker.load_job_record(self.state_dir, "cli_cod_nopush")["allow_git_push"])
+
+        # build_sanitized_env strips GH_TOKEN/GITHUB_TOKEN while retaining keyring/system paths
+        raw_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin"),
+            "APPDATA": "C:\\Users\\tester\\AppData\\Roaming",
+            "LOCALAPPDATA": "C:\\Users\\tester\\AppData\\Local",
+            "USERPROFILE": "C:\\Users\\tester",
+            "HOME": "/home/tester",
+            "XDG_CONFIG_HOME": "/home/tester/.config",
+            "PROGRAMDATA": "C:\\ProgramData",
+            "GH_TOKEN": "ghp_" + "1234567890abcdefghijklmnopqrstuv",
+            "GITHUB_TOKEN": "ghs_" + "1234567890abcdefghijklmnopqrstuv",
+            "GH_ENTERPRISE_TOKEN": "ghp_ent_secret_token_1234567890",
+            "BITWARDEN_SESSION": "bw_secret",
+            "SSH_AUTH_SOCK": "/tmp/ssh.sock",
+        }
+        sanitized = bridge_server.build_sanitized_env(raw_env)
+        for secret_k in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "BITWARDEN_SESSION", "SSH_AUTH_SOCK"):
+            self.assertNotIn(secret_k, sanitized)
+        for safe_k in ("PATH", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME", "XDG_CONFIG_HOME", "PROGRAMDATA"):
+            self.assertIn(safe_k, sanitized)
+        self.assertEqual(sanitized["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(sanitized["GCM_INTERACTIVE"], "never")
+
+    def test_verify_mode_blocks_writes_allows_test_commands_enforces_external_output_and_records_git_dirty(self) -> None:
+        self.assertIn("verify", web_worker.VALID_MODES)
+        self.assertEqual(web_worker.resolve_default_timeout_sec("neon", "verify"), 900)
+        self.assertEqual(web_worker.resolve_default_timeout_sec("carbon", "verify"), 1800)
+
+        # Missing --worktree or internal --output-dir rejected for mode=verify
+        with self.assertRaises(ValueError):
+            web_worker.prepare_job_record({"job_id": "v_nowt", "mode": "verify", "task": "audit"}, self.cfg)
+        for bad_out in (self.work_dir, self.work_dir / "out_inside"):
+            with self.assertRaises(PermissionError):
+                web_worker.prepare_job_record(
+                    {
+                        "job_id": f"v_bad_{bad_out.name}",
+                        "mode": "verify",
+                        "worktree": str(self.work_dir),
+                        "output_dir": str(bad_out),
+                        "task": "audit",
+                    },
+                    self.cfg,
+                )
+            with self.assertRaises(PermissionError):
+                self.service.register_job(
+                    {
+                        "job_id": f"v_reg_bad_{bad_out.name}",
+                        "mode": "verify",
+                        "readonly": False,
+                        "root_dir": str(self.work_dir),
+                        "output_dir": str(bad_out),
+                    }
+                )
+
+        v_clean = web_worker.prepare_job_record(
+            {
+                "job_id": "verify_clean_job",
+                "mode": "verify",
+                "model": "carbon",
+                "worktree": str(self.work_dir),
+                "task": "Run full verification suite",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        self.assertFalse(v_clean["readonly"])
+        self.assertFalse(v_clean["allow_git_push"])
+        self.assertEqual(v_clean["timeout_sec"], 1800)
+
+        v_prompt = web_worker.build_dispatch_prompt(v_clean, self.cfg)
+        self.assertNotIn("\n", v_prompt)
+        self.assertIn("mode=verify", v_prompt)
+        self.assertIn("run_command", v_prompt)
+        self.assertIn("git_dirty", v_prompt)
+
+        # write_file, edit_file, git push, and ALWAYS_BLOCKED_CMD_PATTERNS are all hard-blocked in verify mode
+        with self.assertRaises(PermissionError):
+            self.service.handle_tool(
+                "write_file", {"job_id": "verify_clean_job", "path": "new.py", "content": "x = 1\n"}
+            )
+        with self.assertRaises(PermissionError):
+            self.service.handle_tool(
+                "edit_file",
+                {"job_id": "verify_clean_job", "path": "app.py", "old_text": "VALUE = 1", "new_text": "VALUE = 9"},
+            )
+        with self.assertRaises(PermissionError):
+            self.service.handle_tool(
+                "run_command", {"job_id": "verify_clean_job", "command": "git push origin feat/x"}
+            )
+        with self.assertRaises(PermissionError):
+            self.service.handle_tool(
+                "run_command", {"job_id": "verify_clean_job", "command": "curl http://127.0.0.1:18791/healthz"}
+            )
+
+        # Even if allow_git_push was tampered to True on disk, verify mode still blocks git push!
+        tampered = dict(v_clean, allow_git_push=True)
+        with self.assertRaises(PermissionError):
+            bridge_server.validate_command("git push origin feat/x", tampered, root=self.work_dir)
+
+        # Test & analysis scripts run normally via run_command and redact output secrets
+        fake_tok = "ghp_" + ("A1b2C3d4" * 4)
+        cmd_res = json.loads(
+            self.service.handle_tool(
+                "run_command",
+                {
+                    "job_id": "verify_clean_job",
+                    "command": f'"{sys.executable}" -B -c "print(21 * 2); print(\'{fake_tok}\')"',
+                },
+            )
+        )
+        self.assertEqual(cmd_res["exit_code"], 0)
+        self.assertIn("42", cmd_res["stdout"])
+        self.assertNotIn(fake_tok, cmd_res["stdout"])
+        self.assertIn("[REDACTED_GH_TOKEN]", cmd_res["stdout"])
+
+        # Clean git worktree -> DONE.json records git_dirty=False, git_dirty_files=[] (overriding spoofed True)
+        self.service.handle_tool(
+            "submit_done",
+            {
+                "job_id": "verify_clean_job",
+                "result": {"verdict": "pass", "git_dirty": True},
+                "summary_md": "# Verify Clean\nAll passed.\n",
+            },
+        )
+        clean_done = json.loads(Path(v_clean["done_file"]).read_text(encoding="utf-8"))
+        self.assertFalse(clean_done["git_dirty"])
+        self.assertEqual(clean_done["git_dirty_files"], [])
+        clean_summary = web_worker._summarize_job(
+            web_worker.load_job_record(self.state_dir, "verify_clean_job"), self.state_dir
+        )
+        self.assertFalse(clean_summary["git_dirty"])
+        self.assertEqual(clean_summary["git_dirty_files"], [])
+
+        # Dirty git worktree (1 unstaged modified tracked file + 24 untracked files -> capped to 20 paths)
+        v_dirty = web_worker.prepare_job_record(
+            {
+                "job_id": "verify_dirty_job",
+                "mode": "verify",
+                "worktree": str(self.work_dir),
+                "task": "Verify dirty detection",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        (self.work_dir / "app.py").write_text("VALUE = 999\n", encoding="utf-8", newline="\n")
+        for idx in range(24):
+            (self.work_dir / f"untracked_{idx:02d}.tmp").write_text("u\n", encoding="utf-8")
+
+        self.service.handle_tool(
+            "submit_done",
+            {
+                "job_id": "verify_dirty_job",
+                "result": {"verdict": "warn", "git_dirty": False},
+                "summary_md": "# Verify Dirty\nDetected dirtiness.\n",
+            },
+        )
+        dirty_done = json.loads(Path(v_dirty["done_file"]).read_text(encoding="utf-8"))
+        self.assertTrue(dirty_done["git_dirty"])
+        self.assertEqual(len(dirty_done["git_dirty_files"]), 20)
+        # Leading space in ` M app.py` must NOT strip the first letter of `app.py`!
+        self.assertIn("app.py", dirty_done["git_dirty_files"])
+
+        # Non-git plain directory in verify mode submits cleanly without bogus git_dirty
+        plain_dir = self.base / "plain_verify_dir"
+        plain_dir.mkdir()
+        (plain_dir / "item.txt").write_text("ok\n", encoding="utf-8")
+        v_plain = web_worker.prepare_job_record(
+            {
+                "job_id": "verify_plain_job",
+                "mode": "verify",
+                "worktree": str(plain_dir),
+                "task": "Verify plain folder",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        self.service.handle_tool(
+            "submit_done",
+            {
+                "job_id": "verify_plain_job",
+                "result": {"verdict": "pass", "git_dirty": False},
+                "summary_md": "# Plain Verify\nOK.\n",
+            },
+        )
+        plain_done = json.loads(Path(v_plain["done_file"]).read_text(encoding="utf-8"))
+        self.assertNotIn("git_dirty", plain_done)
+        self.assertNotIn("git_dirty_files", plain_done)
+
+    def test_readonly_review_allows_safe_gh_queries_and_blocks_write_subcommands_web_and_shell_meta(self) -> None:
+        ro_job = web_worker.prepare_job_record(
+            {
+                "job_id": "review_gh_ro",
+                "mode": "review",
+                "worktree": str(self.work_dir),
+                "task": "Review PR full-unlock",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        self.assertTrue(ro_job["readonly"])
+        self.assertFalse(ro_job["allow_git_push"])
+
+        for ok_gh_cmd in (
+            "gh pr view 304 --json number,title,state",
+            "gh pr diff 304 --name-only",
+            "gh pr checks 304",
+            "gh pr list --state open --limit 10",
+            "gh issue view 304 --comments",
+            "gh issue list --state all -L 20",
+            "gh run view 987654321 --log-failed",
+            "gh run list --branch main --limit 5",
+            "gh -R example-owner/example-repo pr view 304",
+            "gh -R github.com/example-owner/example-repo pr view 304",
+            "gh pr view https://github.com/example-owner/example-repo/pull/304",
+            "gh pr view 304 --repo example-owner/example-repo",
+            "gh pr view 304 --repo=example-owner/example-repo",
+        ):
+            argv = bridge_server.validate_command(ok_gh_cmd, ro_job, root=self.work_dir)
+            self.assertIsInstance(argv, list, msg=f"Expected shell-free argv for {ok_gh_cmd}")
+            assert isinstance(argv, list)
+            self.assertTrue(Path(argv[0]).name.lower().startswith("gh"))
+
+        # Verify BridgeService.handle_tool("run_command") executes readonly gh with use_shell=False
+        captured_exec: list[tuple[Any, bool]] = []
+
+        def fake_run_proc(
+            cmd: str | list[str], cwd: Path, timeout_sec: int, *, use_shell: bool, **_kw: Any
+        ) -> dict[str, Any]:
+            _ = (cwd, timeout_sec)
+            captured_exec.append((cmd, use_shell))
+            return {
+                "exit_code": 0,
+                "timed_out": False,
+                "compacted": False,
+                "duration_ms": 5,
+                "stdout": '{"number":304}\n',
+                "stderr": "",
+            }
+
+        with patch.object(bridge_server, "_run_command_process", side_effect=fake_run_proc):
+            gh_res = json.loads(
+                self.service.handle_tool(
+                    "run_command",
+                    {"job_id": "review_gh_ro", "command": "gh pr view 304 --json number"},
+                )
+            )
+        self.assertEqual(gh_res["exit_code"], 0)
+        self.assertEqual(len(captured_exec), 1)
+        self.assertIsInstance(captured_exec[0][0], list)
+        self.assertFalse(captured_exec[0][1])
+
+        for bad_gh_cmd in (
+            "gh",
+            "gh pr",
+            "gh pr create --fill",
+            "gh pr merge 304 --squash",
+            "gh pr close 304",
+            "gh pr reopen 304",
+            "gh pr edit 304 --title hacked",
+            "gh pr comment 304 --body hi",
+            "gh pr review 304 --approve",
+            "gh pr ready 304",
+            "gh pr checkout 304",
+            "gh issue create --title x --body y",
+            "gh issue close 304",
+            "gh issue reopen 304",
+            "gh issue edit 304 --title x",
+            "gh issue comment 304 --body hi",
+            "gh issue delete 304 --yes",
+            "gh run rerun 12345",
+            "gh run cancel 12345",
+            "gh run delete 12345",
+            "gh run download 12345",
+            "gh run watch 12345",
+            "gh api repos/example-owner/example-repo/issues",
+            "gh auth token",
+            "gh auth status",
+            "gh secret list",
+            "gh repo delete example-owner/example-repo",
+            "gh release create v1.0.0",
+            "gh workflow run rules-guard.yml",
+            "gh gist create app.py",
+            "gh browse",
+            "gh pr view 304 --web",
+            "gh pr view 304 -w",
+            "gh pr view 304 -cw",
+            "gh pr list -dw",
+            "gh pr checks 304 --watch",
+            "gh run view 12345 --watch",
+            "gh pr list --hostname evil.internal",
+            "gh -R evil.internal/example-owner/example-repo pr list",
+            "gh pr view https://evil.internal/example-owner/example-repo/pull/1",
+            "gh -R https://tok@evil.internal/a/b pr list",
+            "gh --unknown pr view 304",
+            "gh pr view 304 && whoami",
+            "gh pr view 304; whoami",
+            "gh pr view 304 | cat",
+            "gh pr view 304 > out.json",
+            "gh pr view $(whoami)",
+            "gh pr view `whoami`",
+        ):
+            with self.assertRaises(PermissionError, msg=f"Readonly must block gh cmd: {bad_gh_cmd}"):
+                bridge_server.validate_command(bad_gh_cmd, ro_job, root=self.work_dir)
+
+
+class Stage1R1BlindReviewFixTests(unittest.TestCase):
+    """feature-branch push & verify Strict R1 blind-review regression tests (B1, B2, B3 + 2 Security Advisories)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.base = Path(self._tmp.name)
+        self.state_dir = self.base / "state"
+        self.work_dir = self.base / "repo"
+        self.remote_dir = self.base / "remote.git"
+        self.work_dir.mkdir(parents=True)
+        self.cfg_path = self.base / "config.json"
+        self.cfg_data = {
+            "local_host": "127.0.0.1",
+            "local_port": 18791,
+            "secret_path": VALID_TEST_SECRET,
+            "public_url": f"https://example.invalid{VALID_TEST_SECRET}",
+            "state_dir": str(self.state_dir),
+            "default_backend": "bridge",
+            "default_model": "neon",
+            "accounts": [1, 2],
+        }
+        self.cfg_path.write_text(json.dumps(self.cfg_data), encoding="utf-8")
+        self.cfg = bridge_server.load_config(self.cfg_path)
+        self.service = bridge_server.BridgeService(self.state_dir, secret_path=VALID_TEST_SECRET)
+
+        self.git_env = dict(
+            bridge_server.build_sanitized_env(),
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_AUTHOR_NAME="Tester",
+            GIT_COMMITTER_NAME="Tester",
+            GIT_AUTHOR_EMAIL="tester@example.invalid",
+            GIT_COMMITTER_EMAIL="tester@example.invalid",
+        )
+        subprocess.run(
+            ["git", "init", "--bare", str(self.remote_dir)],
+            env=self.git_env,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "init", "-b", "main"],
+            cwd=str(self.work_dir),
+            env=self.git_env,
+            check=True,
+            capture_output=True,
+        )
+        self._git("config", "user.name", "Tester")
+        self._git("config", "user.email", "tester@example.invalid")
+        self._git("remote", "add", "origin", str(self.remote_dir))
+        (self.work_dir / "src").mkdir()
+        (self.work_dir / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8", newline="\n")
+        self._git("add", "src/app.py")
+        self._git("commit", "-m", "init main")
+        self.main_sha = self._git("rev-parse", "HEAD")
+        self._git("push", "-u", "origin", "main")
+        self._git("symbolic-ref", "HEAD", "refs/heads/main", cwd=self.remote_dir)
+
+    def tearDown(self) -> None:
+        self.service.shutdown()
+        self._tmp.cleanup()
+
+    def _git(self, *args: str, cwd: Path | None = None) -> str:
+        res = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd or self.work_dir),
+            env=self.git_env,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        return res.stdout.strip()
+
+    def test_r1_b1_single_refspec_config_mapping_and_chaining_isolation(self) -> None:
+        self._git("checkout", "-b", "feat")
+        (self.work_dir / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8", newline="\n")
+        self._git("commit", "-am", "feat commit")
+
+        push_job = web_worker.prepare_job_record(
+            {
+                "job_id": "b1_push_job",
+                "mode": "coding",
+                "worktree": str(self.work_dir),
+                "task": "B1 push safety checks",
+                "account": 1,
+            },
+            self.cfg,
+        )
+
+        # 1. Single-source refspec `git push origin feat` MUST fail-closed when remote.origin.push maps to main
+        for bad_push_cfg in (
+            "refs/heads/feat:refs/heads/main",
+            "feat:main",
+            "+refs/heads/*:refs/heads/*",
+            "refs/heads/*:refs/heads/main",
+        ):
+            self._git("config", "remote.origin.push", bad_push_cfg)
+            try:
+                for cmd in ("git push origin feat", "git push -u origin feat", "git push origin refs/heads/feat"):
+                    with self.assertRaises(
+                        PermissionError,
+                        msg=f"Must block {cmd!r} when remote.origin.push={bad_push_cfg!r}",
+                    ):
+                        bridge_server.validate_command(cmd, push_job, root=self.work_dir)
+            finally:
+                self._git("config", "--unset-all", "remote.origin.push")
+
+        # 2. Single-source refspec `git push origin feat` MUST fail-closed when push.default=upstream/tracking tracks main
+        self._git("config", "branch.feat.remote", "origin")
+        self._git("config", "branch.feat.merge", "refs/heads/main")
+        for bad_pd in ("upstream", "tracking", "matching"):
+            self._git("config", "push.default", bad_pd)
+            with self.assertRaises(
+                PermissionError,
+                msg=f"Must block 'git push origin feat' when push.default={bad_pd!r} and merge=main",
+            ):
+                bridge_server.validate_command("git push origin feat", push_job, root=self.work_dir)
+        self._git("config", "--unset", "push.default")
+        self._git("config", "--unset", "branch.feat.merge")
+
+        # 3. Compound commands chaining directory or branch/config mutations before git push MUST fail-closed
+        for chained_bad in (
+            "git checkout main && git push origin HEAD",
+            "git switch main && git push origin HEAD",
+            "git branch -u origin/main feat && git push origin feat",
+            "git symbolic-ref HEAD refs/heads/main && git push origin HEAD",
+            "git config remote.origin.push refs/heads/feat:refs/heads/main && git push origin feat",
+            "git remote set-url origin ../other.git && git push origin feat",
+            'echo "$(git checkout main)" && git push origin HEAD',
+            'cmd /c "git checkout main && git push origin HEAD"',
+            "cd .. && git push origin feat",
+            "cd.. && git push origin feat",
+            "chdir .. && git push origin feat",
+            "pushd .. && git push origin feat",
+            "popd && git push origin feat",
+            "Set-Location .. ; git push origin feat",
+            "sl .. ; git push origin feat",
+            'powershell -Command "-not 0; cd ..; git push origin feat"',
+        ):
+            with self.assertRaises(PermissionError, msg=f"Must block chained push: {chained_bad}") as ctx:
+                bridge_server.validate_command(chained_bad, push_job, root=self.work_dir)
+            self.assertIn("单独作为一条命令", str(ctx.exception))
+
+        # root=None direct call to validate_git_push_safety MUST fail-closed
+        with self.assertRaises(PermissionError):
+            bridge_server.validate_git_push_safety("git push origin feat", root=None)
+
+        # 4. Normal feature-branch add + commit + push -u origin feat/ok MUST succeed end-to-end!
+        self._git("checkout", "main")
+        self._git("branch", "-D", "feat")
+        self._git("checkout", "-b", "feat/ok", "main")
+        (self.work_dir / "src" / "ok.py").write_text("OK = True\n", encoding="utf-8", newline="\n")
+        normal_compound = 'git add . && git commit -m "ok" && git push -u origin feat/ok'
+        self.assertIsNone(bridge_server.validate_command(normal_compound, push_job, root=self.work_dir))
+        run_res = json.loads(
+            self.service.handle_tool(
+                "run_command",
+                {"job_id": "b1_push_job", "attempt": 1, "command": normal_compound},
+            )
+        )
+        self.assertEqual(run_res["exit_code"], 0, msg=f"Normal compound push failed: {run_res}")
+        self.assertEqual(
+            self._git("rev-parse", "refs/heads/feat/ok", cwd=self.remote_dir),
+            self._git("rev-parse", "HEAD"),
+        )
+        self.assertEqual(self._git("rev-parse", "refs/heads/main", cwd=self.remote_dir), self.main_sha)
+
+        # 5. Worktree created from origin/main (`branch.<wt>.merge = refs/heads/main` under default push.default=simple)
+        # MUST still allow `git push -u origin feat/wt-ok` cleanly without overdefense!
+        wt2 = self.base / "wt_from_origin_main"
+        self._git("worktree", "add", "-b", "feat/wt-ok", str(wt2), "origin/main")
+        self.assertEqual(self._git("config", "--get", "branch.feat/wt-ok.merge", cwd=wt2), "refs/heads/main")
+        (wt2 / "src" / "wt.py").write_text("WT = 1\n", encoding="utf-8", newline="\n")
+        wt_job = web_worker.prepare_job_record(
+            {
+                "job_id": "b1_wt_push_job",
+                "mode": "coding",
+                "worktree": str(wt2),
+                "task": "Push worktree branch",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        wt_res = json.loads(
+            self.service.handle_tool(
+                "run_command",
+                {
+                    "job_id": "b1_wt_push_job",
+                    "attempt": 1,
+                    "command": 'git add . && git commit -m "wt ok" && git push -u origin feat/wt-ok',
+                },
+            )
+        )
+        self.assertEqual(wt_res["exit_code"], 0, msg=f"Worktree feature push failed: {wt_res}")
+        self.assertEqual(self._git("rev-parse", "refs/heads/main", cwd=self.remote_dir), self.main_sha)
+
+    def test_r1_b2_verify_blocks_write_git_gh_and_tracks_baseline_newly_dirty_verify_clean(self) -> None:
+        # Pre-seed an already-dirty baseline file before registering verify job
+        (self.work_dir / "preexisting_dirty.txt").write_text("baseline_v1\n", encoding="utf-8")
+
+        v_job = web_worker.prepare_job_record(
+            {
+                "job_id": "b2_verify_baseline_clean",
+                "mode": "verify",
+                "worktree": str(self.work_dir),
+                "task": "Verify without mutating worktree",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        self.assertEqual(v_job.get("baseline_dirty_files"), ["preexisting_dirty.txt"])
+
+        # 1. Mutating git & gh commands MUST be hard-blocked in verify mode
+        for blocked_verify_cmd in (
+            "git restore -- src/app.py",
+            "git checkout -- src/app.py",
+            "git checkout -b sneaky",
+            "git switch main",
+            "git reset --hard",
+            "git clean -fd",
+            'git commit -am "sneaky"',
+            "git merge main",
+            "git rebase main",
+            "git cherry-pick HEAD",
+            "git apply fix.patch",
+            "git am mail.patch",
+            "git stash",
+            "git add src/app.py",
+            "git rm src/app.py",
+            "git mv src/app.py src/app2.py",
+            "git branch -D other",
+            "git tag v9.9.9",
+            "git config user.name Sneaky",
+            "git remote remove origin",
+            "git diff --output=src/app.py",
+            "pytest && git restore -- src/app.py",
+            'cmd /c "git restore -- src/app.py"',
+            'powershell -Command "-not 0; gh pr create --fill"',
+            "gh pr create --fill",
+            "gh pr merge 306 --squash",
+            "gh pr edit 306 --title sneaky",
+            "gh pr close 306",
+            "gh pr review 306 --approve",
+            "gh pr comment 306 --body hi",
+            "gh issue create --title x --body y",
+            "gh issue edit 304 --title x",
+            "gh issue close 304",
+            "gh issue comment 304 --body hi",
+            "gh repo create sneaky-repo",
+            "gh release create v1.0.0",
+            "gh api -X POST repos/example-owner/example-repo/issues",
+            "gh api -X PUT repos/example-owner/example-repo/pulls/306/merge",
+            "gh api -X PATCH repos/example-owner/example-repo/issues/304",
+            "gh api -X DELETE repos/example-owner/example-repo/issues/comments/1",
+            "gh api --method=POST repos/example-owner/example-repo/issues",
+            "gh api repos/example-owner/example-repo/issues/304/comments -f body=implicit_post",
+            'gh api graphql -f query="mutation { closeIssue(input:{issueId:\\"1\\"}) { clientMutationId } }"',
+        ):
+            with self.assertRaises(
+                PermissionError, msg=f"Verify mode must block mutating cmd: {blocked_verify_cmd}"
+            ):
+                bridge_server.validate_command(blocked_verify_cmd, v_job, root=self.work_dir)
+
+        # 2. Normal test runners, scripts, and read-only git/gh inspection remain 100% allowed
+        for allowed_verify_cmd in (
+            "pytest -q",
+            "python -B -m unittest discover -s tests",
+            "tsc --noEmit",
+            "npm test",
+            f'"{sys.executable}" -B -c "print(\'git restore and gh pr create in string literal ok\')"',
+            "git status --short",
+            "git diff HEAD",
+            "git log -n 3 --oneline",
+            "git branch --show-current",
+            "gh pr view 306 --json number,state",
+            "gh pr checks 306",
+            "gh issue view 304",
+            "gh api repos/example-owner/example-repo/pulls/306",
+            "gh api -X GET search/issues -f q=repo:example-owner/example-repo",
+        ):
+            self.assertIsNone(
+                bridge_server.validate_command(allowed_verify_cmd, v_job, root=self.work_dir),
+                msg=f"Verify mode must allow test/readonly cmd: {allowed_verify_cmd}",
+            )
+
+        ok_run = json.loads(
+            self.service.handle_tool(
+                "run_command",
+                {
+                    "job_id": "b2_verify_baseline_clean",
+                    "attempt": 1,
+                    "command": f'"{sys.executable}" -B -c "print(6 * 7)"',
+                },
+            )
+        )
+        self.assertEqual(ok_run["exit_code"], 0)
+        self.assertIn("42", ok_run["stdout"])
+
+        # Submit without adding any new dirty files -> verify_clean=True, newly_dirty_files=[]
+        sub_clean = json.loads(
+            self.service.handle_tool(
+                "submit_done",
+                {
+                    "job_id": "b2_verify_baseline_clean",
+                    "attempt": 1,
+                    "result": {"verdict": "pass"},
+                    "summary_md": "# Baseline intact\n",
+                },
+            )
+        )
+        self.assertTrue(sub_clean["verify_clean"])
+        self.assertEqual(sub_clean["newly_dirty_files"], [])
+        self.assertTrue(sub_clean["git_dirty"])
+        done_clean = json.loads(Path(v_job["done_file"]).read_text(encoding="utf-8"))
+        self.assertTrue(done_clean["verify_clean"])
+        self.assertEqual(done_clean["newly_dirty_files"], [])
+        self.assertEqual(done_clean["git_dirty_files"], ["preexisting_dirty.txt"])
+
+        # 3. Script writes a new dirty file AND mutates preexisting dirty file -> verify_clean=False + newly_dirty_files!
+        v_job_dirty = web_worker.prepare_job_record(
+            {
+                "job_id": "b2_verify_newly_dirty",
+                "mode": "verify",
+                "worktree": str(self.work_dir),
+                "task": "Verify detects script-written dirty files",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        self.service.handle_tool(
+            "run_command",
+            {
+                "job_id": "b2_verify_newly_dirty",
+                "attempt": 1,
+                "command": (
+                    f'"{sys.executable}" -B -c '
+                    "\"from pathlib import Path; "
+                    "Path('script_leak.tmp').write_text('dirty\\n', encoding='utf-8'); "
+                    "Path('preexisting_dirty.txt').write_text('mutated_v2\\n', encoding='utf-8')\""
+                ),
+            },
+        )
+        sub_dirty = json.loads(
+            self.service.handle_tool(
+                "submit_done",
+                {
+                    "job_id": "b2_verify_newly_dirty",
+                    "attempt": 1,
+                    "result": {"verdict": "pass", "verify_clean": True},
+                    "summary_md": "# Dirtied by script\n",
+                },
+            )
+        )
+        self.assertFalse(sub_dirty["verify_clean"])
+        self.assertIn("script_leak.tmp", sub_dirty["newly_dirty_files"])
+        self.assertIn("preexisting_dirty.txt", sub_dirty["newly_dirty_files"])
+        done_dirty = json.loads(Path(v_job_dirty["done_file"]).read_text(encoding="utf-8"))
+        self.assertFalse(done_dirty["verify_clean"])
+        self.assertIn("script_leak.tmp", done_dirty["newly_dirty_files"])
+        self.assertIn("preexisting_dirty.txt", done_dirty["newly_dirty_files"])
+        summary_dirty = web_worker._summarize_job(
+            web_worker.load_job_record(self.state_dir, "b2_verify_newly_dirty"), self.state_dir
+        )
+        self.assertFalse(summary_dirty["verify_clean"])
+        self.assertIn("script_leak.tmp", summary_dirty["newly_dirty_files"])
+
+    def test_r1_b3_concurrent_sync_run_command_blocks_premature_submit_done_until_exit(self) -> None:
+        v_job = web_worker.prepare_job_record(
+            {
+                "job_id": "b3_race_verify",
+                "mode": "verify",
+                "worktree": str(self.work_dir),
+                "task": "Concurrent sync run_command vs submit_done race check",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        self.service.handle_tool("claim_job", {"job_id": "b3_race_verify", "attempt": 1})
+
+        # External coordination files strictly outside worktree so signaling itself does not dirty worktree
+        coord_dir = self.base / "coord"
+        coord_dir.mkdir()
+        started_marker = coord_dir / "cmd_started.txt"
+        release_gate = coord_dir / "cmd_release.txt"
+        helper_script = coord_dir / "slow_dirty_writer.py"
+        helper_script.write_text(
+            "from pathlib import Path\n"
+            "import sys, time\n"
+            f"started = Path({str(started_marker)!r})\n"
+            f"gate = Path({str(release_gate)!r})\n"
+            "started.write_text('1', encoding='utf-8')\n"
+            "deadline = time.time() + 10.0\n"
+            "while not gate.exists() and time.time() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            "Path('race_written.tmp').write_text('late_write\\n', encoding='utf-8')\n"
+            "print('DONE_WRITING')\n",
+            encoding="utf-8",
+        )
+
+        t1_result: dict[str, Any] = {}
+        t1_err: list[Exception] = []
+
+        def _thread1_sync_cmd() -> None:
+            try:
+                raw = self.service.handle_tool(
+                    "run_command",
+                    {
+                        "job_id": "b3_race_verify",
+                        "attempt": 1,
+                        "command": f'"{sys.executable}" -B "{helper_script}"',
+                    },
+                )
+                t1_result.update(json.loads(raw))
+            except Exception as exc:
+                t1_err.append(exc)
+
+        t1 = threading.Thread(target=_thread1_sync_cmd)
+        t1.start()
+        try:
+            wait_deadline = time.time() + 10.0
+            while not started_marker.exists() and time.time() < wait_deadline:
+                time.sleep(0.02)
+            self.assertTrue(started_marker.exists(), "Thread 1 sync run_command did not start in time")
+            self.assertEqual(self.service._active_sync_cmds_by_job.get("b3_race_verify", 0), 1)
+
+            # Thread 2 calls submit_done while Thread 1's sync command is still in flight -> MUST be rejected!
+            t2_err: list[Exception] = []
+
+            def _thread2_premature_submit() -> None:
+                try:
+                    self.service.handle_tool(
+                        "submit_done",
+                        {
+                            "job_id": "b3_race_verify",
+                            "attempt": 1,
+                            "result": {"verdict": "pass"},
+                            "summary_md": "# Premature submit\n",
+                        },
+                    )
+                except Exception as exc:
+                    t2_err.append(exc)
+
+            t2 = threading.Thread(target=_thread2_premature_submit)
+            t2.start()
+            t2.join(timeout=5.0)
+            self.assertEqual(len(t2_err), 1, "Premature submit_done during active sync run_command must raise")
+            self.assertIsInstance(t2_err[0], PermissionError)
+            self.assertFalse(Path(v_job["done_file"]).exists(), "DONE.json must NOT be written on rejected submit_done")
+            self.assertEqual(
+                web_worker.load_job_record(self.state_dir, "b3_race_verify")["status"],
+                "running",
+                "Job status must remain 'running' on rejected submit_done",
+            )
+        finally:
+            release_gate.write_text("go", encoding="utf-8")
+            t1.join(timeout=10.0)
+
+        self.assertEqual(t1_err, [])
+        self.assertEqual(t1_result.get("exit_code"), 0)
+        self.assertEqual(self.service._active_sync_cmds_by_job.get("b3_race_verify", 0), 0)
+
+        # Now that Thread 1 has exited (and wrote race_written.tmp), submit_done succeeds and sees real git_dirty!
+        final_sub = json.loads(
+            self.service.handle_tool(
+                "submit_done",
+                {
+                    "job_id": "b3_race_verify",
+                    "attempt": 1,
+                    "result": {"verdict": "pass"},
+                    "summary_md": "# Final submit after command exit\n",
+                },
+            )
+        )
+        self.assertTrue(final_sub["ok"])
+        self.assertTrue(final_sub["git_dirty"])
+        self.assertFalse(final_sub["verify_clean"])
+        self.assertIn("race_written.tmp", final_sub["newly_dirty_files"])
+        done_disk = json.loads(Path(v_job["done_file"]).read_text(encoding="utf-8"))
+        self.assertTrue(done_disk["git_dirty"])
+        self.assertFalse(done_disk["verify_clean"])
+        self.assertIn("race_written.tmp", done_disk["newly_dirty_files"])
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "b3_race_verify")["status"], "done")
+
+        # Also verify background=True in-flight command on verify job rejects premature submit_done until exit!
+        v_bg_job = web_worker.prepare_job_record(
+            {
+                "job_id": "b3_bg_verify",
+                "mode": "verify",
+                "worktree": str(self.work_dir),
+                "task": "Verify background command fence",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        bg_gate = coord_dir / "bg_release.txt"
+        bg_start = json.loads(
+            self.service.handle_tool(
+                "run_command",
+                {
+                    "job_id": "b3_bg_verify",
+                    "attempt": 1,
+                    "background": True,
+                    "command": (
+                        f'"{sys.executable}" -B -c '
+                        f"\"import time; from pathlib import Path; g=Path({str(bg_gate)!r}); "
+                        "t=time.time()+10; "
+                        "[time.sleep(0.02) for _ in iter(lambda: g.exists() or time.time()>t, True)]\""
+                    ),
+                },
+            )
+        )
+        self.assertTrue(bg_start["running"])
+        with self.assertRaises(PermissionError):
+            self.service.handle_tool(
+                "submit_done",
+                {
+                    "job_id": "b3_bg_verify",
+                    "attempt": 1,
+                    "result": {"verdict": "pass"},
+                    "summary_md": "# Premature bg submit\n",
+                },
+            )
+        self.assertFalse(Path(v_bg_job["done_file"]).exists())
+        bg_gate.write_text("go", encoding="utf-8")
+        poll_bg = json.loads(
+            self.service.handle_tool(
+                "run_command",
+                {"job_id": "b3_bg_verify", "attempt": 1, "cmd_id": bg_start["cmd_id"], "wait_sec": 10},
+            )
+        )
+        self.assertFalse(poll_bg["running"])
+        sub_bg_ok = json.loads(
+            self.service.handle_tool(
+                "submit_done",
+                {
+                    "job_id": "b3_bg_verify",
+                    "attempt": 1,
+                    "result": {"verdict": "pass"},
+                    "summary_md": "# Clean bg submit after exit\n",
+                },
+            )
+        )
+        self.assertTrue(sub_bg_ok["ok"])
+        self.assertTrue(sub_bg_ok["verify_clean"])
+
+    def test_r1_advisories_readonly_gh_web_eq_sanitized_env_url_creds_and_stdlib_ast_gate(self) -> None:
+        # Advisory 1: -w=... / --web=... / -wc / -cw=true rejected in readonly gh
+        ro_job = web_worker.prepare_job_record(
+            {
+                "job_id": "adv_ro_gh",
+                "mode": "review",
+                "worktree": str(self.work_dir),
+                "task": "Readonly gh check",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        for bad_gh in (
+            "gh pr view 304 -w=true",
+            "gh pr view 304 -w=false",
+            "gh pr view 304 -w=1",
+            "gh pr view 304 --web=true",
+            "gh pr view 304 --web=false",
+            "gh pr view 304 -wc",
+            "gh pr view 304 -cw=true",
+            "gh run view 12345 -i=5",
+        ):
+            with self.assertRaises(PermissionError, msg=f"Readonly gh must reject {bad_gh!r}"):
+                bridge_server.validate_command(bad_gh, ro_job, root=self.work_dir)
+        # Attached -R with 'w' in repo name must remain allowed!
+        argv_ok = bridge_server.validate_command("gh -Rqq101251/web-worker pr view 304", ro_job, root=self.work_dir)
+        self.assertIsInstance(argv_ok, list)
+
+        # Advisory 2: ALLOWED_ENV_PREFIXES values containing URL-embedded credentials stripped
+        cred_url = "https://" + "deploy_user" + ":" + "s3cr3tPass" + "@registry.example.com/npm"
+        tok_url = "https://" + "npm_tok_abc123" + "@registry.example.com/"
+        colon_tok_url = "https://:" + "npm_tok_abc123" + "@registry.example.com/"
+        env_a = bridge_server.build_sanitized_env(
+            {
+                "PATH": os.environ.get("PATH", "/usr/bin"),
+                "NPM_CONFIG_REGISTRY": cred_url,
+                "NPM_CONFIG_USER_AGENT": "npm/10.0.0",
+                "NODE_CUSTOM_URL": tok_url,
+                "PNPM_REGISTRY": colon_tok_url,
+            }
+        )
+        self.assertNotIn("NPM_CONFIG_REGISTRY", env_a)
+        self.assertNotIn("NODE_CUSTOM_URL", env_a)
+        self.assertNotIn("PNPM_REGISTRY", env_a)
+        self.assertEqual(env_a.get("NPM_CONFIG_USER_AGENT"), "npm/10.0.0")
+
+        env_clean = bridge_server.build_sanitized_env(
+            {
+                "NPM_CONFIG_REGISTRY": "https://registry.npmjs.org/",
+                "NPM_CONFIG_SCOPED": "https://registry.npmjs.org/@scope/pkg",
+            }
+        )
+        self.assertEqual(env_clean.get("NPM_CONFIG_REGISTRY"), "https://registry.npmjs.org/")
+        self.assertEqual(env_clean.get("NPM_CONFIG_SCOPED"), "https://registry.npmjs.org/@scope/pkg")
+
+        # AST gate: 0 third-party dependencies & len(bridge_server.TOOLS) == 8
+        import ast as _ast
+
+        self.assertEqual(len(bridge_server.TOOLS), 8)
+        local_mods = {"bridge_server", "cdp_driver", "web_worker", "service_keeper"}
+        allowed_roots = set(sys.stdlib_module_names) | local_mods
+        for py_file in sorted(TOOL_DIR.glob("*.py")):
+            tree = _ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in _ast.walk(tree):
+                if isinstance(node, _ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".", 1)[0]
+                        self.assertIn(top, allowed_roots, f"Non-stdlib import {top!r} in {py_file.name}")
+                elif isinstance(node, _ast.ImportFrom) and node.level == 0 and node.module:
+                    top = node.module.split(".", 1)[0]
+                    self.assertIn(top, allowed_roots, f"Non-stdlib from-import {top!r} in {py_file.name}")
+
+
+class Stage1R2TargetedFixTests(unittest.TestCase):
+    """feature-branch push & verify Astra R2 targeted 4-fix regression tests."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.base = Path(self._tmp.name)
+        self.state_dir = self.base / "state"
+        self.work_dir = self.base / "repo"
+        self.remote_dir = self.base / "remote.git"
+        self.work_dir.mkdir(parents=True)
+        self.cfg_path = self.base / "config.json"
+        self.cfg_data = {
+            "local_host": "127.0.0.1",
+            "local_port": 18792,
+            "secret_path": VALID_TEST_SECRET,
+            "public_url": f"https://example.invalid{VALID_TEST_SECRET}",
+            "state_dir": str(self.state_dir),
+            "default_backend": "bridge",
+            "default_model": "neon",
+            "accounts": [1, 2],
+        }
+        self.cfg_path.write_text(json.dumps(self.cfg_data), encoding="utf-8")
+        self.cfg = bridge_server.load_config(self.cfg_path)
+        self.service = bridge_server.BridgeService(self.state_dir, secret_path=VALID_TEST_SECRET)
+
+        self.git_env = dict(
+            bridge_server.build_sanitized_env(),
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_AUTHOR_NAME="Tester",
+            GIT_COMMITTER_NAME="Tester",
+            GIT_AUTHOR_EMAIL="tester@example.invalid",
+            GIT_COMMITTER_EMAIL="tester@example.invalid",
+        )
+        subprocess.run(
+            ["git", "init", "--bare", str(self.remote_dir)],
+            env=self.git_env,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "init", "-b", "main"],
+            cwd=str(self.work_dir),
+            env=self.git_env,
+            check=True,
+            capture_output=True,
+        )
+        self._git("config", "user.name", "Tester")
+        self._git("config", "user.email", "tester@example.invalid")
+        self._git("remote", "add", "origin", str(self.remote_dir))
+        (self.work_dir / "README.md").write_text("# Test Repo\n", encoding="utf-8", newline="\n")
+        self._git("add", "README.md")
+        self._git("commit", "-m", "init main")
+        self._git("push", "-u", "origin", "main")
+        self._git("symbolic-ref", "HEAD", "refs/heads/main", cwd=self.remote_dir)
+
+    def tearDown(self) -> None:
+        self.service.shutdown()
+        self._tmp.cleanup()
+
+    def _git(self, *args: str, cwd: Path | None = None) -> str:
+        res = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd or self.work_dir),
+            env=self.git_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        return (res.stdout or "").strip()
+
+    def test_r2_fix1_fingerprint_skips_sensitive_and_hardlink_without_reading_bytes(self) -> None:
+        ssh_dir = self.work_dir / ".ssh"
+        ssh_dir.mkdir()
+        ssh_key = ssh_dir / "id_rsa"
+        ssh_key.write_text("PRIVATE-KEY-DO-NOT-READ\n", encoding="utf-8")
+
+        normal_file = self.work_dir / "normal_dirty.txt"
+        normal_file.write_text("normal content\n", encoding="utf-8")
+
+        outside_secret = self.base / "outside_secret.txt"
+        outside_secret.write_text("OUTSIDE-SECRET-DO-NOT-READ\n", encoding="utf-8")
+        hardlink_file = self.work_dir / "linked_secret.txt"
+        os.link(str(outside_secret), str(hardlink_file))
+
+        read_targets: list[Path] = []
+        orig_read_bytes = Path.read_bytes
+
+        def _spy_read_bytes(p: Path) -> bytes:
+            read_targets.append(p.resolve())
+            return orig_read_bytes(p)
+
+        with unittest.mock.patch.object(Path, "read_bytes", autospec=True, side_effect=_spy_read_bytes):
+            snap = bridge_server.inspect_git_worktree_dirty_full(self.work_dir)
+
+        self.assertIsNotNone(snap)
+        dirty_files, fps = snap  # type: ignore[misc]
+        self.assertIn("normal_dirty.txt", dirty_files)
+        self.assertIn(".ssh/id_rsa", dirty_files)
+        self.assertIn("linked_secret.txt", dirty_files)
+
+        # Normal file hashed via read_bytes; sensitive & hard-linked files MUST NOT be read
+        self.assertIn(normal_file.resolve(), read_targets)
+        self.assertNotIn(ssh_key.resolve(), read_targets)
+        self.assertNotIn(hardlink_file.resolve(), read_targets)
+        self.assertNotIn(outside_secret.resolve(), read_targets)
+
+        self.assertIn(":sha256:", fps["normal_dirty.txt"])
+        self.assertIn(":skipped_sensitive_or_link:", fps[".ssh/id_rsa"])
+        self.assertIn(":skipped_sensitive_or_link:", fps["linked_secret.txt"])
+
+        # Modifying sensitive file size/mtime is still detected as dirty without reading bytes
+        job_snap = {
+            "baseline_dirty_files": list(dirty_files),
+            "baseline_dirty_fingerprints": dict(fps),
+            "baseline_head_sha": bridge_server.inspect_git_worktree_head_sha(self.work_dir),
+        }
+        ssh_key.write_text("PRIVATE-KEY-MODIFIED-LONGER-CONTENT\n", encoding="utf-8")
+        read_targets.clear()
+        with unittest.mock.patch.object(Path, "read_bytes", autospec=True, side_effect=_spy_read_bytes):
+            report = bridge_server.compute_verify_dirty_report(self.work_dir, job_snap)
+        self.assertIsNotNone(report)
+        self.assertFalse(report["verify_clean"])  # type: ignore[index]
+        self.assertIn(".ssh/id_rsa", report["newly_dirty_files"])  # type: ignore[index]
+        self.assertNotIn(ssh_key.resolve(), read_targets)
+
+    def test_r2_fix2_git_status_or_head_error_never_reports_verify_clean(self) -> None:
+        head_sha = bridge_server.inspect_git_worktree_head_sha(self.work_dir)
+
+        # Case A: Both baseline and post-submit git status fail with identical error sentinel
+        job_both_err = {
+            "baseline_dirty_files": ["<git_status_error>"],
+            "baseline_dirty_fingerprints": {"<git_status_error>": "error"},
+            "baseline_head_sha": head_sha,
+        }
+        with unittest.mock.patch.object(
+            bridge_server,
+            "inspect_git_worktree_dirty_full",
+            return_value=(["<git_status_error>"], {"<git_status_error>": "error"}),
+        ):
+            rep_both = bridge_server.compute_verify_dirty_report(self.work_dir, job_both_err)
+        self.assertIsNotNone(rep_both)
+        self.assertFalse(rep_both["verify_clean"])  # type: ignore[index]
+        self.assertIn("<git_status_error>", rep_both["newly_dirty_files"])  # type: ignore[index]
+
+        # Case B: Baseline failed, post-submit succeeds cleanly -> still verify_clean=False
+        rep_base_err = bridge_server.compute_verify_dirty_report(self.work_dir, job_both_err)
+        self.assertIsNotNone(rep_base_err)
+        self.assertFalse(rep_base_err["verify_clean"])  # type: ignore[index]
+        self.assertIn("<git_status_error>", rep_base_err["newly_dirty_files"])  # type: ignore[index]
+
+        # Case C: Baseline clean, post-submit fails with non-zero rc -> verify_clean=False
+        job_clean_base = {
+            "baseline_dirty_files": [],
+            "baseline_dirty_fingerprints": {},
+            "baseline_head_sha": head_sha,
+        }
+        with unittest.mock.patch.object(
+            bridge_server,
+            "inspect_git_worktree_dirty_full",
+            return_value=(["<git_status_error>"], {"<git_status_error>": "rc=128"}),
+        ):
+            rep_post_err = bridge_server.compute_verify_dirty_report(self.work_dir, job_clean_base)
+        self.assertIsNotNone(rep_post_err)
+        self.assertFalse(rep_post_err["verify_clean"])  # type: ignore[index]
+        self.assertIn("<git_status_error>", rep_post_err["newly_dirty_files"])  # type: ignore[index]
+
+        # Case D: Both baseline and post-submit HEAD inspection fail -> verify_clean=False
+        job_head_err = {
+            "baseline_dirty_files": [],
+            "baseline_dirty_fingerprints": {},
+            "baseline_head_sha": "<head_error>",
+        }
+        with unittest.mock.patch.object(
+            bridge_server,
+            "inspect_git_worktree_head_sha",
+            return_value="<head_error>",
+        ):
+            rep_head_err = bridge_server.compute_verify_dirty_report(self.work_dir, job_head_err)
+        self.assertIsNotNone(rep_head_err)
+        self.assertFalse(rep_head_err["verify_clean"])  # type: ignore[index]
+        self.assertIn("<head_error>", rep_head_err["newly_dirty_files"])  # type: ignore[index]
+
+    def test_r2_fix3_windows_if_and_for_prefixes_enforced_for_push_and_verify(self) -> None:
+        self._git("checkout", "-b", "feat/r2-win-prefix")
+        push_job = {
+            "job_id": "r2_win_push",
+            "mode": "coding",
+            "readonly": False,
+            "allow_commands": True,
+            "allow_git_push": True,
+            "root_dir": str(self.work_dir),
+        }
+        verify_job = {
+            "job_id": "r2_win_verify",
+            "mode": "verify",
+            "readonly": False,
+            "allow_commands": True,
+            "allow_git_push": False,
+            "root_dir": str(self.work_dir),
+        }
+
+        # 1. Protected push behind Windows IF / FOR / ELSE / @ prefixes MUST be blocked
+        for blocked_push in (
+            "IF EXIST README.md git push origin main",
+            "@IF EXIST README.md git push origin main",
+            "@ IF EXIST README.md git push origin main",
+            "@ git push origin main",
+            "IF NOT EXIST missing.txt git push origin main",
+            'IF /I "a"=="a" git push origin main',
+            "IF DEFINED PATH git push origin main",
+            "IF NOT ERRORLEVEL 99 git push origin main",
+            "FOR %i IN (1) DO git push origin main",
+            "IF EXIST README.md (echo ok) ELSE git push origin main",
+            "IF weird_unrecognized_cond git push origin main",
+        ):
+            with self.assertRaises(
+                PermissionError, msg=f"Push guard must block: {blocked_push}"
+            ):
+                bridge_server.validate_command(blocked_push, push_job, root=self.work_dir)
+
+        # 2. Protected remote.<remote>.push mapping behind IF EXIST / @ IF EXIST MUST also be blocked
+        self._git("config", "remote.origin.push", "refs/heads/feat/r2-win-prefix:refs/heads/main")
+        try:
+            for mapped_cmd in (
+                "IF EXIST README.md git push origin feat/r2-win-prefix",
+                "@IF EXIST README.md git push origin feat/r2-win-prefix",
+                "@ IF EXIST README.md git push origin feat/r2-win-prefix",
+            ):
+                with self.assertRaises(PermissionError, msg=f"Mapped push must block: {mapped_cmd}"):
+                    bridge_server.validate_command(
+                        mapped_cmd,
+                        push_job,
+                        root=self.work_dir,
+                    )
+        finally:
+            self._git("config", "--unset-all", "remote.origin.push")
+
+        # 3. Non-protected feature branch push behind IF / @ IF / FOR MUST be allowed
+        for allowed_push in (
+            "IF EXIST README.md git push origin feat/r2-win-prefix",
+            "@IF EXIST README.md git push origin feat/r2-win-prefix",
+            "@ IF EXIST README.md git push origin feat/r2-win-prefix",
+            "FOR %i IN (1) DO git push origin feat/r2-win-prefix",
+        ):
+            self.assertIsNone(
+                bridge_server.validate_command(allowed_push, push_job, root=self.work_dir),
+                msg=f"Push guard must allow feature branch push: {allowed_push}",
+            )
+
+        # 4. Verify mode: mutating git/gh behind IF / @ IF / FOR / ELSE MUST be blocked
+        for blocked_verify in (
+            "IF EXIST README.md git add .",
+            "@IF EXIST README.md git add .",
+            "@ IF EXIST README.md git add .",
+            "@ git add .",
+            "IF NOT EXIST missing.txt git restore README.md",
+            "IF EXIST README.md gh pr create --fill",
+            "@IF EXIST README.md gh pr create --fill",
+            "@ IF EXIST README.md gh pr create --fill",
+            "@ gh pr create --fill",
+            'IF /I "a"=="a" gh pr merge 306',
+            "FOR %i IN (1) DO git add .",
+            "FOR %i IN (1) DO gh issue close 304",
+            "IF EXIST README.md (echo ok) ELSE git commit -m x",
+            "IF weird_unrecognized_cond git add .",
+        ):
+            with self.assertRaises(
+                PermissionError, msg=f"Verify guard must block: {blocked_verify}"
+            ):
+                bridge_server.validate_command(blocked_verify, verify_job, root=self.work_dir)
+
+        # 5. Verify mode: read-only git behind IF / @ IF / FOR MUST remain allowed
+        for allowed_verify in (
+            "IF EXIST README.md git --version",
+            "@IF EXIST README.md git --version",
+            "@ IF EXIST README.md git --version",
+            "IF EXIST README.md git status --short",
+            "FOR %i IN (1) DO git status --short",
+        ):
+            self.assertIsNone(
+                bridge_server.validate_command(allowed_verify, verify_job, root=self.work_dir),
+                msg=f"Verify guard must allow read-only cmd: {allowed_verify}",
+            )
+
+    def test_r2_fix4_push_default_nothing_allows_explicit_feature_branch_blocks_bare(self) -> None:
+        self._git("checkout", "-b", "feat/r2-push-nothing")
+        self._git("config", "push.default", "nothing")
+        push_job = {
+            "job_id": "r2_push_nothing",
+            "mode": "coding",
+            "readonly": False,
+            "allow_commands": True,
+            "allow_git_push": True,
+            "root_dir": str(self.work_dir),
+        }
+
+        # Bare pushes (omitting refspec) MUST still be blocked under push.default=nothing
+        for bare_cmd in ("git push", "git push origin"):
+            with self.assertRaises(
+                PermissionError, msg=f"Bare push must be blocked under push.default=nothing: {bare_cmd}"
+            ):
+                bridge_server.validate_command(bare_cmd, push_job, root=self.work_dir)
+
+        # Explicit non-protected feature branch pushes MUST be allowed under push.default=nothing
+        for explicit_ok in (
+            "git push origin feat/r2-push-nothing",
+            "git push -u origin feat/r2-push-nothing",
+            "git push origin HEAD",
+        ):
+            self.assertIsNone(
+                bridge_server.validate_command(explicit_ok, push_job, root=self.work_dir),
+                msg=f"Explicit feature push must be allowed under push.default=nothing: {explicit_ok}",
+            )
+
+        # Protected target & protected remote.<remote>.push MUST still be blocked
+        with self.assertRaises(PermissionError):
+            bridge_server.validate_command("git push origin main", push_job, root=self.work_dir)
+
+        self._git("config", "remote.origin.push", "refs/heads/feat/r2-push-nothing:refs/heads/main")
+        try:
+            with self.assertRaises(PermissionError):
+                bridge_server.validate_command(
+                    "git push origin feat/r2-push-nothing", push_job, root=self.work_dir
+                )
+        finally:
+            self._git("config", "--unset-all", "remote.origin.push")
+
+
 if __name__ == "__main__":
     unittest.main()

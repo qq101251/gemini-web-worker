@@ -40,7 +40,7 @@ import cdp_driver  # noqa: E402
 
 CHAT_URL_RE = re.compile(r"/app/[A-Za-z0-9]{8,}")
 REF_RE = re.compile(r"\[(?:[^\]]*?,\s*)?ref=(e\d+)\]")
-VALID_MODES = ("coding", "review", "content")
+VALID_MODES = ("coding", "review", "verify", "content")
 VALID_MODELS = ("neon", "carbon")
 VALID_BACKENDS = ("bridge", "dc")
 VALID_DRIVERS = cdp_driver.VALID_BROWSER_DRIVERS
@@ -835,7 +835,19 @@ def build_dispatch_prompt(
         if readonly:
             work_clause = (
                 "本单为只读模式（readonly=true），严禁修改工作区任何文件，仅可用 "
-                "list_files/read_files(items=...,line_numbers=true)/grep_files 及只读 git 查询（status/diff/log/show/rev-parse）；"
+                "list_files/read_files(items=...,line_numbers=true)/grep_files 及无 shell 只读 git/gh 查询"
+                "（git status/diff/log/show/rev-parse，gh pr view/diff/checks/list、gh issue view/list、gh run view/list）；"
+                "大型只读审计/多文件分析可原生开启单会话并行子代理分头调桥读取（仅主代理调用 submit_done），"
+            )
+            done_clause = (
+                f"完成后调用 submit_done(job_id=\"{job_id}\", attempt={attempt}, result={{...}}, summary_md=\"...\") 正式交卷。"
+            )
+        elif mode == "verify":
+            work_clause = (
+                "本单为验收模式（mode=verify），严禁调用 write_file/edit_file、写态 git/gh 命令或修改工作树任何文件"
+                "（submit_done 须待全部在途命令退出后执行，自动按基线对比 git status --porcelain 并记录 git_dirty、newly_dirty_files 与 verify_clean），"
+                "可用 list_files/read_files(items=...,line_numbers=true)/grep_files 读码，"
+                "并用 run_command（超 30s 命令用 background=true+wait_sec）运行单测、构建校验、只读分析脚本与只读 git/gh 查询；"
                 "大型只读审计/多文件分析可原生开启单会话并行子代理分头调桥读取（仅主代理调用 submit_done），"
             )
             done_clause = (
@@ -872,7 +884,7 @@ def build_dispatch_prompt(
     if backend == "dc":
         app_name = cfg.get("dc_app_name") or bridge_server.DEFAULT_DC_APP_NAME
         root_dir = str(job["root_dir"])
-        if readonly:
+        if readonly or mode == "verify":
             scope_clause = (
                 f"严格只读目录 `{root_dir}`（严禁修改或新增该目录内任何文件），"
             )
@@ -1664,7 +1676,7 @@ def resolve_default_timeout_sec(
 
     - neon (or unspecified): 900s (15 min)
     - carbon + coding: 3600s (60 min)
-    - carbon + review/content/other: 1800s (30 min)
+    - carbon + review/verify/content/other: 1800s (30 min)
     """
     norm_model = str(model or "neon").strip().lower()
     norm_mode = str(mode or "").strip().lower()
@@ -4332,7 +4344,7 @@ def wait_for_jobs(
     Timing semantics:
       - When `timeout_sec` is None (default for `run`, `batch`, and `wait` without `--timeout`),
         each job is timed independently from its own `dispatched_at + job["timeout_sec"]`
-        (falling back to model/mode default: neon=900s, carbon/review|content=1800s,
+        (falling back to model/mode default: neon=900s, carbon/review|verify|content=1800s,
         carbon/coding=3600s); `queued` jobs do not start ticking until dispatched (unless their
         dispatcher process has exited / orphaned).
       - When `timeout_sec` is explicitly > 0 (e.g., `wait --timeout <N>`), already-dispatched
@@ -5016,7 +5028,8 @@ def _summarize_job(
     done_file = done_file_for_job(job)
     summary_file = summary_file_for_job(job)
     done_on_disk = done_file.is_file()
-    verified = read_verified_done(job) is not None
+    verified_done_obj = read_verified_done(job)
+    verified = verified_done_obj is not None
     status = str(job.get("status") or "unknown")
     error_msg = job.get("error")
     done_valid: bool | None = True if verified else None
@@ -5078,6 +5091,7 @@ def _summarize_job(
         "backend": job.get("backend"),
         "browser_driver": job.get("browser_driver") or DEFAULT_DRIVER,
         "readonly": bool(job.get("readonly", False)),
+        "allow_git_push": bool(job.get("allow_git_push", False)),
         "account": job.get("account"),
         "root_dir": job.get("root_dir"),
         "output_dir": job.get("output_dir"),
@@ -5110,6 +5124,22 @@ def _summarize_job(
         summary["grace_reason"] = job.get("grace_reason")
     if job.get("deadline_probe_deferred_reason"):
         summary["deadline_probe_deferred_reason"] = job.get("deadline_probe_deferred_reason")
+    if "git_dirty" in job and isinstance(job["git_dirty"], bool):
+        summary["git_dirty"] = job["git_dirty"]
+        if isinstance(job.get("git_dirty_files"), list):
+            summary["git_dirty_files"] = list(job["git_dirty_files"])
+    elif isinstance(verified_done_obj, dict) and isinstance(verified_done_obj.get("git_dirty"), bool):
+        summary["git_dirty"] = verified_done_obj["git_dirty"]
+        if isinstance(verified_done_obj.get("git_dirty_files"), list):
+            summary["git_dirty_files"] = list(verified_done_obj["git_dirty_files"])
+    if "verify_clean" in job and isinstance(job["verify_clean"], bool):
+        summary["verify_clean"] = job["verify_clean"]
+        if isinstance(job.get("newly_dirty_files"), list):
+            summary["newly_dirty_files"] = list(job["newly_dirty_files"])
+    elif isinstance(verified_done_obj, dict) and isinstance(verified_done_obj.get("verify_clean"), bool):
+        summary["verify_clean"] = verified_done_obj["verify_clean"]
+        if isinstance(verified_done_obj.get("newly_dirty_files"), list):
+            summary["newly_dirty_files"] = list(verified_done_obj["newly_dirty_files"])
     return summary
 
 
@@ -5153,9 +5183,27 @@ def prepare_job_record(
         raise ValueError(f"Job {job_id}: task prompt is required")
 
     if "readonly" in spec and spec["readonly"] is not None:
-        readonly = bool(spec["readonly"])
+        if not isinstance(spec["readonly"], bool):
+            raise ValueError(
+                f"Job {job_id}: readonly must be a boolean (got {spec['readonly']!r})"
+            )
+        readonly = spec["readonly"]
     else:
         readonly = mode == "review"
+
+    raw_allow_push = spec.get("allow_git_push")
+    if raw_allow_push is None:
+        allow_git_push = mode == "coding" and not readonly
+    else:
+        if not isinstance(raw_allow_push, bool):
+            raise ValueError(
+                f"Job {job_id}: allow_git_push must be a boolean (got {raw_allow_push!r})"
+            )
+        if raw_allow_push and (readonly or mode == "verify"):
+            raise ValueError(
+                f"Job {job_id}: allow_git_push=true is forbidden when readonly=true or mode='verify'"
+            )
+        allow_git_push = raw_allow_push
 
     worktree_raw = spec.get("worktree") or spec.get("root_dir")
     if worktree_raw:
@@ -5180,8 +5228,8 @@ def prepare_job_record(
         else (state_dir / "outputs" / job_id).resolve()
     )
 
-    # Validate readonly output boundary BEFORE creating output_dir.
-    if readonly:
+    # Validate external output boundary BEFORE creating output_dir (readonly & verify modes).
+    if readonly or mode == "verify":
         bridge_server.validate_readonly_output_dir(root_dir, output_dir)
 
     # Refuse to dispatch into an output directory that already contains DONE.json.
@@ -5268,14 +5316,14 @@ def prepare_job_record(
     else:
         timeout_sec_val = resolve_default_timeout_sec(model, mode)
 
-    record = {
+    record: dict[str, Any] = {
         "job_id": job_id,
         "mode": mode,
         "model": model,
         "backend": backend,
         "browser_driver": browser_driver,
         "readonly": readonly,
-        "allow_git_push": bool(spec.get("allow_git_push", False)),
+        "allow_git_push": allow_git_push,
         "allow_commands": bool(spec.get("allow_commands", True)),
         "account": account,
         "root_dir": str(root_dir),
@@ -5292,6 +5340,16 @@ def prepare_job_record(
         "active_attempt": 0,
         "attempts": 0,
     }
+    if mode == "verify" and root_dir.is_dir():
+        base_snap = bridge_server.inspect_git_worktree_dirty_full(
+            root_dir, secret_path=str(cfg.get("secret_path") or "")
+        )
+        if base_snap is not None:
+            record["baseline_dirty_files"] = base_snap[0]
+            record["baseline_dirty_fingerprints"] = base_snap[1]
+            head_sha = bridge_server.inspect_git_worktree_head_sha(root_dir)
+            if head_sha is not None:
+                record["baseline_head_sha"] = head_sha
     owner_marker = claim_output_dir_exclusive(output_dir, job_id)
     try:
         bridge_server.create_job_record_exclusive(state_dir, record)
@@ -5902,7 +5960,7 @@ def _check_cdp_accounts(
             "ok": False,
             "latency_ms": int(probe.get("latency_ms") or 0),
         }
-        login_hint = f"python -B tools/web_worker.py login --account {acc}"
+        login_hint = f"python -B tools/gemini-web-worker/web_worker.py login --account {acc}"
 
         if entry["login_active"]:
             entry["login_state"] = "login_in_progress"
@@ -6124,7 +6182,7 @@ def _cmd_run(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         "backend": args.backend,
         "output_dir": args.output_dir,
         "attachments": list(args.attach or []),
-        "allow_git_push": bool(args.allow_git_push),
+        "allow_git_push": args.allow_git_push,
         "allow_commands": not bool(args.no_commands),
         "timeout_sec": args.timeout,
     }
@@ -6611,13 +6669,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--timeout",
         type=int,
         default=None,
-        help="Per-job timeout in seconds (default: neon=900, carbon/review|content=1800, carbon/coding=3600).",
+        help="Per-job timeout in seconds (default: neon=900, carbon/review|verify|content=1800, carbon/coding=3600).",
     )
     p_run.add_argument("--retries", type=int, default=DEFAULT_RETRIES)
     p_run.add_argument("--watchdog-sec", type=int, default=DEFAULT_WATCHDOG_SEC)
     p_run.add_argument("--no-rescue", action="store_true", help="Disable automatic hang/dialog rescue during wait.")
     p_run.add_argument("--job-id", default=None, help="Optional custom job_id.")
-    p_run.add_argument("--allow-git-push", action="store_true", help="Explicitly allow git push for this job.")
+    push_group = p_run.add_mutually_exclusive_group()
+    push_group.add_argument(
+        "--allow-git-push",
+        dest="allow_git_push",
+        action="store_true",
+        default=None,
+        help="Allow safe feature-branch git push (enabled by default for writable mode=coding).",
+    )
+    push_group.add_argument(
+        "--no-git-push",
+        dest="allow_git_push",
+        action="store_false",
+        help="Explicitly forbid git push for this job (even in mode=coding).",
+    )
     p_run.add_argument("--no-commands", action="store_true", help="Disable run_command entirely for this job.")
     p_run.add_argument("--json", action="store_true", help="Emit JSON output.")
 
