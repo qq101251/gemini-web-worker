@@ -589,8 +589,8 @@ class BridgeSecurityFencingAndReadonlyTests(unittest.TestCase):
             ".aws/credentials",
             ".gnupg/secring.gpg",
             "secrets/token.json",
-            "sub/.aws/credentials",
-            "sub/secrets/state.pem",
+            "BitwardenMcpDaemon/state.dpapi",
+            "sub/bitwardenmcpdaemon/a",
         ):
             with self.assertRaises(PermissionError, msg=f"Should block sensitive {sensitive}"):
                 bridge_server.resolve_safe_path(self.work_dir, sensitive)
@@ -2311,7 +2311,7 @@ class ServiceKeeperTests(unittest.TestCase):
             "config_exists": True,
             "local_host": "127.0.0.1",
             "local_port": 18791,
-            "remote_ssh_host": "your-ssh-host",
+            "remote_ssh_host": "tc",
             "remote_port": 18791,
             "secret_path": VALID_TEST_SECRET,
             "public_url": f"https://example.invalid{VALID_TEST_SECRET}",
@@ -2522,9 +2522,9 @@ class BridgeV2ResilienceSpeedTests(unittest.TestCase):
         fake_sk = "sk-proj-1234567890abcdefghijkLMNOPQR"
         fake_aws = "AKIA1234567890ABCDEF"
         fake_pem = (
-            "-----BEGIN " + "RSA PRIVATE KEY-----\n"
-            + "MIIEpAIBAAKCAQEA0123456789abcdef0123456789abcdef\n"
-            + "-----END " + "RSA PRIVATE KEY-----"
+            "-----BEGIN RSA PRIVATE KEY-----\n"  # gitleaks:allow
+            "MIIEpAIBAAKCAQEA0123456789abcdef0123456789abcdef\n"  # gitleaks:allow
+            "-----END RSA PRIVATE KEY-----"  # gitleaks:allow
         )
         sample = "\n".join(
             [
@@ -3954,7 +3954,7 @@ class WebWorkerV2RescueAndAttachmentsTests(unittest.TestCase):
 
 
 class R1BlindReviewRegressionTests(unittest.TestCase):
-    """Positive & negative regression suite covering bridge v2 security, attachments, and rescue."""
+    """Positive & negative regression suite covering PR #289 R1 B1-B10 and A1-A5."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
@@ -4533,15 +4533,12 @@ class R1BlindReviewRegressionTests(unittest.TestCase):
                 "sha256": sha256_hex,
             }
         )
-        s_api = "plain_api_" + "secret_987654"
-        s_qkey = "quoted_secret_" + "key_987654"
-        s_dqtok = "double_quoted_" + "token_987654"
         sample_kv = (
-            "API_" + "KEY=" + s_api + "\n"
-            + "SECRET_" + "KEY='" + s_qkey + "'\n"
-            + "TO" + "KEN=\"" + s_dqtok + "\"\n"
-            + "api_key = os.environ.get('API_KEY')\n"
-            + f"digest={sha256_hex}\n"
+            "API_KEY=plain_api_secret_987654\n"  # gitleaks:allow
+            "SECRET_KEY='quoted_secret_key_987654'\n"  # gitleaks:allow
+            "TOKEN=\"double_quoted_token_987654\"\n"
+            "api_key = os.environ.get('API_KEY')\n"
+            f"digest={sha256_hex}\n"
         )
         red_json = bridge_server.redact_output_secrets(sample_json)
         for leak in ("json_bearer_secret_987654", "json_cookie_secret_987654", "json_xapikey_secret_987654", "json_apikey_secret_987654"):
@@ -4549,7 +4546,7 @@ class R1BlindReviewRegressionTests(unittest.TestCase):
         self.assertIn(sha256_hex, red_json)
 
         red_kv = bridge_server.redact_output_secrets(sample_kv)
-        for leak in (s_api, s_qkey, s_dqtok):
+        for leak in ("plain_api_secret_987654", "quoted_secret_key_987654", "double_quoted_token_987654"):  # gitleaks:allow
             self.assertNotIn(leak, red_kv)
         self.assertIn("api_key = os.environ.get('API_KEY')", red_kv)
         self.assertIn(sha256_hex, red_kv)
@@ -4595,8 +4592,6 @@ class R1BlindReviewRegressionTests(unittest.TestCase):
 
         # claim_job MUST redact secrets inside task_prompt while keeping SHA-256!
         claim_jid = "r1_b5_claim_redact"
-        claim_secret = "prompt_secret_" + "val_987654"
-        claim_bearer = "prompt_bearer_" + "987654"
         self.service.register_job(
             {
                 "job_id": claim_jid,
@@ -4604,14 +4599,14 @@ class R1BlindReviewRegressionTests(unittest.TestCase):
                 "root_dir": str(self.work_dir),
                 "output_dir": str(self.base / "out_claim"),
                 "task_prompt": (
-                    f"Use API_{'KEY'}={claim_secret} and Authorization: Bearer {claim_bearer}; "
+                    f"Use API_KEY=prompt_secret_val_987654 and Authorization: Bearer prompt_bearer_987654; "  # gitleaks:allow
                     f"verify sha256={sha256_hex}"
                 ),
             }
         )
         claimed = json.loads(self.service.handle_tool("claim_job", {"job_id": claim_jid}))
-        self.assertNotIn(claim_secret, claimed["task_prompt"])
-        self.assertNotIn(claim_bearer, claimed["task_prompt"])
+        self.assertNotIn("prompt_secret_val_987654", claimed["task_prompt"])
+        self.assertNotIn("prompt_bearer_987654", claimed["task_prompt"])
         self.assertIn(sha256_hex, claimed["task_prompt"])
 
     # --- B6: Bounded background command memory buffer + immediate terminal release ---
@@ -5197,7 +5192,7 @@ class R1BlindReviewRegressionTests(unittest.TestCase):
 
 
 class R2FinalBoundaryRegressionTests(unittest.TestCase):
-    """Exact counterexample regression tests for rescue DOM boundaries, attachment mounts, and streaming redaction."""
+    """Exact counterexample regression tests for PR #289 R2 final 5 items (B1/B2/B4/B5/B6)."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
@@ -6062,7 +6057,7 @@ process.stdout.write(JSON.stringify({ result }));
 
 
 class HotfixConcurrencyAttachRegressionTests(unittest.TestCase):
-    """Regression suite for live-production concurrency, attachment, UI lock yield, merged DOM eval, model prefix, and Card B tool re-authorization hotfixes."""
+    """Regression suite for PR #291 5 live-production hotfixes (attach busy, backlog, lock yield, merged eval, model prefix)."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
@@ -6699,9 +6694,9 @@ process.stdout.write(JSON.stringify({ result }));
         self.assertTrue(w_res2["ok"])
         self.assertEqual(narrow_seen, [["hf3_wait_narrow"]])
 
-    # --- Fix 4: RESCUE_POLL_STATE_DOM_EXPR single-eval consolidation & 8.0s render timeout ---
+    # --- Fix 4: RESCUE_POLL_STATE_DOM_EXPR single-eval consolidation & 12.0s render timeout ---
     def test_hotfix4_merged_rescue_poll_state_eval_and_timeout(self) -> None:
-        self.assertEqual(web_worker.DEFAULT_RESCUE_RENDER_TIMEOUT_SEC, 8.0)
+        self.assertEqual(web_worker.DEFAULT_RESCUE_RENDER_TIMEOUT_SEC, 12.0)
         self.assertTrue(web_worker.PAGE_BODY_TEXT_DOM_EXPR)
         self.assertTrue(web_worker.PLATFORM_ERROR_DOM_EXPR)
         self.assertTrue(web_worker.GENERATING_STATE_DOM_EXPR)
@@ -6883,7 +6878,7 @@ process.stdout.write(JSON.stringify({ result }));
 
     # --- Fix 6: Card B bridge tool-permission re-auth ([始终允许]/[允许一次]) with strict connector + tool guards ---
     def test_hotfix6_tool_permission_card_always_allow_and_strict_guards(self) -> None:
-        # 6a. Exact live screenshot DOM inside model-response (sibling user-query mentions claim_job!) -> approves 始终允许!
+        # 6a. Exact 31 live screenshot DOM inside model-response (sibling user-query mentions claim_job!) -> approves 始终允许!
         dom_live_card_b = {
             "bodyChildren": [
                 {
@@ -8675,7 +8670,7 @@ process.stdout.write(JSON.stringify({ result }));
             lvl7_children.append(lvl6)
             return {"tag": "div", "className": "banner-top", "children": lvl7_children}
 
-        # Positive 1: Exact 8-layer live DOM -> passes both JS & Python!
+        # Positive 1: Exact 8-layer live DOM captured on kdd2c_iso_65510_w1 -> passes both JS & Python!
         dom_live_8 = {"bodyChildren": [_build_real_8_layer_card("Orca Local Worktree Bridge")]}
         res_pos = self._eval_dom_in_node(dom_live_8, web_worker.APPROVAL_CARD_DOM_EXPR)
         self.assertTrue(res_pos["card_found"], msg=f"8-layer live Card B must pass: {res_pos}")
@@ -11280,7 +11275,7 @@ class PerAccountCDPDriverTests(unittest.TestCase):
             web_worker.classify_gemini_login_state(
                 "https://gemini.google.com/app",
                 {"readyState": "complete", "hasSignInLink": False, "hasAccountMenu": False},
-                'button "Google 账号：Test User (test@example.invalid)" [ref=e1]',
+                'button "Google 账号：Test User (test@example.com)" [ref=e1]',
             ),
             (True, "logged_in"),
         )
@@ -12733,9 +12728,8 @@ class PerAccountCDPDriverTests(unittest.TestCase):
         self.assertEqual(doc_cdp["accounts"]["1"]["current_url"], "https://accounts.google.com/o/oauth2/<redacted>/auth")
 
 
-
 class WebWorkerGraceTimeoutAndPerJobTimingTests(unittest.TestCase):
-    """Offline tests for active-job grace, model/mode default timeouts, and per-job dispatched_at timing."""
+    """Offline tests for active-job grace, model/mode default timeouts, and per-job dispatched_at timing (#273)."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
@@ -13766,7 +13760,7 @@ class WebWorkerGraceTimeoutAndPerJobTimingTests(unittest.TestCase):
 
 
 class R1BlindReviewGraceTimeoutFixesTests(unittest.TestCase):
-    """Deterministic offline regression suite covering active-grace lock deferral, readonly dc probe, attempt-bound retry, and pid-aware queue guards."""
+    """Deterministic offline regression suite covering PR #302 R1 B1-B8 + Advisories."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
@@ -14678,7 +14672,7 @@ class R1BlindReviewGraceTimeoutFixesTests(unittest.TestCase):
                         "result": {
                             "result": json.dumps(
                                 {
-                                    "page_text": "Long enough rendered conversation output text for test.",
+                                    "page_text": f"job_id={j1['job_id'] if page == 'p_first' else j2['job_id']} rendered conversation output text for test.",
                                     "platform_err_text": err_txt,
                                     "dom_generating": False,
                                 }
@@ -14864,7 +14858,7 @@ class R1BlindReviewGraceTimeoutFixesTests(unittest.TestCase):
         self.assertEqual(web_worker.load_job_record(self.state_dir, "r2_b4_ctrl_direct")["status"], "timeout")
 
     def test_r2_b7_ownerless_legacy_queued_never_mutated_on_disk_and_exits_with_diagnostic(self) -> None:
-        # Part A (exact R2 counterexample: legacy dispatcher queuing 7 jobs x 101s):
+        # Part A (exact R2 counterexample: legacy 562c3178 dispatcher queuing 7 jobs x 101s):
         # At t+606s (> 600s), new `wait` scans tail job (no dispatcher_pid). It MUST NOT mutate
         # disk status to failed/timeout; live legacy dispatcher dispatches at t+707s and job completes done!
         j_tail = web_worker.prepare_job_record(
@@ -14971,7 +14965,7 @@ class R1BlindReviewGraceTimeoutFixesTests(unittest.TestCase):
 
 
 class Stage1FullUnlockPushAndVerifyTests(unittest.TestCase):
-    """Feature-branch git push guard, --mode verify, and readonly gh queries tests: feature-branch git push guard, --mode verify, and readonly gh queries."""
+    """Issue #304 Stage 1 tests: feature-branch git push guard, --mode verify, and readonly gh queries."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
@@ -15129,7 +15123,7 @@ class Stage1FullUnlockPushAndVerifyTests(unittest.TestCase):
             "git push origin",
             "git push -u origin",
             "git push origin HEAD",
-            'git commit -m "guard: block git push origin main" && git push -u origin feat/stage1-304 && gh pr create --title "feat: full-unlock" --body "block git push --force origin main"',
+            'git commit -m "guard: block git push origin main" && git push -u origin feat/stage1-304 && gh pr create --title "feat: #304" --body "block git push --force origin main"',
         ):
             self.assertIsNone(
                 bridge_server.validate_command(allowed_cmd, job, root=self.work_dir),
@@ -15396,8 +15390,8 @@ class Stage1FullUnlockPushAndVerifyTests(unittest.TestCase):
             "HOME": "/home/tester",
             "XDG_CONFIG_HOME": "/home/tester/.config",
             "PROGRAMDATA": "C:\\ProgramData",
-            "GH_TOKEN": "ghp_" + "1234567890abcdefghijklmnopqrstuv",
-            "GITHUB_TOKEN": "ghs_" + "1234567890abcdefghijklmnopqrstuv",
+            "GH_TOKEN": "ghp_1234567890abcdefghijklmnopqrstuv",  # gitleaks:allow
+            "GITHUB_TOKEN": "ghs_1234567890abcdefghijklmnopqrstuv",  # gitleaks:allow
             "GH_ENTERPRISE_TOKEN": "ghp_ent_secret_token_1234567890",
             "BITWARDEN_SESSION": "bw_secret",
             "SSH_AUTH_SOCK": "/tmp/ssh.sock",
@@ -15581,7 +15575,7 @@ class Stage1FullUnlockPushAndVerifyTests(unittest.TestCase):
                 "job_id": "review_gh_ro",
                 "mode": "review",
                 "worktree": str(self.work_dir),
-                "task": "Review PR full-unlock",
+                "task": "Review PR #304",
                 "account": 1,
             },
             self.cfg,
@@ -15693,7 +15687,7 @@ class Stage1FullUnlockPushAndVerifyTests(unittest.TestCase):
 
 
 class Stage1R1BlindReviewFixTests(unittest.TestCase):
-    """feature-branch push & verify Strict R1 blind-review regression tests (B1, B2, B3 + 2 Security Advisories)."""
+    """PR #306 Strict R1 blind-review regression tests (B1, B2, B3 + 2 Security Advisories)."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
@@ -16312,7 +16306,7 @@ class Stage1R1BlindReviewFixTests(unittest.TestCase):
 
 
 class Stage1R2TargetedFixTests(unittest.TestCase):
-    """feature-branch push & verify Astra R2 targeted 4-fix regression tests."""
+    """PR #306 Astra R2 targeted 4-fix regression tests."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
@@ -16639,6 +16633,1155 @@ class Stage1R2TargetedFixTests(unittest.TestCase):
                 )
         finally:
             self._git("config", "--unset-all", "remote.origin.push")
+
+
+from unittest import mock as _gww_mock
+
+
+class OrcaNotifyAndTaskRetryTests(unittest.TestCase):
+    """Regression tests for optional Orca terminal notifications and missing-Tasks-button tab retry."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state_dir = self.root / "state"
+        self.work_dir = self.root / "worktree"
+        self.out_root = self.root / "outputs"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.out_root.mkdir(parents=True, exist_ok=True)
+        (self.work_dir / "README.md").write_text("# demo\n", encoding="utf-8")
+        self.secret_path = "/mcp/super_secret_token_9876543210abcdef"
+        self.cfg: dict[str, Any] = {
+            "state_dir": str(self.state_dir),
+            "default_backend": "bridge",
+            "default_model": "neon",
+            "browser_driver": "orca",
+            "accounts": [1, 2],
+            "secret_path": self.secret_path,
+        }
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _make_bridge_service(self) -> bridge_server.BridgeService:
+        return bridge_server.BridgeService(
+            state_dir=self.state_dir,
+            secret_path=self.secret_path,
+        )
+
+    def test_default_silent_submit_done_zero_notify_and_no_batches_dir(self) -> None:
+        out_dir = self.out_root / "job_silent"
+        job = web_worker.prepare_job_record(
+            {
+                "job_id": "job_silent_1",
+                "mode": "coding",
+                "worktree": str(self.work_dir),
+                "output_dir": str(out_dir),
+                "task": "silent test",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        job["status"] = "running"
+        job["attempt"] = 1
+        job["active_attempt"] = 1
+        job["dispatched_at"] = round(time.time() - 5.0, 3)
+        web_worker.save_job_record(self.state_dir, job)
+
+        svc = self._make_bridge_service()
+        with _gww_mock.patch.object(bridge_server.subprocess, "run") as mock_run:
+            raw_res = svc.handle_tool(
+                "submit_done",
+                {
+                    "job_id": "job_silent_1",
+                    "attempt": 1,
+                    "result": {"summary": "ok"},
+                    "summary_md": "# Done\n",
+                },
+            )
+            res = json.loads(raw_res)
+            self.assertTrue(res["ok"])
+            mock_run.assert_not_called()
+
+        self.assertFalse((self.state_dir / "batches").exists())
+        notified = bridge_server.notify_orca_job_terminal(self.state_dir, "job_silent_1")
+        self.assertEqual(notified, {"notified": False, "reason": "not_configured"})
+
+    def test_single_job_notify_orca_via_submit_done_env_strip_redaction_and_idempotency(self) -> None:
+        out_dir = self.out_root / "job_single_notify"
+        env_patch = {
+            "ORCA_AGENT_SESSION_ID": "orca_session_id:sess_abc-123.45",
+            "ORCA_CLI_COMMAND": "/mock/orca-bin",
+            "orca_lower_var": "should_be_stripped",
+            "KEEP_BENIGN_VAR": "preserved_value",
+        }
+        with _gww_mock.patch.dict(os.environ, env_patch, clear=False):
+            notify_target = web_worker.resolve_orca_notify_target(notify_orca=True)
+            self.assertIsNotNone(notify_target)
+            assert notify_target is not None
+            self.assertEqual(notify_target["session_id"], "sess_abc-123.45")
+
+            job = web_worker.prepare_job_record(
+                {
+                    "job_id": "job_single_notify_1",
+                    "mode": "coding",
+                    "model": "carbon",
+                    "worktree": str(self.work_dir),
+                    "output_dir": str(out_dir),
+                    "task": "notify single test",
+                    "account": 2,
+                },
+                self.cfg,
+                notify_orca=notify_target,
+            )
+            job["notify_orca"]["orca_cli"] = "/mock/orca-bin"
+            job["status"] = "running"
+            job["attempt"] = 1
+            job["active_attempt"] = 1
+            job["dispatched_at"] = round(time.time() - 12.0, 3)
+            web_worker.save_job_record(self.state_dir, job)
+
+            captured: list[tuple[list[str], dict[str, Any]]] = []
+            called_ev = threading.Event()
+
+            def _fake_subprocess_run(cmd: list[str], **kwargs: Any) -> Any:
+                captured.append((list(cmd), dict(kwargs)))
+                called_ev.set()
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"ok":true}', stderr="")
+
+            svc = self._make_bridge_service()
+            with _gww_mock.patch.object(
+                bridge_server.os.path,
+                "isfile",
+                side_effect=lambda p: str(p) == "/mock/orca-bin" or os.path.exists(p),
+            ), _gww_mock.patch.object(bridge_server.subprocess, "run", side_effect=_fake_subprocess_run):
+                raw_res = svc.handle_tool(
+                    "submit_done",
+                    {
+                        "job_id": "job_single_notify_1",
+                        "attempt": 1,
+                        "result": {"ok": True},
+                        "summary_md": f"Report with secret {self.secret_path}\n",
+                    },
+                )
+                res = json.loads(raw_res)
+                self.assertTrue(res["ok"])
+                self.assertTrue(called_ev.wait(timeout=5.0), "Async Orca notification thread did not fire")
+
+        self.assertEqual(len(captured), 1)
+        cmd, kwargs = captured[0]
+        self.assertEqual(cmd[0], "/mock/orca-bin")
+        self.assertEqual(cmd[1:3], ["orchestration", "send"])
+        self.assertEqual(cmd[cmd.index("--to") + 1], "orca_session_id:sess_abc-123.45")
+        self.assertEqual(cmd[cmd.index("--from") + 1], "orca:gemini-web-worker:job_single_notify_1")
+        self.assertEqual(cmd[cmd.index("--type") + 1], "handoff")
+        self.assertIn("--json", cmd)
+        body = cmd[cmd.index("--body") + 1]
+        self.assertIn("job_single_notify_1", body)
+        self.assertIn("SUMMARY.md", body)
+        self.assertIn("DONE.json", body)
+        self.assertIn("无需 orchestration reply", body)
+        self.assertNotIn(self.secret_path, body)
+
+        sent_env = kwargs["env"]
+        for k in sent_env:
+            self.assertFalse(k.upper().startswith("ORCA_"), f"ORCA_* env leaked: {k}")
+        self.assertEqual(sent_env.get("KEEP_BENIGN_VAR"), "preserved_value")
+        self.assertEqual(kwargs.get("timeout"), 15)
+
+        # Idempotent: calling notify_orca_job_terminal again must NOT re-send
+        stub_calls: list[list[str]] = []
+        second = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            "job_single_notify_1",
+            runner=lambda c, **kw: stub_calls.append(c) or {"ok": True},
+        )
+        self.assertEqual(second["notified"], False)
+        self.assertEqual(second["reason"], "already_sent")
+        self.assertEqual(len(stub_calls), 0)
+
+        # Verify secret redaction in single-job error body as well
+        err_job = web_worker.prepare_job_record(
+            {
+                "job_id": "job_single_err_redact",
+                "mode": "coding",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / "job_single_err_redact"),
+                "task": "redact err",
+                "account": 1,
+            },
+            self.cfg,
+            notify_orca={"session_id": "sess_abc-123.45", "orca_cli": "/mock/orca-bin"},
+        )
+        err_job["status"] = "failed"
+        err_job["error"] = (
+            f"failed at {self.secret_path} Authorization: Bearer supersecret_token_999999 "
+            "sk-proj-abcdefghijklmnopqrstuvwxyz1234"
+        )
+        web_worker.save_job_record(self.state_dir, err_job)
+        redacted_cmds: list[list[str]] = []
+        r_err = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            "job_single_err_redact",
+            runner=lambda c, **kw: redacted_cmds.append(c) or {"ok": True},
+            secret_path=self.secret_path,
+        )
+        self.assertTrue(r_err["notified"])
+        err_body = redacted_cmds[0][redacted_cmds[0].index("--body") + 1]
+        self.assertNotIn(self.secret_path, err_body)
+        self.assertNotIn("supersecret_token_999999", err_body)
+        self.assertNotIn("sk-proj-abcdefghijklmnopqrstuvwxyz1234", err_body)
+
+    def test_batch_notify_orca_partial_failure_single_aggregate_and_concurrent_dedup(self) -> None:
+        items = [
+            {
+                "job_id": f"batch_j_{i}",
+                "mode": "coding",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / f"batch_j_{i}"),
+                "task": f"batch item {i}",
+                "account": 1 if i != 2 else 2,
+            }
+            for i in (1, 2, 3)
+        ]
+
+        # Stub dispatch_jobs so jobs stay in running state after batch manifest creation
+        def _stub_dispatch(records: list[dict[str, Any]], cfg: dict[str, Any], **kwargs: Any) -> list[dict[str, Any]]:
+            out = []
+            for rec in records:
+                rec["status"] = "running"
+                rec["attempt"] = 1
+                rec["active_attempt"] = 1
+                rec["attempts"] = 1
+                rec["chat_url"] = f"https://gemini.google.com/u/1/app/chat_{rec['job_id']}"
+                rec["dispatched_at"] = round(time.time(), 3)
+                web_worker.save_job_record(self.state_dir, rec)
+                out.append(rec)
+            return out
+
+        with _gww_mock.patch.object(web_worker, "dispatch_jobs", side_effect=_stub_dispatch):
+            res = web_worker.execute_batch_items(
+                items,
+                self.cfg,
+                async_mode=True,
+                notify_session="orca_session_id:batch_sess_01",
+            )
+        self.assertTrue(res["ok"])
+
+        j1 = web_worker.load_job_record(self.state_dir, "batch_j_1")
+        j2 = web_worker.load_job_record(self.state_dir, "batch_j_2")
+        j3 = web_worker.load_job_record(self.state_dir, "batch_j_3")
+        batch_id = j1.get("notify_batch_id")
+        self.assertTrue(batch_id and batch_id.startswith("gww_batch_"))
+        self.assertEqual(j2.get("notify_batch_id"), batch_id)
+        self.assertEqual(j3.get("notify_batch_id"), batch_id)
+        # Batch jobs must NOT carry single-job notify_orca
+        for rec in (j1, j2, j3):
+            self.assertNotIn("notify_orca", rec)
+
+        # Ensure batch manifest has a stub orca_cli for runner verification
+        bpath = bridge_server.batch_file_path(self.state_dir, batch_id)
+        brec = json.loads(bpath.read_text(encoding="utf-8"))
+        brec["orca_cli"] = "/mock/orca-batch"
+        bridge_server.atomic_write_json(bpath, brec)
+
+        sent_cmds: list[list[str]] = []
+        sent_lock = threading.Lock()
+
+        def _stub_runner(cmd: list[str], **kwargs: Any) -> dict[str, Any]:
+            with sent_lock:
+                sent_cmds.append(list(cmd))
+            return {"ok": True}
+
+        # Job 1 done -> batch incomplete (2 pending)
+        j1["status"] = "done"
+        j1["done_sec"] = 10.5
+        web_worker.save_job_record(self.state_dir, j1)
+        r1 = bridge_server.notify_orca_job_terminal(self.state_dir, "batch_j_1", runner=_stub_runner)
+        self.assertEqual(r1["notified"], False)
+        self.assertEqual(r1["reason"], "batch_incomplete")
+        self.assertEqual(r1["pending_count"], 2)
+        self.assertEqual(len(sent_cmds), 0)
+
+        # Job 2 failed -> batch still incomplete (1 pending)
+        j2["status"] = "failed"
+        j2["error"] = "simulated dispatch error"
+        web_worker.save_job_record(self.state_dir, j2)
+        r2 = bridge_server.notify_orca_job_terminal(self.state_dir, "batch_j_2", runner=_stub_runner)
+        self.assertEqual(r2["notified"], False)
+        self.assertEqual(r2["reason"], "batch_incomplete")
+        self.assertEqual(r2["pending_count"], 1)
+        self.assertEqual(len(sent_cmds), 0)
+
+        # Job 3 done -> race 6 concurrent threads calling notify_orca_job_terminal; must send STRICTLY ONCE!
+        j3["status"] = "done"
+        j3["done_sec"] = 22.0
+        web_worker.save_job_record(self.state_dir, j3)
+
+        barrier = threading.Barrier(6)
+        results: list[dict[str, Any]] = []
+        res_lock = threading.Lock()
+
+        def _worker(jid_arg: str) -> None:
+            barrier.wait()
+            r = bridge_server.notify_orca_job_terminal(
+                self.state_dir, jid_arg, runner=_stub_runner
+            )
+            with res_lock:
+                results.append(r)
+
+        threads = [
+            threading.Thread(target=_worker, args=(f"batch_j_{(i % 3) + 1}",))
+            for i in range(6)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+
+        self.assertEqual(len(sent_cmds), 1, f"Expected strictly 1 aggregate send, got {len(sent_cmds)}")
+        self.assertEqual(sum(1 for r in results if r.get("notified") is True), 1)
+        self.assertEqual(sum(1 for r in results if r.get("reason") == "already_sent"), 5)
+
+        cmd = sent_cmds[0]
+        self.assertEqual(cmd[cmd.index("--to") + 1], "orca_session_id:batch_sess_01")
+        self.assertEqual(cmd[cmd.index("--from") + 1], f"orca:gemini-web-worker:{batch_id}")
+        self.assertEqual(cmd[cmd.index("--type") + 1], "handoff")
+        body = cmd[cmd.index("--body") + 1]
+        self.assertIn("total: 3 | done: 2 | failed: 1 | timeout: 0", body)
+        for jid in ("batch_j_1", "batch_j_2", "batch_j_3"):
+            self.assertIn(jid, body)
+        self.assertIn("SUMMARY.md", body)
+        self.assertIn("无需 orchestration reply", body)
+
+    def test_notify_failure_or_missing_orca_cli_never_breaks_submit_done(self) -> None:
+        # Case 1: orca CLI not found
+        out1 = self.out_root / "job_no_orca"
+        j1 = web_worker.prepare_job_record(
+            {
+                "job_id": "job_no_orca_1",
+                "mode": "coding",
+                "worktree": str(self.work_dir),
+                "output_dir": str(out1),
+                "task": "no orca cli",
+                "account": 1,
+            },
+            self.cfg,
+            notify_orca={"session_id": "sess_fail_1", "orca_cli": None},
+        )
+        j1["status"] = "running"
+        j1["attempt"] = 1
+        j1["active_attempt"] = 1
+        web_worker.save_job_record(self.state_dir, j1)
+
+        svc = self._make_bridge_service()
+        clean_env = {k: v for k, v in os.environ.items() if k.upper() != "ORCA_CLI_COMMAND"}
+        with _gww_mock.patch.dict(os.environ, clean_env, clear=True), _gww_mock.patch.object(
+            bridge_server.shutil, "which", return_value=None
+        ):
+            raw_res = svc.handle_tool(
+                "submit_done",
+                {
+                    "job_id": "job_no_orca_1",
+                    "attempt": 1,
+                    "result": {"ok": True},
+                    "summary_md": "# Still Done\n",
+                },
+            )
+            res = json.loads(raw_res)
+            self.assertTrue(res["ok"])
+            self.assertTrue((out1 / "DONE.json").is_file())
+            self.assertTrue((out1 / "SUMMARY.md").is_file())
+
+        # Case 2: subprocess raises / exits non-zero
+        out2 = self.out_root / "job_send_crash"
+        j2 = web_worker.prepare_job_record(
+            {
+                "job_id": "job_send_crash_2",
+                "mode": "coding",
+                "worktree": str(self.work_dir),
+                "output_dir": str(out2),
+                "task": "send crash",
+                "account": 1,
+            },
+            self.cfg,
+            notify_orca={"session_id": "sess_fail_2", "orca_cli": "/mock/orca-crash"},
+        )
+        j2["status"] = "running"
+        j2["attempt"] = 1
+        j2["active_attempt"] = 1
+        web_worker.save_job_record(self.state_dir, j2)
+
+        def _crash_runner(cmd: list[str], **kwargs: Any) -> Any:
+            raise RuntimeError(f"boom {self.secret_path}")
+
+        r_fail = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            "job_send_crash_2",
+            async_dispatch=False,
+            runner=_crash_runner,
+            secret_path=self.secret_path,
+        )
+        self.assertEqual(r_fail["notified"], False)
+        self.assertEqual(r_fail["reason"], "not_terminal")
+
+        with _gww_mock.patch.object(
+            bridge_server.os.path,
+            "isfile",
+            side_effect=lambda p: str(p) == "/mock/orca-crash" or os.path.exists(p),
+        ), _gww_mock.patch.object(
+            bridge_server.subprocess, "run", side_effect=RuntimeError(f"boom {self.secret_path}")
+        ):
+            raw_res2 = svc.handle_tool(
+                "submit_done",
+                {
+                    "job_id": "job_send_crash_2",
+                    "attempt": 1,
+                    "result": {"ok": True},
+                    "summary_md": "# Crash Resilient\n",
+                },
+            )
+            res2 = json.loads(raw_res2)
+            self.assertTrue(res2["ok"])
+            self.assertTrue((out2 / "DONE.json").is_file())
+
+    def test_notify_orca_missing_or_invalid_session_fails_fast_before_dispatch(self) -> None:
+        clean_env = {k: v for k, v in os.environ.items() if k.upper() != "ORCA_AGENT_SESSION_ID"}
+        with _gww_mock.patch.dict(os.environ, clean_env, clear=True):
+            with self.assertRaises(ValueError):
+                web_worker.resolve_orca_notify_target(notify_orca=True)
+
+            parser = web_worker.build_arg_parser()
+            args_run = parser.parse_args(
+                [
+                    "run",
+                    "--worktree",
+                    str(self.work_dir),
+                    "--task",
+                    "hello",
+                    "--notify-orca",
+                ]
+            )
+            with self.assertRaises(ValueError):
+                web_worker._cmd_run(args_run, self.cfg)
+
+            with self.assertRaises(ValueError):
+                web_worker.execute_batch_items(
+                    [
+                        {
+                            "job_id": "should_not_exist",
+                            "mode": "coding",
+                            "worktree": str(self.work_dir),
+                            "output_dir": str(self.out_root / "should_not_exist"),
+                            "task": "hello",
+                        }
+                    ],
+                    self.cfg,
+                    notify_orca=True,
+                )
+            # Fail-fast: zero job files and zero batch files created
+            self.assertEqual(web_worker.load_all_jobs(self.state_dir), [])
+            self.assertFalse((self.state_dir / "batches").exists())
+
+        # Invalid session ID characters / path traversal / explicit empty --notify-session rejected
+        for bad_sid in ("", "   ", "a", "../evil", "sess with space", "bad/slash"):
+            with self.assertRaises(ValueError):
+                bridge_server.normalize_orca_session_id(bad_sid)
+        with self.assertRaises(ValueError):
+            web_worker.resolve_orca_notify_target(notify_orca=False, notify_session="")
+        with self.assertRaises(ValueError):
+            web_worker.resolve_orca_notify_target(notify_orca=False, notify_session="   ")
+
+    def test_fire_account_batch_missing_tasks_button_retries_once_and_fail_closes(self) -> None:
+        # Case A: First tab misses 任务/Tasks button, second tab succeeds -> 1 send, status=dispatched
+        job_ok = web_worker.prepare_job_record(
+            {
+                "job_id": "job_retry_ok",
+                "mode": "coding",
+                "model": "neon",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / "job_retry_ok"),
+                "task": "retry once ok",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        tab_counter = {"n": 0}
+        closed_pages: list[str] = []
+        created_pages: list[str] = []
+        send_clicks: list[str] = []
+        sleeps: list[float] = []
+        task_clicked_on: set[str] = set()
+
+        def _runner_retry_ok(args: list[str], stdin_text: str | None = None) -> dict[str, Any]:
+            verb = args[0]
+            page = args[args.index("--page") + 1] if "--page" in args else ""
+            if verb == "tab" and args[1] == "create":
+                tab_counter["n"] += 1
+                pid = f"page-{tab_counter['n']}"
+                created_pages.append(pid)
+                return {"ok": True, "result": {"browserPageId": pid}}
+            if verb == "tab" and args[1] == "close":
+                closed_pages.append(page)
+                return {"ok": True}
+            if verb == "snapshot":
+                if page == "page-1":
+                    # Missing 任务/Tasks button completely
+                    return {"ok": True, "text": 'textbox "为 Gemini 输入提示" [ref=e1]\n'}
+                if page in task_clicked_on:
+                    return {
+                        "ok": True,
+                        "text": (
+                            'button "取消选择 任务" [ref=e10]\n'
+                            'button "打开模式选择器，当前模式为 4 Neon" [ref=e20]\n'
+                            'textbox "为 Gemini 输入提示" [ref=e30]\n'
+                            'button "发送" [ref=e40]\n'
+                        ),
+                    }
+                return {
+                    "ok": True,
+                    "text": (
+                        'button "任务" [ref=e10]\n'
+                        'button "打开模式选择器，当前模式为 4 Neon" [ref=e20]\n'
+                        'textbox "为 Gemini 输入提示" [ref=e30]\n'
+                    ),
+                }
+            if verb == "eval":
+                expr = args[args.index("--expression") + 1]
+                if "location.href" in expr:
+                    return {
+                        "ok": True,
+                        "result": {"result": "https://gemini.google.com/u/1/app/abcdef123456"},
+                    }
+                return {"ok": True, "result": {"result": page in task_clicked_on}}
+            if verb == "click":
+                elem = args[args.index("--element") + 1]
+                if elem == "@e10":
+                    task_clicked_on.add(page)
+                elif elem == "@e40":
+                    send_clicks.append(page)
+                return {"ok": True}
+            if verb == "fill":
+                return {
+                    "ok": True,
+                    "result": {"effects": {"page": {"lines": ['button "发送" [ref=e40]']}}},
+                }
+            return {"ok": True}
+
+        res_ok = web_worker.fire_account_batch(
+            1,
+            [job_ok],
+            self.cfg,
+            runner=_runner_retry_ok,
+            sleep_fn=lambda s: sleeps.append(s),
+            isolate_errors=False,
+        )
+        self.assertEqual(len(res_ok), 1)
+        self.assertEqual(res_ok[0]["status"], "dispatched")
+        self.assertEqual(created_pages, ["page-1", "page-2"])
+        self.assertIn("page-1", closed_pages)
+        self.assertIn("page-2", closed_pages)
+        self.assertIn(1.0, sleeps)
+        self.assertEqual(send_clicks, ["page-2"])
+
+        # Case B: Both tabs miss 任务/Tasks button -> fail-closed after exactly 1 retry, 0 sends
+        job_fail = web_worker.prepare_job_record(
+            {
+                "job_id": "job_retry_fail",
+                "mode": "coding",
+                "model": "neon",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / "job_retry_fail"),
+                "task": "retry twice fail",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        fail_tabs: list[str] = []
+        fail_closed: list[str] = []
+        fail_fills: list[str] = []
+        fail_clicks: list[str] = []
+
+        def _runner_always_missing(args: list[str], stdin_text: str | None = None) -> dict[str, Any]:
+            verb = args[0]
+            page = args[args.index("--page") + 1] if "--page" in args else ""
+            if verb == "tab" and args[1] == "create":
+                pid = f"bad-page-{len(fail_tabs) + 1}"
+                fail_tabs.append(pid)
+                return {"ok": True, "result": {"browserPageId": pid}}
+            if verb == "tab" and args[1] == "close":
+                fail_closed.append(page)
+                return {"ok": True}
+            if verb == "snapshot":
+                return {"ok": True, "text": 'textbox "为 Gemini 输入提示" [ref=e1]\n'}
+            if verb == "eval":
+                return {"ok": True, "result": {"result": False}}
+            if verb == "fill":
+                fail_fills.append(page)
+            if verb == "click":
+                fail_clicks.append(page)
+            return {"ok": True}
+
+        with self.assertRaises(RuntimeError) as ctx:
+            web_worker.fire_account_batch(
+                1,
+                [job_fail],
+                self.cfg,
+                runner=_runner_always_missing,
+                sleep_fn=lambda _: None,
+                isolate_errors=False,
+            )
+        self.assertIn("missing 任务/Tasks button", str(ctx.exception))
+        self.assertEqual(fail_tabs, ["bad-page-1", "bad-page-2"])
+        self.assertEqual(fail_closed, ["bad-page-1", "bad-page-2"])
+        self.assertEqual(fail_fills, [])
+        self.assertEqual(fail_clicks, [])
+        failed_rec = web_worker.load_job_record(self.state_dir, "job_retry_fail")
+        self.assertEqual(failed_rec["status"], "failed")
+
+    def test_rescue_hydration_waits_past_sidebar_shell_text_for_delayed_card_b(self) -> None:
+        base_now = 61000.0
+        jid = "job_hydration_shell_1"
+        rec = web_worker.prepare_job_record(
+            {
+                "job_id": jid,
+                "mode": "coding",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / jid),
+                "task": "hydration shell regression",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        rec["status"] = "running"
+        rec["attempt"] = 1
+        rec["active_attempt"] = 1
+        rec["chat_url"] = f"https://gemini.google.com/u/1/app/{jid}"
+        rec["dispatched_at"] = base_now - 240.0
+        rec["last_bridge_call_at"] = base_now - 200.0
+        web_worker.save_job_record(self.state_dir, rec)
+
+        sidebar_shell_text = (
+            "发起新对话 探索 Gem 近期对话 历史记录 设置与帮助 升级至 Gemini Advanced "
+            "工作区扩展 快捷提示词 侧边栏导航菜单 账户切换 隐私权政策 服务条款 "
+            "这是一个超过一百五十字符的未水合首屏侧边栏壳文本占位内容用于模拟页面刚打开时对话正文尚未渲染完成的真实状态"
+        )
+        self.assertGreater(len(sidebar_shell_text.strip()), 120)
+
+        card_b_text = (
+            "Orca Local Worktree Bridge\n"
+            "要允许 Gemini 使用“run_command”吗？\n"
+            "不允许\n允许一次\n始终允许"
+        )
+        card_b_dom = {
+            "button_count": 1,
+            "ambiguous": False,
+            "card_found": True,
+            "card_kind": "tool_permission",
+            "card_text": card_b_text,
+            "button_selector": "[data-gww-approve-target='1']",
+        }
+
+        poll_count = 0
+        clicks: list[str] = []
+
+        def _runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            nonlocal poll_count
+            verb = args[0]
+            if verb == "tab" and args[1] == "create":
+                return {"ok": True, "result": {"browserPageId": "p_hyd_shell"}}
+            if verb == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if verb == "snapshot":
+                if clicks:
+                    return {"ok": True, "text": 'textbox "为 Gemini 输入提示" [ref=e40]'}
+                poll_count += 1
+                if poll_count < 4:
+                    return {"ok": True, "text": 'textbox "为 Gemini 输入提示" [ref=e40]'}
+                return {
+                    "ok": True,
+                    "text": (
+                        'textbox "为 Gemini 输入提示" [ref=e40]\n'
+                        '- button "不允许" [ref=e60]\n'
+                        '- button "允许一次" [ref=e61]\n'
+                        '- button "始终允许" [ref=e62]'
+                    ),
+                }
+            if verb == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": rec["chat_url"]}}
+                if "data-gww-approve-target" in expr:
+                    if clicks or poll_count < 4:
+                        return {
+                            "ok": True,
+                            "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})},
+                        }
+                    return {"ok": True, "result": {"result": json.dumps(card_b_dom)}}
+                if poll_count < 4:
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "page_text": sidebar_shell_text,
+                                    "platform_err_text": "",
+                                    "dom_generating": False,
+                                }
+                            )
+                        },
+                    }
+                return {
+                    "ok": True,
+                    "result": {
+                        "result": json.dumps(
+                            {
+                                "page_text": card_b_text,
+                                "platform_err_text": "",
+                                "dom_generating": False,
+                            }
+                        )
+                    },
+                }
+            if verb == "click":
+                clicks.append(args[args.index("--selector") + 1])
+                return {"ok": True, "result": {}}
+            return {"ok": True, "result": {}}
+
+        res = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=[jid],
+            idle_sec=90.0,
+            runner=_runner,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: base_now,
+        )
+        self.assertEqual(poll_count, 4, msg=f"Expected rescue to wait until poll 4, stopped at {poll_count}: {res}")
+        self.assertEqual(res["approved"], 1, msg=res)
+        self.assertEqual(res["actions"][0]["action"], "approved")
+        self.assertEqual(res["actions"][0]["card_kind"], "tool_permission")
+        self.assertEqual(res["actions"][0]["tool"], "run_command")
+        self.assertTrue(res["actions"][0]["dialog_cleared"])
+        self.assertEqual(clicks, ["[data-gww-approve-target='1']"])
+        updated = web_worker.load_job_record(self.state_dir, jid)
+        self.assertEqual(updated["last_rescue_reason"], "auto_approved_tool_permission:run_command")
+
+    def test_rescue_hydration_waits_past_skeleton_dom_generating_for_delayed_card_b(self) -> None:
+        base_now = 62000.0
+        jid = "job_hydration_skel_2"
+        rec = web_worker.prepare_job_record(
+            {
+                "job_id": jid,
+                "mode": "coding",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / jid),
+                "task": "hydration skeleton dom_generating regression",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        rec["status"] = "running"
+        rec["attempt"] = 1
+        rec["active_attempt"] = 1
+        rec["chat_url"] = f"https://gemini.google.com/u/1/app/{jid}"
+        rec["dispatched_at"] = base_now - 240.0
+        rec["last_bridge_call_at"] = base_now - 200.0
+        web_worker.save_job_record(self.state_dir, rec)
+
+        card_b_text = (
+            "Orca Local Worktree Bridge\n"
+            "要允许 Gemini 使用“run_command”吗？\n"
+            "不允许\n允许一次\n始终允许"
+        )
+        card_b_dom = {
+            "button_count": 1,
+            "ambiguous": False,
+            "card_found": True,
+            "card_kind": "tool_permission",
+            "card_text": card_b_text,
+            "button_selector": "[data-gww-approve-target='1']",
+        }
+
+        poll_count = 0
+        clicks: list[str] = []
+
+        def _runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            nonlocal poll_count
+            verb = args[0]
+            if verb == "tab" and args[1] == "create":
+                return {"ok": True, "result": {"browserPageId": "p_hyd_skel"}}
+            if verb == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if verb == "snapshot":
+                if clicks:
+                    return {"ok": True, "text": 'textbox "为 Gemini 输入提示" [ref=e40]'}
+                poll_count += 1
+                if poll_count < 4:
+                    # Initial SPA skeleton: no STOP_GENERATING_RE, no Card B yet
+                    return {"ok": True, "text": 'textbox "为 Gemini 输入提示" [ref=e40]'}
+                return {
+                    "ok": True,
+                    "text": (
+                        'textbox "为 Gemini 输入提示" [ref=e40]\n'
+                        '- button "不允许" [ref=e60]\n'
+                        '- button "允许一次" [ref=e61]\n'
+                        '- button "始终允许" [ref=e62]'
+                    ),
+                }
+            if verb == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": rec["chat_url"]}}
+                if "data-gww-approve-target" in expr:
+                    if clicks or poll_count < 4:
+                        return {
+                            "ok": True,
+                            "result": {"result": json.dumps({"button_count": 0, "ambiguous": False, "card_found": False})},
+                        }
+                    return {"ok": True, "result": {"result": json.dumps(card_b_dom)}}
+                if poll_count < 4:
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "page_text": "发起新对话 近期对话",
+                                    "platform_err_text": "",
+                                    "dom_generating": True,
+                                }
+                            )
+                        },
+                    }
+                return {
+                    "ok": True,
+                    "result": {
+                        "result": json.dumps(
+                            {
+                                "page_text": card_b_text,
+                                "platform_err_text": "",
+                                "dom_generating": False,
+                            }
+                        )
+                    },
+                }
+            if verb == "click":
+                clicks.append(args[args.index("--selector") + 1])
+                return {"ok": True, "result": {}}
+            return {"ok": True, "result": {}}
+
+        res = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=[jid],
+            idle_sec=90.0,
+            runner=_runner,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: base_now,
+        )
+        self.assertEqual(poll_count, 4, msg=f"Expected rescue to wait past skeleton dom_generating until poll 4, stopped at {poll_count}: {res}")
+        self.assertEqual(res["approved"], 1, msg=res)
+        self.assertEqual(res["actions"][0]["action"], "approved")
+        self.assertEqual(res["actions"][0]["card_kind"], "tool_permission")
+        self.assertEqual(res["actions"][0]["tool"], "run_command")
+        self.assertTrue(res["actions"][0]["dialog_cleared"])
+        self.assertEqual(clicks, ["[data-gww-approve-target='1']"])
+        updated = web_worker.load_job_record(self.state_dir, jid)
+        self.assertEqual(updated["last_rescue_reason"], "auto_approved_tool_permission:run_command")
+
+
+class WaitObserveOnlyTimeoutTests(unittest.TestCase):
+    """Regression suite for non-destructive observe-only `wait --timeout` semantics."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.base = Path(self._tmp.name)
+        self.state_dir = self.base / "state"
+        self.work_dir = self.base / "worktree"
+        self.work_dir.mkdir(parents=True)
+        (self.work_dir / "sample.txt").write_text("alpha\nbeta\n", encoding="utf-8", newline="\n")
+        self.cfg_path = self.base / "config.json"
+        self.cfg_path.write_text(
+            json.dumps(
+                {
+                    "local_host": "127.0.0.1",
+                    "local_port": 18791,
+                    "secret_path": VALID_TEST_SECRET,
+                    "public_url": f"https://example.invalid{VALID_TEST_SECRET}",
+                    "state_dir": str(self.state_dir),
+                    "accounts": [1, 2],
+                    "default_backend": "bridge",
+                    "default_model": "neon",
+                    "browser_driver": "orca",
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.cfg = bridge_server.load_config(self.cfg_path)
+        self.service = bridge_server.BridgeService(self.state_dir, secret_path=VALID_TEST_SECRET)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _seed_job(
+        self,
+        jid: str,
+        *,
+        status: str = "running",
+        dispatched_at: float | None = 1000.0,
+        timeout_sec: int = 900,
+        model: str = "neon",
+        account: int = 1,
+        dispatcher_pid: int | None = None,
+    ) -> dict[str, Any]:
+        job = web_worker.prepare_job_record(
+            {
+                "job_id": jid,
+                "mode": "coding",
+                "model": model,
+                "backend": "bridge",
+                "worktree": str(self.work_dir),
+                "task": f"task {jid}",
+                "account": account,
+                "timeout_sec": timeout_sec,
+            },
+            self.cfg,
+        )
+        job["status"] = status
+        job["attempt"] = 1
+        job["active_attempt"] = 1
+        job["attempts"] = 1
+        if dispatched_at is not None:
+            job["created_at"] = dispatched_at - 10.0
+            job["dispatched_at"] = dispatched_at
+            job["deadline_at"] = round(dispatched_at + float(timeout_sec), 3)
+        if dispatcher_pid is not None:
+            job["dispatcher_pid"] = dispatcher_pid
+        job["chat_url"] = f"https://gemini.google.com/u/{account}/app/obs{jid.replace('_', '')[:12]}"
+        web_worker.save_job_record(self.state_dir, job)
+        if status == "running":
+            cp = bridge_server.call_log_path(self.state_dir, jid)
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            cp.write_text(
+                json.dumps(
+                    {
+                        "tool": "claim_job",
+                        "attempt": 1,
+                        "ok": True,
+                        "epoch": float(dispatched_at or 1000.0),
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        return job
+
+    def test_1_cli_wait_120s_observe_only_preserves_900s_job_and_allows_submit_done(self) -> None:
+        """PR #827 repro: 120s polling window must never kill a 900s running job; submit_done succeeds after."""
+        jid = "obs_pr827_900s"
+        self._seed_job(jid, status="running", dispatched_at=1000.0, timeout_sec=900)
+        clock = [1000.0]
+
+        def fake_now() -> float:
+            return clock[0]
+
+        def fake_sleep(sec: float) -> None:
+            clock[0] += float(sec)
+
+        parser = web_worker.build_arg_parser()
+        args = parser.parse_args(
+            ["wait", "--job-id", jid, "--timeout", "120", "--poll-sec", "30", "--no-rescue", "--json"]
+        )
+        orig_wait = web_worker.wait_for_jobs
+
+        def patched_wait(*a: Any, **kw: Any) -> dict[str, Any]:
+            kw["now_fn"] = fake_now
+            kw["sleep_fn"] = fake_sleep
+            kw["dispatch_fn"] = lambda *_da, **_dkw: []
+            return orig_wait(*a, **kw)
+
+        buf = io.StringIO()
+        with (
+            patch.object(web_worker, "wait_for_jobs", side_effect=patched_wait),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = web_worker._cmd_wait(args, self.cfg)
+
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(rc, 1)
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload.get("wait_window_elapsed"))
+        self.assertEqual(payload["timeout_count"], 0)
+        self.assertEqual(payload["still_active_count"], 1)
+        self.assertEqual(payload["still_active_ids"], [jid])
+        self.assertEqual(clock[0], 1120.0)
+        self.assertEqual(web_worker.load_job_record(self.state_dir, jid)["status"], "running")
+
+        # Real bridge_server submit_done must succeed after the observe-only wait window exited
+        done_raw = self.service.handle_tool(
+            "submit_done",
+            {
+                "job_id": jid,
+                "attempt": 1,
+                "result": {"ok": True, "note": "finished after 120s poll"},
+                "summary_md": "# Done\nCompleted cleanly after observe-only wait.",
+            },
+        )
+        done_res = json.loads(done_raw)
+        self.assertTrue(done_res.get("ok"))
+        self.assertEqual(web_worker.load_job_record(self.state_dir, jid)["status"], "done")
+
+    def test_2_mixed_900s_and_1800s_jobs_both_remain_running_after_120s_window(self) -> None:
+        """Mixed 900s + 1800s running jobs both stay running with zero kills after wait --timeout 120."""
+        jid_900 = "obs_mix_900s"
+        jid_1800 = "obs_mix_1800s"
+        self._seed_job(jid_900, status="running", dispatched_at=2000.0, timeout_sec=900, model="neon", account=1)
+        self._seed_job(jid_1800, status="running", dispatched_at=2000.0, timeout_sec=1800, model="carbon", account=2)
+        clock = [2000.0]
+
+        def fake_now() -> float:
+            return clock[0]
+
+        def fake_sleep(sec: float) -> None:
+            clock[0] += float(sec)
+
+        parser = web_worker.build_arg_parser()
+        args = parser.parse_args(
+            [
+                "wait",
+                "--job-id",
+                f"{jid_900},{jid_1800}",
+                "--timeout",
+                "120",
+                "--poll-sec",
+                "25",
+                "--no-rescue",
+            ]
+        )
+        orig_wait = web_worker.wait_for_jobs
+
+        def patched_wait(*a: Any, **kw: Any) -> dict[str, Any]:
+            kw["now_fn"] = fake_now
+            kw["sleep_fn"] = fake_sleep
+            kw["dispatch_fn"] = lambda *_da, **_dkw: []
+            return orig_wait(*a, **kw)
+
+        buf = io.StringIO()
+        with (
+            patch.object(web_worker, "wait_for_jobs", side_effect=patched_wait),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = web_worker._cmd_wait(args, self.cfg)
+
+        out = buf.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn("still_active=2 (wait window elapsed; jobs left running)", out)
+        self.assertEqual(clock[0], 2120.0)
+        self.assertEqual(web_worker.load_job_record(self.state_dir, jid_900)["status"], "running")
+        self.assertEqual(web_worker.load_job_record(self.state_dir, jid_1800)["status"], "running")
+
+    def test_3_wait_timeout_zero_non_destructive_snapshot(self) -> None:
+        """observe_only_timeout=True with timeout_sec=0 exits immediately without killing running or queued jobs."""
+        jid_run = "obs_snap_run"
+        jid_q = "obs_snap_queued"
+        self._seed_job(jid_run, status="running", dispatched_at=3000.0, timeout_sec=900, account=1)
+        self._seed_job(
+            jid_q,
+            status="queued",
+            dispatched_at=None,
+            timeout_sec=900,
+            account=2,
+            dispatcher_pid=os.getpid(),
+        )
+        clock = [3050.0]
+        slept: list[float] = []
+
+        res = web_worker.wait_for_jobs(
+            [jid_run, jid_q],
+            self.cfg,
+            timeout_sec=0,
+            observe_only_timeout=True,
+            auto_rescue=False,
+            now_fn=lambda: clock[0],
+            sleep_fn=lambda s: slept.append(float(s)),
+            pid_alive_fn=lambda _pid: True,
+        )
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("wait_window_elapsed"))
+        self.assertEqual(res["timeout_count"], 0)
+        self.assertEqual(res["still_active_count"], 2)
+        self.assertEqual(res["still_active_ids"], [jid_run, jid_q])
+        self.assertEqual(slept, [])
+        self.assertEqual(web_worker.load_job_record(self.state_dir, jid_run)["status"], "running")
+        self.assertEqual(web_worker.load_job_record(self.state_dir, jid_q)["status"], "queued")
+
+    def test_4_seal_on_timeout_legacy_and_per_job_expiry_under_observe_mode(self) -> None:
+        """--seal-on-timeout preserves destructive sealing; observe mode still seals jobs past their own 900s."""
+        # Part A: explicit --seal-on-timeout seals running job when 120s window elapses
+        jid_seal = "obs_legacy_seal"
+        self._seed_job(jid_seal, status="running", dispatched_at=4000.0, timeout_sec=900, account=1)
+        clock_a = [4000.0]
+
+        def fake_now_a() -> float:
+            return clock_a[0]
+
+        def fake_sleep_a(sec: float) -> None:
+            clock_a[0] += float(sec)
+
+        parser = web_worker.build_arg_parser()
+        args_seal = parser.parse_args(
+            [
+                "wait",
+                "--job-id",
+                jid_seal,
+                "--timeout",
+                "120",
+                "--seal-on-timeout",
+                "--poll-sec",
+                "30",
+                "--no-rescue",
+                "--json",
+            ]
+        )
+        orig_wait = web_worker.wait_for_jobs
+
+        def patched_wait_a(*a: Any, **kw: Any) -> dict[str, Any]:
+            kw["now_fn"] = fake_now_a
+            kw["sleep_fn"] = fake_sleep_a
+            kw["dispatch_fn"] = lambda *_da, **_dkw: []
+            return orig_wait(*a, **kw)
+
+        buf_a = io.StringIO()
+        with (
+            patch.object(web_worker, "wait_for_jobs", side_effect=patched_wait_a),
+            contextlib.redirect_stdout(buf_a),
+        ):
+            rc_a = web_worker._cmd_wait(args_seal, self.cfg)
+
+        payload_a = json.loads(buf_a.getvalue())
+        self.assertEqual(rc_a, 1)
+        self.assertFalse(payload_a["ok"])
+        self.assertNotIn("wait_window_elapsed", payload_a)
+        self.assertEqual(payload_a["timeout_count"], 1)
+        self.assertEqual(web_worker.load_job_record(self.state_dir, jid_seal)["status"], "timeout")
+
+        # Part B: observe_only_timeout=True still seals a job whose own 900s deadline expired with no active work
+        jid_own = "obs_own_900s_exp"
+        self._seed_job(jid_own, status="running", dispatched_at=5000.0, timeout_sec=900, account=2)
+        clock_b = [5950.0]  # 950s elapsed (> 900s own timeout), no active cmds / no recent calls
+
+        res_b = web_worker.wait_for_jobs(
+            [jid_own],
+            self.cfg,
+            timeout_sec=120,
+            observe_only_timeout=True,
+            auto_rescue=False,
+            now_fn=lambda: clock_b[0],
+            sleep_fn=lambda s: clock_b.__setitem__(0, clock_b[0] + float(s)),
+        )
+        self.assertFalse(res_b["ok"])
+        self.assertNotIn("wait_window_elapsed", res_b)
+        self.assertEqual(res_b["timeout_count"], 1)
+        self.assertEqual(web_worker.load_job_record(self.state_dir, jid_own)["status"], "timeout")
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@
   3. **云端思考/运行中免打扰**：检测到思考中或仍有在途本地命令时自动跳过；
   4. **平台错误硬报错回收**：仅识别真实平台错误控件才硬报错回收（正文中普通文本提到限流等词不误杀），且行动前复核在途命令与任务状态。
 - **原生多模态附件上传（`--attach` / `attachments`）**：支持随单上传本地图片、PDF、视频与文档（自动校验可读性与敏感路径黑名单，按图片与 PDF/文档分组执行原生上传，CDP 下通过重复 `--file` / `DOM.setFileInputFiles` 精确传参避免含逗号文件名错传，逐组+总计校验挂载就绪后复检任务态与模型），让 `web-neon` / `web-carbon` 原生直接看原图、读 PDF。
-- **流式回收 `wait --any` 与清理后终态保留**：`wait --any` 支持任意一单先完即返实现流水线即时补位；已完结任务即使外部临时输出目录事后被清理，`status` 仍保留终态 `done` 并标记 `output_cleaned: true`（而现存损坏或代次失配的 `DONE.json` 严格标 `failed` + `done_valid: false`）。
+- **流式回收 `wait --any`、非破坏性观察窗口与可选终态唤醒**：`wait --any` 支持任意一单先完即返实现流水线即时补位；`wait --timeout <N>` 默认为纯只读观察窗口（最多观察 `N` 秒返回最新状态、绝不改写磁盘杀单，仅显式传 `--seal-on-timeout` 才启用旧式到期强封）；`run` / `batch` 支持可选 `--notify-orca` / `--notify-session <id>`（默认静音关闭），单任务终态发 1 次 Orca `handoff` 唤醒原会话，批单在整批全终态后聚合唤醒 1 次；已完结任务即使外部临时输出目录事后被清理，`status` 仍保留终态 `done` 并标记 `output_cleaned: true`（而现存损坏或代次失配的 `DONE.json` 严格标 `failed` + `done_valid: false`）。
 - **分模型默认超时、按单发单计时与活跃宽限**：默认超时按模型与模式区分（`neon` 保持 `900s`、`carbon` 审稿/内容默认 `1800s`、写码默认 `3600s`，显式 `--timeout` 与清单项 `timeout_sec` 优先）；并发批单按每单实际发单时刻 `dispatched_at` 独立计时（`queued` 排队不扣运行时间），到期前先核查在途命令、近期桥调用与网页实时生成态，确认仍在工作即自动宽限直至交卷或停转后再封为 `timeout`，并自动安全清理已退出的孤立排队单。
 - **隔离桥性能、模式围栏与安全全面加固（0 第三方依赖、保留 8 工具）**：`coding` 模式支持向远程推送隔离功能分支并开 PR（`gh pr create` / `edit` / `view` / `checks`），同时从代码层硬拦 `main`/`master` 保护分支、强推、删远程分支、配置隐式目标映射与 `gh pr merge`；新增 **`--mode verify` 验收跑测模式**（硬禁 `write_file`/`edit_file` 与写态 `git`/`gh`，放行单测/构建/只读批验，强制等待在途命令收尾并在 `DONE.json` 记录基线与交卷前后目录对比 `verify_clean`/`newly_dirty_files`）；`review --readonly` 放行无 shell 安全只读 `git` 与只读 `gh` 查询；`grep_files` 优先本机 `rg`（`ripgrep`）、`read_files` 逐文件切片（`items` + 行号 + 符号大纲）、`edit_file` 原子多处编辑与 CRLF/模糊行号纠偏、`run_command` 支持 `background=true` + `cmd_id` / `wait_sec` 异步长轮询突破 120s 断连、**流式先脱敏后截断**防边界泄密、CLIXML/长日志压缩、纯 `sleep` 拦截与 `WinError 206` 预检。
 - **单会话原生并行子代理**：大型只读审计/多文件分析可在任务书中开启单会话并行子代理分头调桥读切片（硬护栏：写码严禁多子代理同时改同一文件，且仅主代理调用 `submit_done`）。
@@ -319,6 +319,12 @@ web-worker wait --all-active
 # 流式回收：任意一单先完立即返回，便于流水线即时补位下一批
 web-worker wait --all-active --any
 
+# 非破坏性观察窗口：最多观察 120 秒返回最新状态，绝不改写磁盘杀单（仅显式传 --seal-on-timeout 才到期强封）
+web-worker wait --all-active --timeout 120
+
+# 可选终态唤醒（默认关闭）：单任务终态或批单全终态时通过 Orca handoff 唤醒原会话
+web-worker run --mode coding --model neon --worktree /path/to/wt --output-dir /path/to/out --task-file task.md --async --notify-orca
+
 # 精准排查单个卡在确认弹窗或撞步数停在完成态的任务
 web-worker rescue --job-id <job_id> --json
 
@@ -375,7 +381,7 @@ gemini-web-worker/
 │   ├── cloudflared-config.example.yml     # Cloudflare Tunnel ingress 示例
 │   └── Caddyfile.example                  # Linux 服务器 Caddyfile 示例
 └── tests/
-    └── test_gemini_web_worker.py          # 零外网依赖离线单元测试（151 条用例）
+    └── test_gemini_web_worker.py          # 零外网依赖离线单元测试（163 条用例）
 ```
 
 在仓库根目录可直接运行全套离线单元测试（无需浏览器、无需公网、零第三方依赖）：
