@@ -76,6 +76,7 @@ DEFAULT_PRESEND_VERIFY_POLL_SEC = 0.4
 DEFAULT_RESCUE_IDLE_SEC = 120.0
 DEFAULT_RESCUE_MAX_NUDGES = 3
 DEFAULT_STALE_REAP_SEC = 3600.0
+DEFAULT_DEADLINE_REAP_GRACE_SEC = 180.0
 DEFAULT_RESCUE_RENDER_TIMEOUT_SEC = 12.0
 DEFAULT_RESCUE_YIELD_LOCK_TIMEOUT_SEC = 2.0
 DEFAULT_CDP_RESCUE_FAST_PROBE_SEC = 0.15
@@ -134,6 +135,18 @@ SENSITIVE_REVIEW_PHRASES_RE = re.compile(
     r"|要允许\s*Gemini\s*共享信息来完成任务吗"
     r"|allow\s+gemini\s+to\s+share\s+information"
     r"|review\s+potentially\s+sensitive)",
+    re.IGNORECASE,
+)
+SENSITIVE_NEW_CARD_A_TITLE_LINE_RE = re.compile(
+    r"^Let\s+Gemini\s+use\s+[“\"'「『]([^“”\"'「」『』\r\n]{1,80})[”\"'」』]\s+from\s+Orca\s+Local\s+Worktree\s+Bridge$",
+    re.IGNORECASE,
+)
+CONNECTOR_EXACT_LINE_RE = re.compile(
+    r"^Orca\s+Local\s+Worktree\s+Bridge$",
+    re.IGNORECASE,
+)
+SENSITIVE_LET_GEMINI_USE_RE = re.compile(
+    r"Let\s+Gemini\s+use\s+[“\"'「『]([^“”\"'「」『』\r\n]{1,80})[”\"'」』]\s+from\s+([^\r\n]+)",
     re.IGNORECASE,
 )
 TOOL_PERMISSION_PHRASES_RE = re.compile(
@@ -2355,13 +2368,26 @@ APPROVAL_CARD_DOM_EXPR = (
     " const isAlwaysAllowBtn = (b) => /^(始终允许|Always\\s+allow)$/i.test(btnText(b)) && isVisEn(b);"
     " const isAllowOnceBtn = (b) => /^(允许一次|Allow\\s+once)$/i.test(btnText(b)) && isVisEn(b);"
     " const isDenyBtn = (b) => /^(不允许|拒绝|取消|Deny|Decline|Disallow|Reject|Cancel)$/i.test(btnText(b)) && isVisEn(b);"
-    " const phraseRe = /(请审核你认为可能敏感的操作和信息|要允许\\s*Gemini\\s*共享信息来完成任务吗|Allow\\s+Gemini\\s+to\\s+share\\s+information|Review\\s+potentially\\s+sensitive)/i;"
-    " const cardAMarkerRe = /(请审核你认为可能敏感的操作和信息|要允许\\s*Gemini\\s*共享信息来完成任务吗|Allow\\s+Gemini\\s+to\\s+share\\s+information|Review\\s+potentially\\s+sensitive|(?<![A-Za-z0-9_])job[\\s_]*id(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])attempt(?![A-Za-z0-9_]))/i;"
+    " const legacyPhraseRe = /(请审核你认为可能敏感的操作和信息|要允许\\s*Gemini\\s*共享信息来完成任务吗|Allow\\s+Gemini\\s+to\\s+share\\s+information|Review\\s+potentially\\s+sensitive)/i;"
+    " const newCardATitleLineRe = /^Let\\s+Gemini\\s+use\\s+[“\"'「『][^“”\"'「」『』\\r\\n]{1,80}[”\"'」』]\\s+from\\s+Orca\\s+Local\\s+Worktree\\s+Bridge$/i;"
+    " const anyLetGeminiUseGlobalRe = /Let\\s+Gemini\\s+use\\s+[“\"'「『][^“”\"'「」『』\\r\\n]{1,80}[”\"'」』]\\s+from\\s+[^\\r\\n]+/ig;"
+    " const cardAMarkerRe = /(请审核你认为可能敏感的操作和信息|要允许\\s*Gemini\\s*共享信息来完成任务吗|Allow\\s+Gemini\\s+to\\s+share\\s+information|Review\\s+potentially\\s+sensitive|Let\\s+Gemini\\s+use\\s+[“\"'「『][^“”\"'「」『』\\r\\n]{1,80}[”\"'」』]\\s+from\\s+[^\\r\\n]+|(?<![A-Za-z0-9_])job[\\s_]*id(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])attempt(?![A-Za-z0-9_]))/i;"
     " const toolPermRe = /(要允许\\s*Gemini\\s*使用|在此应用上执行操作|Allow\\s+Gemini\\s+to\\s+use|perform\\s+actions\\s+in\\s+this\\s+app)/i;"
     " const toolQuestionPrefixRe = /(?:要允许\\s*Gemini\\s*使用|Allow\\s+Gemini\\s+to\\s+use)/i;"
     " const toolQuestionStrictZhRe = /^要允许\\s*Gemini\\s*使用\\s*[“\"「『']([^“”\"'「」『』\\r\\n]+)[”\"」』']\\s*吗\\s*[？?]?(?:\\s*[∨⌄▾▼^⌃▴▲])?$/i;"
     " const toolQuestionStrictEnRe = /^Allow\\s+Gemini\\s+to\\s+use\\s+[“\"']([^“”\"'\\r\\n]+)[”\"']\\s*\\??(?:\\s*[∨⌄▾▼^⌃▴▲])?$/i;"
     " const connectorExactRe = /^Orca Local Worktree Bridge$/i;"
+    " const matchesSensitiveCardText = (txt) => {"
+    "   if (legacyPhraseRe.test(txt)) return true;"
+    "   const lines = txt.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);"
+    "   if (!lines.length) return false;"
+    "   const anchored = newCardATitleLineRe.test(lines[0]) || ("
+    "     lines.length >= 2 && connectorExactRe.test(lines[0]) && newCardATitleLineRe.test(lines[1])"
+    "   );"
+    "   if (!anchored) return false;"
+    "   const allLetMatches = txt.match(anyLetGeminiUseGlobalRe) || [];"
+    "   return allLetMatches.length === 1;"
+    " };"
     " const quotedCandRe = /“([^“”\\r\\n]{1,80})”|\"([^\"\\r\\n]{1,80})\"|「([^「」\\r\\n]{1,80})」|『([^『』\\r\\n]{1,80})』|(?:^|[\\s(（])'([^'\\r\\n]{1,80})'(?=$|[\\s.,?!;:)）？。])/g;"
     " const normTool = (s) => String(s || '').replace(/[^A-Za-z0-9_\\-\\s]/g, '').trim().toLowerCase().replace(/[\\s\\-]+/g, '_');"
     " const bridgeTools = ["
@@ -2476,14 +2502,14 @@ APPROVAL_CARD_DOM_EXPR = (
     "   if (explicit) {"
     "     if (!crossesTurnBoundary(explicit, 'sensitive_review', btn, false)) {"
     "       const txt = (explicit.innerText || explicit.textContent || '').trim();"
-    "       if (txt.length >= 40 && txt.length <= 4000 && phraseRe.test(txt)) card = explicit;"
+    "       if (txt.length >= 40 && txt.length <= 4000 && matchesSensitiveCardText(txt)) card = explicit;"
     "     }"
     "   } else {"
     "     let el = btn.parentElement;"
     "     for (let i = 0; i < 5 && el; i++, el = el.parentElement) {"
     "       if (crossesTurnBoundary(el, 'sensitive_review', btn, true)) break;"
     "       const txt = (el.innerText || el.textContent || '').trim();"
-    "       if (txt.length >= 40 && txt.length <= 4000 && phraseRe.test(txt)) { card = el; break; }"
+    "       if (txt.length >= 40 && txt.length <= 4000 && matchesSensitiveCardText(txt)) { card = el; break; }"
     "       if (nonButtonOwnedText(el).length >= 8) break;"
     "     }"
     "   }"
@@ -2643,31 +2669,7 @@ PLATFORM_ERROR_DOM_EXPR = (
     " return parts.join('\\n').slice(0, 4000);"
     "})()"
 )
-GENERATING_STATE_DOM_EXPR = (
-    "Boolean(document.querySelector("
-    "'[aria-busy=\"true\"], [role=\"progressbar\"], mat-progress-bar, .response-streaming, .thinking-spinner'"
-    "))"
-)
-PAGE_BODY_TEXT_DOM_EXPR = "(document.body && document.body.innerText) ? document.body.innerText.slice(-12000) : ''"
-RESCUE_POLL_STATE_DOM_EXPR = (
-    "(() => {"
-    " const pageText = (document.body && document.body.innerText) ? document.body.innerText.slice(-12000) : '';"
-    " const errSels = ["
-    "   '[role=\"alert\"]', '[role=\"alertdialog\"]', '.error-banner', '.rate-limit-banner',"
-    "   '.quota-error', 'mat-snack-bar-container', '.mat-mdc-snack-bar-container',"
-    "   'message-error', '.model-response-error', '[data-test-id*=\"error\"]', '[data-testid*=\"error\"]'"
-    " ];"
-    " const seen = new Set();"
-    " const errParts = [];"
-    " for (const el of document.querySelectorAll(errSels.join(','))) {"
-    "   if (seen.has(el)) continue;"
-    "   seen.add(el);"
-    "   const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 1, height: 1};"
-    "   if (r.width <= 0 || r.height <= 0) continue;"
-    "   const t = (el.innerText || el.textContent || '').trim();"
-    "   if (t) errParts.push(t.slice(0, 600));"
-    " }"
-    " const platformErrText = errParts.join('\\n').slice(0, 4000);"
+_DOM_GENERATING_CHECK_JS_BODY = (
     " const isVis = (el) => {"
     "   if (!el) return false;"
     "   const st = (typeof window !== 'undefined' && window.getComputedStyle) ? window.getComputedStyle(el) : null;"
@@ -2703,7 +2705,35 @@ RESCUE_POLL_STATE_DOM_EXPR = (
     "   if (inSidebar(el)) return false;"
     "   return true;"
     " });"
-    " return JSON.stringify({"
+)
+GENERATING_STATE_DOM_EXPR = (
+    "(() => {"
+    + _DOM_GENERATING_CHECK_JS_BODY
+    + " return domGenerating;"
+    + "})()"
+)
+PAGE_BODY_TEXT_DOM_EXPR = "(document.body && document.body.innerText) ? document.body.innerText.slice(-12000) : ''"
+RESCUE_POLL_STATE_DOM_EXPR = (
+    "(() => {"
+    " const pageText = (document.body && document.body.innerText) ? document.body.innerText.slice(-12000) : '';"
+    " const errSels = ["
+    "   '[role=\"alert\"]', '[role=\"alertdialog\"]', '.error-banner', '.rate-limit-banner',"
+    "   '.quota-error', 'mat-snack-bar-container', '.mat-mdc-snack-bar-container',"
+    "   'message-error', '.model-response-error', '[data-test-id*=\"error\"]', '[data-testid*=\"error\"]'"
+    " ];"
+    " const seen = new Set();"
+    " const errParts = [];"
+    " for (const el of document.querySelectorAll(errSels.join(','))) {"
+    "   if (seen.has(el)) continue;"
+    "   seen.add(el);"
+    "   const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 1, height: 1};"
+    "   if (r.width <= 0 || r.height <= 0) continue;"
+    "   const t = (el.innerText || el.textContent || '').trim();"
+    "   if (t) errParts.push(t.slice(0, 600));"
+    " }"
+    " const platformErrText = errParts.join('\\n').slice(0, 4000);"
+    + _DOM_GENERATING_CHECK_JS_BODY
+    + " return JSON.stringify({"
     "   page_text: pageText,"
     "   platform_err_text: platformErrText,"
     "   dom_generating: domGenerating"
@@ -2712,6 +2742,13 @@ RESCUE_POLL_STATE_DOM_EXPR = (
 )
 ACCOUNT_URL_SEG_RE = re.compile(r"/u/(\d+)/")
 AWAITING_HUMAN_INPUT_RE = re.compile(
+    r"(?:正在等待你输入|waiting\s+for\s+(?:your\s+)?input"
+    r"|请确认|需要你确认|需要确认|是否确认|confirm\s+before|please\s+confirm"
+    r"|不允许|要允许\s*Gemini|allow\s+gemini"
+    r"|^Let\s+Gemini\s+use\s+[“\"'「『][^“”\"'「」『』\r\n]{1,80}[”\"'」』]\s+from\s+Orca\s+Local\s+Worktree\s+Bridge$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+AWAITING_HUMAN_INPUT_CORE_RE = re.compile(
     r"(?:正在等待你输入|waiting\s+for\s+(?:your\s+)?input"
     r"|请确认|需要你确认|需要确认|是否确认|confirm\s+before|please\s+confirm"
     r"|不允许|要允许\s*Gemini|allow\s+gemini)",
@@ -2752,6 +2789,32 @@ def _inspect_last_assistant_turn_dom(runner: OrcaRunner, page_id: str) -> dict[s
     if isinstance(val, dict):
         return val
     return None
+
+
+def _is_page_actively_generating(
+    runner: OrcaRunner,
+    page_id: str,
+    snap_text: str,
+    *,
+    dom_gen_hint: bool | None = None,
+    last_turn_dom: dict[str, Any] | None = None,
+    eval_fresh_dom: bool = True,
+) -> tuple[bool, bool, dict[str, Any] | None]:
+    """Check active generating state via stop button, visibility/sidebar-filtered GENERATING_STATE_DOM_EXPR, and last assistant turn busy flag."""
+    stop_ref = find_ref(snap_text, STOP_GENERATING_RE)
+    if dom_gen_hint is not None and not eval_fresh_dom:
+        dom_generating = bool(dom_gen_hint)
+    elif eval_fresh_dom:
+        dom_generating = _eval_bool_or_none(runner, page_id, GENERATING_STATE_DOM_EXPR) is True
+    else:
+        dom_generating = False
+    turn_dom = last_turn_dom
+    if turn_dom is None and eval_fresh_dom:
+        turn_dom = _inspect_last_assistant_turn_dom(runner, page_id)
+    dom_turn_busy = bool(
+        isinstance(turn_dom, dict) and turn_dom.get("found") and turn_dom.get("busy")
+    )
+    return bool(stop_ref or dom_generating or dom_turn_busy), dom_generating, turn_dom
 
 
 def _extract_meaningful_turn_lines(text: str) -> list[str]:
@@ -2891,7 +2954,11 @@ def verify_tool_permission_dialog(
     expected_conn = (connector_name or bridge_server.DEFAULT_BRIDGE_APP_NAME).strip()
     if not card_text:
         return False, "missing_tool_permission_phrase", None
-    if SENSITIVE_REVIEW_PHRASES_RE.search(card_text) or CARD_A_FIELD_RE.search(card_text):
+    if (
+        SENSITIVE_REVIEW_PHRASES_RE.search(card_text)
+        or SENSITIVE_LET_GEMINI_USE_RE.search(card_text)
+        or CARD_A_FIELD_RE.search(card_text)
+    ):
         return False, "card_a_markers_in_tool_permission", None
 
     lines = [ln.strip() for ln in card_text.splitlines() if ln.strip()]
@@ -2938,6 +3005,21 @@ def verify_tool_permission_dialog(
     return True, "verified_tool_permission", q_norm
 
 
+def _has_anchored_new_card_a_title(card_text: str) -> bool:
+    lines = [ln.strip() for ln in (card_text or "").splitlines() if ln.strip()]
+    if not lines:
+        return False
+    if SENSITIVE_NEW_CARD_A_TITLE_LINE_RE.fullmatch(lines[0]):
+        return True
+    if (
+        len(lines) >= 2
+        and CONNECTOR_EXACT_LINE_RE.fullmatch(lines[0])
+        and SENSITIVE_NEW_CARD_A_TITLE_LINE_RE.fullmatch(lines[1])
+    ):
+        return True
+    return False
+
+
 def verify_sensitive_approval_dialog(
     card_text: str,
     job_id: str,
@@ -2947,12 +3029,16 @@ def verify_sensitive_approval_dialog(
     """Strictly verify a single active confirmation card for `job_id`, `expected_attempt`, and bridge tool.
 
     Fail-closed: requires ALL FOUR explicitly present inside `card_text` with zero ambiguity:
-      1. Sensitive-review phrase;
+      1. Legacy sensitive-review phrase OR anchored new Card A title (line 1, or line 2 after exact connector);
       2. Explicit `Job id: <job_id>` exact whole-token match (every displayed Job id matches);
       3. Explicit `Attempt: <expected_attempt>` exact integer match (every displayed Attempt matches);
       4. Explicit `工具`/`Tool: <name>` matching `ALLOWED_RESCUE_BRIDGE_TOOLS` (no unknown tool).
     """
-    if not card_text or not SENSITIVE_REVIEW_PHRASES_RE.search(card_text):
+    if not card_text:
+        return False, "missing_sensitive_review_phrase", None
+    has_legacy_phrase = bool(SENSITIVE_REVIEW_PHRASES_RE.search(card_text))
+    has_new_title = _has_anchored_new_card_a_title(card_text)
+    if not has_legacy_phrase and not has_new_title:
         return False, "missing_sensitive_review_phrase", None
 
     explicit_jids = re.findall(
@@ -2988,6 +3074,25 @@ def verify_sensitive_approval_dialog(
     if len(declared_set) != 1:
         return False, f"multiple_tools_in_card:{sorted(declared_set)}", None
 
+    declared_tool = next(iter(declared_set))
+    let_matches = list(SENSITIVE_LET_GEMINI_USE_RE.finditer(card_text))
+    for m in let_matches:
+        raw_quoted_tool = m.group(1).strip()
+        raw_connector = m.group(2).strip()
+        if not re.fullmatch(
+            r"Orca\s+Local\s+Worktree\s+Bridge", raw_connector, re.IGNORECASE
+        ):
+            return False, f"connector_mismatch:{raw_connector}", None
+        quoted_norm = _normalize_bridge_tool_name(raw_quoted_tool)
+        if quoted_norm not in ALLOWED_RESCUE_BRIDGE_TOOLS:
+            return False, f"tool_not_whitelisted:{raw_quoted_tool}", None
+        if quoted_norm != declared_tool:
+            return False, f"quoted_tool_mismatch:{quoted_norm}!={declared_tool}", None
+    if len(let_matches) > 1:
+        return False, "multiple_let_gemini_use_phrases", None
+    if not has_legacy_phrase and len(let_matches) != 1:
+        return False, "missing_sensitive_review_phrase", None
+
     # Also verify the entire card mentions strictly 1 distinct whitelisted bridge tool name.
     all_matched_tools = _find_all_whitelisted_tools_in_text(card_text)
     if len(all_matched_tools) != 1 or all_matched_tools != declared_set:
@@ -2996,7 +3101,7 @@ def verify_sensitive_approval_dialog(
             f"multiple_tools_in_card:{sorted(all_matched_tools | declared_set)}",
             None,
         )
-    return True, "verified", next(iter(declared_set))
+    return True, "verified", declared_tool
 
 
 def _eval_raw_or_none(runner: OrcaRunner, page_id: str, expr: str) -> Any:
@@ -3335,6 +3440,43 @@ def _job_idle_age_sec(
     return None, None
 
 
+def _job_deadline_ts(job: dict[str, Any]) -> float | None:
+    raw = job.get("deadline_at")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if math.isfinite(val) and val > 0.0:
+            return val
+    return None
+
+
+def _is_job_deadline_expired(job: dict[str, Any], *, now: float) -> bool:
+    deadline_ts = _job_deadline_ts(job)
+    return deadline_ts is not None and float(now) >= deadline_ts
+
+
+def _reap_trigger_kind(
+    job: dict[str, Any],
+    *,
+    now: float,
+    idle_age: float | None,
+    idle_sec: float,
+    stale_reap_sec: float,
+    deadline_reap_grace_sec: float,
+    allow_stale: bool = True,
+) -> str | None:
+    if allow_stale and idle_age is not None and float(idle_age) >= float(stale_reap_sec):
+        return "stale"
+    deadline_ts = _job_deadline_ts(job)
+    if (
+        deadline_ts is not None
+        and float(now) >= deadline_ts + max(0.0, float(deadline_reap_grace_sec))
+        and idle_age is not None
+        and float(idle_age) >= float(idle_sec)
+    ):
+        return "deadline"
+    return None
+
+
 def find_rescue_candidates(
     state_dir: Path | str,
     *,
@@ -3387,6 +3529,7 @@ def _inspect_and_rescue_one_locked(
     max_nudges: int,
     stale_reap_sec: float,
     render_timeout_sec: float,
+    deadline_reap_grace_sec: float = DEFAULT_DEADLINE_REAP_GRACE_SEC,
     runner: OrcaRunner | None = None,
     runner_provider: Callable[[int], OrcaRunner] | None = None,
     driver: str = DEFAULT_DRIVER,
@@ -3607,6 +3750,7 @@ def _inspect_and_rescue_one_locked(
                     or STOPPED_TURN_EVIDENCE_RE.search(page_text)
                     or "正在等待你输入" in page_text
                     or AWAITING_HUMAN_INPUT_RE.search(page_text)
+                    or SENSITIVE_LET_GEMINI_USE_RE.search(page_text)
                 )
                 has_signal = bool(
                     _find_enabled_allow_refs(interactive_snap)
@@ -3657,6 +3801,99 @@ def _inspect_and_rescue_one_locked(
                     save_job_record(state_dir, cur)
                 return True
 
+            def _reap_timeout_if_eligible(
+                *,
+                allow_stale: bool,
+                reason_builder: Callable[[str, float, dict[str, Any]], str],
+            ) -> dict[str, Any] | None:
+                nonlocal notify_terminal_after_unlock
+                if not allow_stale_reap or deadline_probe:
+                    return None
+                reap_res: dict[str, Any] | None = None
+                with bridge_server.job_lock(state_dir, jid):
+                    cur = load_job_record(state_dir, jid)
+                    now_lock = now_fn()
+                    cur_att = int(cur.get("active_attempt", cur.get("attempt", 1)) or 1)
+                    if cur_att != target_attempt:
+                        reap_res = {
+                            "job_id": jid,
+                            "action": "skipped_attempt_changed",
+                            "expected_attempt": target_attempt,
+                            "actual_attempt": cur_att,
+                            "status": cur.get("status"),
+                        }
+                    elif read_verified_done(cur) is not None:
+                        cur["status"] = "done"
+                        cur.setdefault("finished_at", round(now_lock, 3))
+                        save_job_record(state_dir, cur)
+                        notify_terminal_after_unlock = True
+                        reap_res = {"job_id": jid, "action": "already_done", "status": "done"}
+                    elif str(cur.get("status") or "").lower() in TERMINAL_JOB_STATUSES:
+                        reap_res = {
+                            "job_id": jid,
+                            "action": "skipped_not_running",
+                            "status": str(cur.get("status") or ""),
+                        }
+                    else:
+                        lock_active_cmds = read_active_commands_by_job(
+                            state_dir, now_fn=now_fn
+                        )
+                        fresh_idle_age, _ = _job_idle_age_sec(cur, state_dir, now=now_lock)
+                        fresh_call_age, fresh_last_call = _job_recent_bridge_call_age_sec(
+                            cur, state_dir, now=now_lock
+                        )
+                        lock_trigger = _reap_trigger_kind(
+                            cur,
+                            now=now_lock,
+                            idle_age=fresh_idle_age,
+                            idle_sec=idle_sec,
+                            stale_reap_sec=stale_reap_sec,
+                            deadline_reap_grace_sec=deadline_reap_grace_sec,
+                            allow_stale=allow_stale,
+                        )
+                        if lock_active_cmds.get(jid, 0) > 0:
+                            reap_res = {
+                                "job_id": jid,
+                                "action": "skipped_active_commands",
+                                "active_cmds_count": lock_active_cmds[jid],
+                                "status": str(cur.get("status") or fresh_status),
+                            }
+                        elif (
+                            (fresh_call_age is not None and fresh_call_age < float(idle_sec))
+                            or (
+                                fresh_last_call is not None
+                                and isinstance(fresh_last_call.get("epoch"), (int, float))
+                                and not isinstance(fresh_last_call.get("epoch"), bool)
+                                and float(fresh_last_call["epoch"]) >= tab_open_ts
+                            )
+                            or fresh_idle_age is None
+                            or lock_trigger is None
+                        ):
+                            reap_res = {
+                                "job_id": jid,
+                                "action": "skipped_not_idle",
+                                "idle_age_sec": round(fresh_idle_age, 1)
+                                if fresh_idle_age is not None
+                                else None,
+                                "status": str(cur.get("status") or fresh_status),
+                            }
+                        else:
+                            reason_str = reason_builder(lock_trigger, fresh_idle_age, cur)
+                            cur["status"] = "timeout"
+                            cur["finished_at"] = round(now_lock, 3)
+                            cur["last_rescue_check_at"] = round(now_lock, 3)
+                            cur["last_rescue_reason"] = reason_str
+                            cur.pop("deadline_probe_deferred_reason", None)
+                            save_job_record(state_dir, cur)
+                            notify_terminal_after_unlock = True
+                            reap_res = {
+                                "job_id": jid,
+                                "action": "reaped_timeout",
+                                "reason": reason_str,
+                                "status": "timeout",
+                            }
+                return reap_res
+
             # Guard: verify active browser tab URL matches this job's exact chat_url before any action.
             actual_url = _eval_string_or_none(active_runner, page_id, "location.href")
             if not _chat_urls_match(target_chat_url, actual_url, driver=eff_driver, account=account_int):
@@ -3669,21 +3906,38 @@ def _inspect_and_rescue_one_locked(
                     "status": fresh_status,
                 }
 
+            initial_liveness_cache: dict[str, Any] = {}
+
+            def _get_initial_liveness() -> tuple[bool, bool, dict[str, Any] | None]:
+                if "result" not in initial_liveness_cache:
+                    if dom_generating_polled is not None:
+                        dom_gen_val = bool(dom_generating_polled)
+                        turn_dom_val = _inspect_last_assistant_turn_dom(active_runner, page_id)
+                        active_val, _, turn_dom_val = _is_page_actively_generating(
+                            active_runner,
+                            page_id,
+                            interactive_snap,
+                            dom_gen_hint=dom_gen_val,
+                            last_turn_dom=turn_dom_val,
+                            eval_fresh_dom=False,
+                        )
+                    else:
+                        active_val, dom_gen_val, turn_dom_val = _is_page_actively_generating(
+                            active_runner,
+                            page_id,
+                            interactive_snap,
+                            dom_gen_hint=None,
+                            last_turn_dom=None,
+                            eval_fresh_dom=True,
+                        )
+                    initial_liveness_cache["result"] = (active_val, dom_gen_val, turn_dom_val)
+                return initial_liveness_cache["result"]
+
             # DC deadline liveness probe: strictly read-only check of active generating controls/DOM
             # (zero bridge approval clicks, zero nudges, zero stale reaps).
             if is_dc_liveness:
-                stop_ref_dc = find_ref(interactive_snap, STOP_GENERATING_RE)
-                if dom_generating_polled is not None:
-                    dom_gen_dc = dom_generating_polled
-                else:
-                    dom_gen_dc = _eval_bool_or_none(active_runner, page_id, GENERATING_STATE_DOM_EXPR) is True
-                last_turn_dc = _inspect_last_assistant_turn_dom(active_runner, page_id)
-                dom_busy_dc = bool(
-                    isinstance(last_turn_dc, dict)
-                    and last_turn_dc.get("found")
-                    and last_turn_dc.get("busy")
-                )
-                if stop_ref_dc or dom_gen_dc or dom_busy_dc:
+                dc_active_gen, _, _ = _get_initial_liveness()
+                if dc_active_gen:
                     if not _save_check_reason_if_same_attempt("still_generating"):
                         return {
                             "job_id": jid,
@@ -3721,11 +3975,53 @@ def _inspect_and_rescue_one_locked(
             )
             if has_allow_ui:
                 def _block_approval(reason_code: str) -> dict[str, Any]:
-                    with bridge_server.job_lock(state_dir, jid):
-                        cur = load_job_record(state_dir, jid)
-                        cur["last_rescue_check_at"] = round(now, 3)
-                        cur["last_rescue_reason"] = f"approval_blocked:{reason_code}"
-                        save_job_record(state_dir, cur)
+                    dom_active_blk, _, last_turn_blk = _get_initial_liveness()
+                    if dom_active_blk:
+                        if not _save_check_reason_if_same_attempt("still_generating"):
+                            return {
+                                "job_id": jid,
+                                "action": "skipped_attempt_changed",
+                                "expected_attempt": target_attempt,
+                                "status": fresh_status,
+                            }
+                        return {"job_id": jid, "action": "still_generating", "status": fresh_status}
+                    blk_turn_found = bool(
+                        isinstance(last_turn_blk, dict) and last_turn_blk.get("found")
+                    )
+                    blk_turn_text = (
+                        str(last_turn_blk.get("text") or "").strip()
+                        if blk_turn_found
+                        else page_text.strip()
+                    )
+                    blk_has_thinking = _has_trailing_thinking_status_line(blk_turn_text)
+                    blk_thinking_protect = bool(
+                        (not deadline_probe)
+                        and blk_has_thinking
+                        and not find_ref(interactive_snap, DENY_BUTTON_SNAP_RE)
+                    )
+                    reap_trigger = (
+                        _reap_trigger_kind(
+                            after_render,
+                            now=now,
+                            idle_age=idle_age,
+                            idle_sec=idle_sec,
+                            stale_reap_sec=stale_reap_sec,
+                            deadline_reap_grace_sec=deadline_reap_grace_sec,
+                            allow_stale=not approval_only,
+                        )
+                        if (allow_stale_reap and not deadline_probe and not blk_thinking_protect)
+                        else None
+                    )
+                    if reap_trigger is not None:
+                        reap_res = _reap_timeout_if_eligible(
+                            allow_stale=not approval_only,
+                            reason_builder=lambda trig, _age, _cur: (
+                                f"{trig}_reaped_approval_blocked:{reason_code}"
+                            ),
+                        )
+                        if reap_res is not None:
+                            return reap_res
+                    _save_check_reason_if_same_attempt(f"approval_blocked:{reason_code}")
                     return {
                         "job_id": jid,
                         "action": "approval_blocked",
@@ -3759,7 +4055,11 @@ def _inspect_and_rescue_one_locked(
                     return _block_approval("missing_card_button_selector")
 
                 if card_kind == "tool_permission":
-                    if SENSITIVE_REVIEW_PHRASES_RE.search(card_text) or CARD_A_FIELD_RE.search(card_text):
+                    if (
+                        SENSITIVE_REVIEW_PHRASES_RE.search(card_text)
+                        or SENSITIVE_LET_GEMINI_USE_RE.search(card_text)
+                        or CARD_A_FIELD_RE.search(card_text)
+                    ):
                         return _block_approval("card_a_markers_in_tool_permission")
                     ok_approve, reason, matched_tool = verify_tool_permission_dialog(card_text)
                 elif card_kind == "sensitive_review":
@@ -3816,11 +4116,62 @@ def _inspect_and_rescue_one_locked(
                     and (not snap_still_present)
                 )
                 if not dialog_cleared:
+                    after_active_generating, _, _ = _is_page_actively_generating(
+                        active_runner,
+                        page_id,
+                        after_snap,
+                        dom_gen_hint=None,
+                        last_turn_dom=None,
+                        eval_fresh_dom=True,
+                    )
+                    if after_active_generating:
+                        if not _save_check_reason_if_same_attempt("still_generating"):
+                            return {
+                                "job_id": jid,
+                                "action": "skipped_attempt_changed",
+                                "expected_attempt": target_attempt,
+                                "status": fresh_status,
+                            }
+                        return {"job_id": jid, "action": "still_generating", "status": fresh_status}
+                    now_unconf = now_fn()
+                    unconf_idle_age, _ = _job_idle_age_sec(
+                        after_render, state_dir, now=now_unconf
+                    )
+                    unconf_trigger = (
+                        _reap_trigger_kind(
+                            after_render,
+                            now=now_unconf,
+                            idle_age=unconf_idle_age,
+                            idle_sec=idle_sec,
+                            stale_reap_sec=stale_reap_sec,
+                            deadline_reap_grace_sec=deadline_reap_grace_sec,
+                            allow_stale=not approval_only,
+                        )
+                        if (allow_stale_reap and not deadline_probe)
+                        else None
+                    )
+                    if unconf_trigger is not None:
+                        reap_res = _reap_timeout_if_eligible(
+                            allow_stale=not approval_only,
+                            reason_builder=lambda trig, _age, _cur: (
+                                f"{trig}_reaped_approval_unconfirmed:{matched_tool}"
+                            ),
+                        )
+                        if reap_res is not None:
+                            return reap_res
+                    auto_approvals_val = 0
                     with bridge_server.job_lock(state_dir, jid):
                         cur = load_job_record(state_dir, jid)
-                        cur["last_rescue_check_at"] = round(now, 3)
-                        cur["last_rescue_reason"] = f"approval_unconfirmed:{matched_tool}"
-                        save_job_record(state_dir, cur)
+                        auto_approvals_val = int(cur.get("auto_approvals", 0) or 0)
+                        cur_att = int(cur.get("active_attempt", cur.get("attempt", 1)) or 1)
+                        if (
+                            cur_att == target_attempt
+                            and str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES
+                        ):
+                            cur["last_rescue_check_at"] = round(now_unconf, 3)
+                            cur["last_rescue_reason"] = f"approval_unconfirmed:{matched_tool}"
+                            cur.pop("deadline_probe_deferred_reason", None)
+                            save_job_record(state_dir, cur)
                     return {
                         "job_id": jid,
                         "action": "approval_unconfirmed",
@@ -3828,7 +4179,7 @@ def _inspect_and_rescue_one_locked(
                         "tool": matched_tool,
                         "dialog_cleared": False,
                         "reason": "approval_dialog_not_cleared_after_click",
-                        "auto_approvals": int(cur.get("auto_approvals", 0) or 0),
+                        "auto_approvals": auto_approvals_val,
                         "status": fresh_status,
                     }
                 reason_tag = (
@@ -3836,27 +4187,36 @@ def _inspect_and_rescue_one_locked(
                     if card_kind == "tool_permission"
                     else f"auto_approved:{matched_tool}"
                 )
+                auto_approvals_after = 0
                 with bridge_server.job_lock(state_dir, jid):
                     cur = load_job_record(state_dir, jid)
-                    cur["auto_approvals"] = int(cur.get("auto_approvals", 0) or 0) + 1
-                    cur["last_rescue_at"] = round(now, 3)
-                    cur["last_rescue_check_at"] = round(now, 3)
-                    cur["last_rescue_reason"] = reason_tag
-                    save_job_record(state_dir, cur)
+                    auto_approvals_after = int(cur.get("auto_approvals", 0) or 0)
+                    cur_att = int(cur.get("active_attempt", cur.get("attempt", 1)) or 1)
+                    if (
+                        cur_att == target_attempt
+                        and str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES
+                    ):
+                        now_app = now_fn()
+                        auto_approvals_after += 1
+                        cur["auto_approvals"] = auto_approvals_after
+                        cur["last_rescue_at"] = round(now_app, 3)
+                        cur["last_rescue_check_at"] = round(now_app, 3)
+                        cur["last_rescue_reason"] = reason_tag
+                        save_job_record(state_dir, cur)
                 return {
                     "job_id": jid,
                     "action": "approved",
                     "card_kind": card_kind,
                     "tool": matched_tool,
                     "dialog_cleared": True,
-                    "auto_approvals": int(cur["auto_approvals"]),
+                    "auto_approvals": auto_approvals_after,
                     "status": fresh_status,
                 }
 
-            # Inspect last assistant turn state via DOM (preferred) with fallback to page_text.
-            last_turn_dom = _inspect_last_assistant_turn_dom(active_runner, page_id)
+            # Inspect last assistant turn state via DOM (preferred) with fallback to page_text,
+            # reusing the shared liveness helper (zero duplicate CDP evals).
+            dom_active_generating, dom_generating, last_turn_dom = _get_initial_liveness()
             dom_turn_found = bool(isinstance(last_turn_dom, dict) and last_turn_dom.get("found"))
-            dom_turn_busy = bool(dom_turn_found and last_turn_dom.get("busy"))
             last_turn_text = (
                 str(last_turn_dom.get("text") or "").strip()
                 if dom_turn_found
@@ -3864,16 +4224,10 @@ def _inspect_and_rescue_one_locked(
             )
             last_turn_tail = last_turn_text[-1500:]
 
-            # Branch 3: Cloud still actively generating (strict active controls/DOM).
-            stop_ref = find_ref(interactive_snap, STOP_GENERATING_RE)
-            if dom_generating_polled is not None:
-                dom_generating = dom_generating_polled
-            else:
-                dom_generating = _eval_bool_or_none(active_runner, page_id, GENERATING_STATE_DOM_EXPR) is True
-            dom_active_generating = bool(stop_ref or dom_generating or dom_turn_busy)
+            has_thinking_text = _has_trailing_thinking_status_line(last_turn_text)
 
-            # Dispatched (0-call) jobs ONLY unlock Card A/B permission dialogs or confirm live
-            # generating state; never nudge or stale-reap them!
+            # Dispatched (0-call) jobs unlock Card A/B permission dialogs or confirm live
+            # generating state; only reap after deadline_at + grace when not generating!
             if approval_only:
                 if dom_active_generating:
                     if not _save_check_reason_if_same_attempt("still_generating"):
@@ -3884,6 +4238,29 @@ def _inspect_and_rescue_one_locked(
                             "status": fresh_status,
                         }
                     return {"job_id": jid, "action": "still_generating", "status": fresh_status}
+                if (
+                    allow_stale_reap
+                    and not deadline_probe
+                    and not has_thinking_text
+                    and _reap_trigger_kind(
+                        after_render,
+                        now=now,
+                        idle_age=idle_age,
+                        idle_sec=idle_sec,
+                        stale_reap_sec=stale_reap_sec,
+                        deadline_reap_grace_sec=deadline_reap_grace_sec,
+                        allow_stale=False,
+                    )
+                    == "deadline"
+                ):
+                    reap_res = _reap_timeout_if_eligible(
+                        allow_stale=False,
+                        reason_builder=lambda _trig, age, _cur: (
+                            f"deadline_reaped_dispatched_idle_{int(age)}s"
+                        ),
+                    )
+                    if reap_res is not None:
+                        return reap_res
                 _save_check_reason_if_same_attempt("dispatched_no_approval_dialog")
                 return {
                     "job_id": jid,
@@ -3897,7 +4274,10 @@ def _inspect_and_rescue_one_locked(
                 find_ref(interactive_snap, DENY_BUTTON_SNAP_RE)
                 or AWAITING_HUMAN_INPUT_RE.search(last_turn_tail)
             )
-            has_thinking_text = _has_trailing_thinking_status_line(last_turn_text)
+            has_thinking_blocking_confirm = bool(
+                find_ref(interactive_snap, DENY_BUTTON_SNAP_RE)
+                or AWAITING_HUMAN_INPUT_CORE_RE.search(last_turn_tail)
+            )
             if dom_active_generating:
                 if not _save_check_reason_if_same_attempt("still_generating"):
                     return {
@@ -3907,7 +4287,7 @@ def _inspect_and_rescue_one_locked(
                         "status": fresh_status,
                     }
                 return {"job_id": jid, "action": "still_generating", "status": "running"}
-            if (not deadline_probe) and has_thinking_text and not has_human_confirm_signal:
+            if (not deadline_probe) and has_thinking_text and not has_thinking_blocking_confirm:
                 if not _save_check_reason_if_same_attempt("still_generating_text"):
                     return {
                         "job_id": jid,
@@ -4003,10 +4383,54 @@ def _inspect_and_rescue_one_locked(
                 and not has_thinking_text
                 and _has_last_turn_completion_stop(last_turn_text)
             )
-            if box_ref and has_stopped_evidence and nudges < max(0, int(max_nudges)):
+            deadline_expired = _is_job_deadline_expired(after_render, now=now)
+            if (
+                box_ref
+                and has_stopped_evidence
+                and nudges < max(0, int(max_nudges))
+                and not deadline_expired
+            ):
                 if last_nudge_at > 0 and (now - last_nudge_at) < float(idle_sec):
                     _save_check_reason_if_same_attempt("nudge_cooldown")
                     return {"job_id": jid, "action": "nudge_cooldown", "status": "running"}
+
+                def _abort_nudge_if_deadline_expired() -> dict[str, Any] | None:
+                    now_chk = now_fn()
+                    latest_rec = load_job_record(state_dir, jid)
+                    if not _is_job_deadline_expired(latest_rec, now=now_chk):
+                        return None
+                    chk_idle_age, _ = _job_idle_age_sec(latest_rec, state_dir, now=now_chk)
+                    chk_trigger = (
+                        _reap_trigger_kind(
+                            latest_rec,
+                            now=now_chk,
+                            idle_age=chk_idle_age,
+                            idle_sec=idle_sec,
+                            stale_reap_sec=stale_reap_sec,
+                            deadline_reap_grace_sec=deadline_reap_grace_sec,
+                            allow_stale=True,
+                        )
+                        if (allow_stale_reap and not deadline_probe)
+                        else None
+                    )
+                    if chk_trigger is not None:
+                        reap_res_chk = _reap_timeout_if_eligible(
+                            allow_stale=True,
+                            reason_builder=lambda trig, age, cur: (
+                                f"stale_reaped_idle_{int(age)}s_nudges_{int(cur.get('rescue_nudges', nudges) or 0)}"
+                                if trig == "stale"
+                                else f"deadline_reaped_idle_{int(age)}s_nudges_{int(cur.get('rescue_nudges', nudges) or 0)}"
+                            ),
+                        )
+                        if reap_res_chk is not None:
+                            return reap_res_chk
+                    _save_check_reason_if_same_attempt("deadline_expired_waiting_reap")
+                    return {
+                        "job_id": jid,
+                        "action": "noop",
+                        "reason": "deadline_expired_waiting_reap",
+                        "status": str(latest_rec.get("status") or fresh_status),
+                    }
 
                 # Pre-action fresh recheck right before filling/sending nudge.
                 abort_res = _pre_action_recheck(
@@ -4016,9 +4440,19 @@ def _inspect_and_rescue_one_locked(
                     if abort_res.get("action") == "already_done":
                         notify_terminal_after_unlock = True
                     return abort_res
+                dl_abort_pre_fill = _abort_nudge_if_deadline_expired()
+                if dl_abort_pre_fill is not None:
+                    return dl_abort_pre_fill
 
+                app_name = (
+                    str(
+                        (cfg or {}).get("bridge_app_name")
+                        or bridge_server.DEFAULT_BRIDGE_APP_NAME
+                    ).strip()
+                    or bridge_server.DEFAULT_BRIDGE_APP_NAME
+                )
                 nudge_text = (
-                    f"请继续完成剩余步骤；长命令请先 write_file 写脚本再运行，"
+                    f"请调用 @{app_name} 继续完成剩余步骤；长命令请先 write_file 写脚本再运行，"
                     f"全部验收通过后请立即调用 submit_done（job_id={jid}, attempt={target_attempt}）正式交卷。"
                 )
                 fill_res = active_runner(
@@ -4039,17 +4473,28 @@ def _inspect_and_rescue_one_locked(
                         if abort_send.get("action") == "already_done":
                             notify_terminal_after_unlock = True
                         return abort_send
+                    dl_abort_pre_send = _abort_nudge_if_deadline_expired()
+                    if dl_abort_pre_send is not None:
+                        return dl_abort_pre_send
                     active_runner(["click", "--page", page_id, "--element", send_ref, "--json"])
                     sleep_fn(1.0)
+                    new_nudges = nudges
                     with bridge_server.job_lock(state_dir, jid):
                         cur = load_job_record(state_dir, jid)
-                        new_nudges = int(cur.get("rescue_nudges", 0) or 0) + 1
-                        cur["rescue_nudges"] = new_nudges
-                        cur["last_nudge_at"] = round(now, 3)
-                        cur["last_rescue_at"] = round(now, 3)
-                        cur["last_rescue_check_at"] = round(now, 3)
-                        cur["last_rescue_reason"] = f"nudged_{new_nudges}_of_{max_nudges}"
-                        save_job_record(state_dir, cur)
+                        new_nudges = int(cur.get("rescue_nudges", 0) or 0)
+                        cur_att = int(cur.get("active_attempt", cur.get("attempt", 1)) or 1)
+                        if (
+                            cur_att == target_attempt
+                            and str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES
+                        ):
+                            now_nudge = now_fn()
+                            new_nudges += 1
+                            cur["rescue_nudges"] = new_nudges
+                            cur["last_nudge_at"] = round(now_nudge, 3)
+                            cur["last_rescue_at"] = round(now_nudge, 3)
+                            cur["last_rescue_check_at"] = round(now_nudge, 3)
+                            cur["last_rescue_reason"] = f"nudged_{new_nudges}_of_{max_nudges}"
+                            save_job_record(state_dir, cur)
                     return {
                         "job_id": jid,
                         "action": "nudged",
@@ -4057,80 +4502,37 @@ def _inspect_and_rescue_one_locked(
                         "status": "running",
                     }
 
-            # Branch 4b: Nudges exhausted or stuck beyond stale_reap_sec -> re-verify live activity
+            # Branch 4b: Stuck beyond stale_reap_sec or deadline_at + grace -> re-verify live activity
             # inside job_lock before marking timeout so mid-render bridge calls are never killed!
-            if (
-                allow_stale_reap
-                and not deadline_probe
-                and idle_age is not None
-                and idle_age >= float(stale_reap_sec)
-            ):
-                stale_abort: dict[str, Any] | None = None
-                reason = f"stale_reaped_idle_{int(idle_age)}s_nudges_{nudges}"
-                with bridge_server.job_lock(state_dir, jid):
-                    cur = load_job_record(state_dir, jid)
-                    now_lock = now_fn()
-                    cur_att = int(cur.get("active_attempt", cur.get("attempt", 1)) or 1)
-                    if cur_att != target_attempt:
-                        stale_abort = {
-                            "job_id": jid,
-                            "action": "skipped_attempt_changed",
-                            "expected_attempt": target_attempt,
-                            "actual_attempt": cur_att,
-                            "status": cur.get("status"),
-                        }
-                    elif read_verified_done(cur) is not None:
-                        cur["status"] = "done"
-                        cur.setdefault("finished_at", round(now_lock, 3))
-                        save_job_record(state_dir, cur)
-                        notify_terminal_after_unlock = True
-                        stale_abort = {"job_id": jid, "action": "already_done", "status": "done"}
-                    elif str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
-                        lock_active_cmds = read_active_commands_by_job(state_dir, now_fn=now_fn)
-                        fresh_idle_age, _ = _job_idle_age_sec(cur, state_dir, now=now_lock)
-                        fresh_call_age, _ = _job_recent_bridge_call_age_sec(
-                            cur, state_dir, now=now_lock
-                        )
-                        if lock_active_cmds.get(jid, 0) > 0:
-                            stale_abort = {
-                                "job_id": jid,
-                                "action": "skipped_active_commands",
-                                "active_cmds_count": lock_active_cmds[jid],
-                                "status": str(cur.get("status") or fresh_status),
-                            }
-                        elif (
-                            fresh_idle_age is None
-                            or fresh_idle_age < float(stale_reap_sec)
-                            or (fresh_call_age is not None and fresh_call_age < float(idle_sec))
-                        ):
-                            stale_abort = {
-                                "job_id": jid,
-                                "action": "skipped_not_idle",
-                                "idle_age_sec": round(fresh_idle_age, 1)
-                                if fresh_idle_age is not None
-                                else None,
-                                "status": str(cur.get("status") or fresh_status),
-                            }
-                        else:
-                            reason = f"stale_reaped_idle_{int(fresh_idle_age)}s_nudges_{nudges}"
-                            cur["status"] = "timeout"
-                            cur["finished_at"] = round(now_lock, 3)
-                            cur["last_rescue_check_at"] = round(now_lock, 3)
-                            cur["last_rescue_reason"] = reason
-                            cur.pop("deadline_probe_deferred_reason", None)
-                            save_job_record(state_dir, cur)
-                            notify_terminal_after_unlock = True
-                if stale_abort is not None:
-                    return stale_abort
-                return {
-                    "job_id": jid,
-                    "action": "reaped_timeout",
-                    "reason": reason,
-                    "status": "timeout",
-                }
+            reap_trigger_4b = (
+                _reap_trigger_kind(
+                    after_render,
+                    now=now,
+                    idle_age=idle_age,
+                    idle_sec=idle_sec,
+                    stale_reap_sec=stale_reap_sec,
+                    deadline_reap_grace_sec=deadline_reap_grace_sec,
+                    allow_stale=True,
+                )
+                if (allow_stale_reap and not deadline_probe)
+                else None
+            )
+            if reap_trigger_4b is not None:
+                reap_res = _reap_timeout_if_eligible(
+                    allow_stale=True,
+                    reason_builder=lambda trig, age, cur: (
+                        f"stale_reaped_idle_{int(age)}s_nudges_{int(cur.get('rescue_nudges', nudges) or 0)}"
+                        if trig == "stale"
+                        else f"deadline_reaped_idle_{int(age)}s_nudges_{int(cur.get('rescue_nudges', nudges) or 0)}"
+                    ),
+                )
+                if reap_res is not None:
+                    return reap_res
 
             if has_human_confirm_signal:
                 noop_reason = "awaiting_human_input_or_confirmation"
+            elif deadline_expired:
+                noop_reason = "deadline_expired_waiting_reap"
             elif nudges >= max_nudges:
                 noop_reason = "nudges_exhausted_waiting_reap"
             elif box_ref and not has_stopped_evidence:
@@ -4158,6 +4560,7 @@ def rescue_jobs(
     max_nudges: int = DEFAULT_RESCUE_MAX_NUDGES,
     stale_reap_sec: float = DEFAULT_STALE_REAP_SEC,
     render_timeout_sec: float = DEFAULT_RESCUE_RENDER_TIMEOUT_SEC,
+    deadline_reap_grace_sec: float = DEFAULT_DEADLINE_REAP_GRACE_SEC,
     runner: OrcaRunner | None = None,
     driver: str | None = None,
     cdp_runner_factory: Callable[[int], Any] | None = None,
@@ -4289,6 +4692,7 @@ def rescue_jobs(
                 max_nudges=max_nudges,
                 stale_reap_sec=stale_reap_sec,
                 render_timeout_sec=render_timeout_sec,
+                deadline_reap_grace_sec=deadline_reap_grace_sec,
                 runner=runner,
                 runner_provider=_get_cdp_runner if (runner is None and eff_driver == "cdp") else None,
                 driver=eff_driver,
@@ -6761,6 +7165,9 @@ def _cmd_rescue(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         idle_sec=args.idle_sec,
         max_nudges=args.max_nudges,
         stale_reap_sec=args.stale_reap_sec,
+        deadline_reap_grace_sec=getattr(
+            args, "deadline_reap_grace_sec", DEFAULT_DEADLINE_REAP_GRACE_SEC
+        ),
         max_jobs=args.max_jobs,
         lock_timeout_sec=lock_timeout,
         skip_on_lock_busy=skip_busy,
@@ -6997,6 +7404,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_rescue.add_argument("--idle-sec", type=float, default=DEFAULT_RESCUE_IDLE_SEC)
     p_rescue.add_argument("--max-nudges", type=int, default=DEFAULT_RESCUE_MAX_NUDGES)
     p_rescue.add_argument("--stale-reap-sec", type=float, default=DEFAULT_STALE_REAP_SEC)
+    p_rescue.add_argument(
+        "--deadline-reap-grace-sec",
+        type=float,
+        default=DEFAULT_DEADLINE_REAP_GRACE_SEC,
+    )
     p_rescue.add_argument(
         "--max-jobs",
         type=int,

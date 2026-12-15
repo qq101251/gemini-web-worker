@@ -46,6 +46,7 @@ DEFAULT_RESCUE_MAX_JOBS = 2
 DEFAULT_RESCUE_LOCK_TIMEOUT_SEC = 2.0
 DEFAULT_RESCUE_RENDER_TIMEOUT_SEC = 8.0
 DEFAULT_STALE_REAP_SEC = 3600.0
+DEFAULT_DEADLINE_REAP_GRACE_SEC = web_worker.DEFAULT_DEADLINE_REAP_GRACE_SEC
 
 
 def compute_backoff(
@@ -674,6 +675,7 @@ def run_keeper(
     rescue_lock_timeout_sec: float = DEFAULT_RESCUE_LOCK_TIMEOUT_SEC,
     rescue_render_timeout_sec: float = DEFAULT_RESCUE_RENDER_TIMEOUT_SEC,
     stale_reap_sec: float = DEFAULT_STALE_REAP_SEC,
+    deadline_reap_grace_sec: float = DEFAULT_DEADLINE_REAP_GRACE_SEC,
     rescue_fn: Callable[..., dict[str, Any]] | None = None,
     popen_fn: Callable[..., Any] = subprocess.Popen,
     healthz_fn: Callable[[str, int], bool] = probe_local_healthz,
@@ -754,6 +756,7 @@ def run_keeper(
                     idle_sec=rescue_idle_sec,
                     max_nudges=rescue_max_nudges,
                     stale_reap_sec=stale_reap_sec,
+                    deadline_reap_grace_sec=deadline_reap_grace_sec,
                     max_jobs=rescue_max_jobs,
                     lock_timeout_sec=rescue_lock_timeout_sec,
                     skip_on_lock_busy=True,
