@@ -65,6 +65,8 @@ DEFAULT_CDP_PORT_BASE = 19220
 DEFAULT_CDP_WINDOW_SIZE = "1280,900"
 DEFAULT_CDP_RPC_TIMEOUT_SEC = 45.0
 DEFAULT_CDP_STARTUP_TIMEOUT_SEC = 20.0
+DEFAULT_CDP_PROBE_TIMEOUT_SEC = 6.0
+DEFAULT_CDP_WS_VERIFY_TIMEOUT_SEC = 6.0
 MAX_WS_HEADER_BYTES = 64 * 1024
 MAX_WS_FRAME_BYTES = 64 * 1024 * 1024
 
@@ -1178,6 +1180,121 @@ def get_process_creation_time(pid: int) -> int | None:
     return None
 
 
+def is_pid_descendant_of(
+    child_pid: int,
+    ancestor_pid: int,
+    *,
+    max_depth: int = 32,
+) -> bool | None:
+    """Return True if `child_pid` is `ancestor_pid` or a descendant, False if confirmed not, or None if unknown."""
+    if (
+        not isinstance(child_pid, int)
+        or isinstance(child_pid, bool)
+        or child_pid <= 0
+        or not isinstance(ancestor_pid, int)
+        or isinstance(ancestor_pid, bool)
+        or ancestor_pid <= 0
+    ):
+        return False
+    if child_pid == ancestor_pid:
+        return True
+    limit = max(1, int(max_depth))
+
+    if os.name == "nt":
+        TH32CS_SNAPPROCESS = 0x00000002
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        class _PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+            k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+            k32.Process32FirstW.restype = wintypes.BOOL
+            k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+            k32.Process32NextW.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+
+            snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+            if not snap or snap == INVALID_HANDLE_VALUE:
+                return None
+            ppid_map: dict[int, int] = {}
+            try:
+                entry = _PROCESSENTRY32W()
+                entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+                if not k32.Process32FirstW(snap, ctypes.byref(entry)):
+                    return None
+                while True:
+                    ppid_map[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+                    entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+                    if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                        break
+            finally:
+                k32.CloseHandle(snap)
+        except Exception:
+            return None
+
+        visited: set[int] = {child_pid}
+        cur = child_pid
+        for _ in range(limit):
+            parent = ppid_map.get(cur)
+            if parent is None or parent <= 0 or parent == cur:
+                return False
+            if parent == ancestor_pid:
+                return True
+            if parent in visited:
+                return False
+            visited.add(parent)
+            cur = parent
+        return False
+
+    if not Path("/proc").is_dir():
+        return None
+    visited_posix: set[int] = {child_pid}
+    cur_posix = child_pid
+    for _ in range(limit):
+        proc_stat = Path(f"/proc/{cur_posix}/stat")
+        try:
+            raw = proc_stat.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
+        rparen = raw.rfind(")")
+        if rparen == -1:
+            return None
+        fields = raw[rparen + 2 :].split()
+        if len(fields) < 2:
+            return None
+        try:
+            parent_posix = int(fields[1])
+        except ValueError:
+            return None
+        if parent_posix <= 0 or parent_posix == cur_posix:
+            return False
+        if parent_posix == ancestor_pid:
+            return True
+        if parent_posix in visited_posix:
+            return False
+        visited_posix.add(parent_posix)
+        cur_posix = parent_posix
+    return False
+
+
 def get_process_cmdline(pid: int) -> str | None:
     """Return full command line of process `pid` (fast NtQueryInformationProcess on Windows)."""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
@@ -1363,7 +1480,7 @@ def verify_cdp_ws_identity(
     expected_port: int,
     *,
     expected_browser_version: str | None = None,
-    timeout: float = 2.0,
+    timeout: float = DEFAULT_CDP_WS_VERIFY_TIMEOUT_SEC,
 ) -> tuple[bool, str]:
     """Connect to local CDP WS target and verify `Browser.getVersion` matches the expected browser."""
     if not verify_cdp_ws_target_matches_port(ws_url, expected_port):
@@ -2057,7 +2174,7 @@ class CDPClient:
 def probe_cdp_endpoint(
     endpoint_url: str,
     *,
-    timeout: float = 3.0,
+    timeout: float = DEFAULT_CDP_PROBE_TIMEOUT_SEC,
     opener: urllib.request.OpenerDirector | None = None,
 ) -> dict[str, Any]:
     """Probe an HTTP or WS CDP endpoint, returning connectivity, browser version, WS URL, and tab count."""
@@ -2346,6 +2463,29 @@ class ChromeAccountManager:
                     return cand
         return None
 
+    def check_local_port_listener(self, account: int) -> tuple[str, int | None, str]:
+        """Read-only check whether local CDP port is unowned ('none'), verified ours ('managed'), or 'foreign'."""
+        acc = int(account)
+        if self.is_external(acc):
+            return "none", None, "external_endpoint"
+        port = self.account_port(acc)
+        profile_dir = self.account_profile_dir(acc)
+        listener_pid = find_listening_pid_on_port(port)
+        if listener_pid is None:
+            return "none", None, f"no_listener_on_port_{port}"
+        exp_ct = self._expected_creation_time(acc, listener_pid)
+        ok_proc, proc_reason = verify_managed_process_identity(
+            listener_pid,
+            profile_dir,
+            port,
+            expected_creation_time=exp_ct,
+            browser_exe=self.browser_exe,
+            require_port_listener=False,
+        )
+        if ok_proc:
+            return "managed", listener_pid, "verified"
+        return "foreign", listener_pid, f"foreign_process_on_port_{port}:{proc_reason}"
+
     def verify_local_endpoint_ownership(
         self,
         account: int,
@@ -2354,6 +2494,7 @@ class ChromeAccountManager:
         verify_ws: bool = True,
         expected_pid: int | None = None,
         expected_creation_time: int | None = None,
+        timeout: float = DEFAULT_CDP_WS_VERIFY_TIMEOUT_SEC,
     ) -> tuple[bool, int | None, str]:
         """Strictly verify local CDP port listener, process identity, profile dir, and WS target."""
         acc = int(account)
@@ -2361,7 +2502,12 @@ class ChromeAccountManager:
             return False, None, "external_endpoint_not_locally_managed"
         profile_dir = self.account_profile_dir(acc)
         port = self.account_port(acc)
-        probe = probe_res if isinstance(probe_res, dict) else self.probe_account(acc, timeout=2.0)
+        eff_timeout = max(0.1, float(timeout))
+        probe = (
+            probe_res
+            if isinstance(probe_res, dict)
+            else self.probe_account(acc, timeout=eff_timeout)
+        )
         if not probe.get("ok"):
             return False, None, str(probe.get("error") or "endpoint_unreachable")
 
@@ -2401,7 +2547,7 @@ class ChromeAccountManager:
                 ws_url,
                 port,
                 expected_browser_version=str(probe.get("browser_version") or "") or None,
-                timeout=2.0,
+                timeout=eff_timeout,
             )
             if not ok_ws:
                 return False, None, ws_reason
@@ -2436,7 +2582,9 @@ class ChromeAccountManager:
             return 0
         return send_process_windows_to_bottom(target_pid)
 
-    def probe_account(self, account: int, *, timeout: float = 3.0) -> dict[str, Any]:
+    def probe_account(
+        self, account: int, *, timeout: float = DEFAULT_CDP_PROBE_TIMEOUT_SEC
+    ) -> dict[str, Any]:
         acc = int(account)
         ext = self.external_endpoint(acc)
         ep = ext or self.endpoint_url(acc)
@@ -2667,12 +2815,16 @@ class ChromeAccountManager:
         start_url: str = "about:blank",
         popen_fn: Callable[..., Any] | None = None,
         bind_job_object: bool = False,
+        probe_timeout_sec: float = DEFAULT_CDP_PROBE_TIMEOUT_SEC,
+        startup_timeout_sec: float | None = None,
     ) -> dict[str, Any]:
         """Ensure account's CDP endpoint is reachable (adopt verified existing or launch isolated Chrome)."""
         acc = int(account)
+        eff_probe_timeout = max(0.1, float(probe_timeout_sec))
+        ws_timeout = max(DEFAULT_CDP_WS_VERIFY_TIMEOUT_SEC, eff_probe_timeout)
         ext = self.external_endpoint(acc)
         if ext:
-            probe = self.probe_account(acc, timeout=4.0)
+            probe = self.probe_account(acc, timeout=eff_probe_timeout)
             if not probe.get("ok"):
                 raise RuntimeError(
                     f"External CDP endpoint for account {acc} is unreachable ({self.safe_endpoint_url(acc)}): "
@@ -2687,29 +2839,101 @@ class ChromeAccountManager:
                 "refusing to touch or launch background Chrome"
             )
 
-        probe = self.probe_account(acc, timeout=2.0)
-        if probe.get("ok"):
+        def _finalize_adopted(probe_res: dict[str, Any], pid: int) -> dict[str, Any]:
+            if visible_interactive:
+                bring_process_windows_to_front(pid)
+            else:
+                self.push_account_to_bottom(acc, pid=pid)
+            probe_res["adopted"] = True
+            probe_res["pid"] = pid
+            return probe_res
+
+        def _try_verify_and_adopt(probe_res: dict[str, Any]) -> tuple[dict[str, Any] | None, bool, str]:
             owned_ok, owned_pid, owned_reason = self.verify_local_endpoint_ownership(
-                acc, probe, verify_ws=True
+                acc, probe_res, verify_ws=True, timeout=ws_timeout
             )
-            if not owned_ok or owned_pid is None:
+            if owned_ok and owned_pid is not None:
+                return _finalize_adopted(probe_res, owned_pid), False, "verified"
+            if "CDP WS identity check failed" in owned_reason:
+                l_state_ws, _l_pid_ws, _l_reason_ws = self.check_local_port_listener(acc)
+                if l_state_ws == "managed":
+                    # Transient WS timeout on verified managed Chrome -> retry once before treating as busy.
+                    owned_ok2, owned_pid2, owned_reason2 = self.verify_local_endpoint_ownership(
+                        acc, probe_res, verify_ws=True, timeout=ws_timeout
+                    )
+                    if owned_ok2 and owned_pid2 is not None:
+                        return _finalize_adopted(probe_res, owned_pid2), False, "verified"
+                    if "CDP WS identity check failed" in owned_reason2:
+                        l_state_ws2, _l_pid_ws2, _l_reason_ws2 = self.check_local_port_listener(acc)
+                        if l_state_ws2 == "managed":
+                            return None, True, owned_reason2
+                    owned_reason = owned_reason2
+            return None, False, owned_reason
+
+        probe = self.probe_account(acc, timeout=eff_probe_timeout)
+        managed_ws_busy = False
+        if probe.get("ok"):
+            adopted_res, managed_ws_busy, owned_reason = _try_verify_and_adopt(probe)
+            if adopted_res is not None:
+                return adopted_res
+            if not managed_ws_busy:
                 raise PermissionError(
                     f"Account {acc} local CDP port {self.account_port(acc)} failed ownership verification "
                     f"({owned_reason}); refusing to adopt or control foreign process"
                 )
-            if visible_interactive:
-                bring_process_windows_to_front(owned_pid)
-            else:
-                self.push_account_to_bottom(acc, pid=owned_pid)
-            probe["adopted"] = True
-            probe["pid"] = owned_pid
-            return probe
+
+        port = self.account_port(acc)
+        l_state, l_pid, l_reason = self.check_local_port_listener(acc)
+        if l_state == "foreign":
+            raise PermissionError(
+                f"Refusing to launch account {acc} on port {port}: "
+                f"foreign process listening (pid={l_pid}, reason={l_reason})"
+            )
+
+        if l_state == "managed":
+            eff_wait = max(
+                0.0,
+                float(startup_timeout_sec if startup_timeout_sec is not None else self.startup_timeout_sec),
+            )
+            deadline = time.monotonic() + eff_wait
+            while time.monotonic() < deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                time.sleep(min(0.5, remaining))
+                retry_probe = self.probe_account(acc, timeout=eff_probe_timeout)
+                if retry_probe.get("ok"):
+                    owned_ok, owned_pid, owned_reason = self.verify_local_endpoint_ownership(
+                        acc, retry_probe, verify_ws=True, timeout=ws_timeout
+                    )
+                    if owned_ok and owned_pid is not None:
+                        return _finalize_adopted(retry_probe, owned_pid)
+                    if "CDP WS identity check failed" not in owned_reason:
+                        raise PermissionError(
+                            f"Account {acc} local CDP port {port} failed ownership verification "
+                            f"({owned_reason}); refusing to adopt or control foreign process"
+                        )
+                l_state, l_pid, l_reason = self.check_local_port_listener(acc)
+                if l_state == "foreign":
+                    raise PermissionError(
+                        f"Refusing to launch account {acc} on port {port}: "
+                        f"foreign process listening (pid={l_pid}, reason={l_reason})"
+                    )
+                if l_state == "none":
+                    break
+
+            if l_state == "managed":
+                raise TimeoutError(
+                    f"Managed Chrome for account {acc} (pid={l_pid}) is listening on port {port} "
+                    f"but did not respond to CDP within {eff_wait:.1f}s; refusing to launch duplicate Chrome"
+                )
 
         return self.launch_account(
             acc,
             visible_interactive=visible_interactive,
             start_url=start_url,
             wait_ready=True,
+            startup_timeout_sec=startup_timeout_sec,
             popen_fn=popen_fn,
             bind_job_object=bind_job_object,
         )
@@ -2851,6 +3075,71 @@ class ChromeAccountManager:
             self._clear_pid_record(acc)
             return True, None
         return False, "; ".join(errors) or f"account {acc} Chrome pids still alive: {remaining}"
+
+    def terminate_verified_managed_pid(
+        self,
+        account: int,
+        pid: int,
+        *,
+        timeout_sec: float = 5.0,
+    ) -> tuple[bool, str | None]:
+        """Precisely terminate one verified managed Chrome PID tree (never external/login, never `/IM chrome.exe`)."""
+        acc = int(account)
+        if self.is_external(acc):
+            return False, "external_endpoint_not_managed"
+        if is_login_active(self.state_dir, acc):
+            return False, "login_active"
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return False, "invalid_pid"
+
+        profile_dir = self.account_profile_dir(acc)
+        port = self.account_port(acc)
+        exp_ct = self._expected_creation_time(acc, pid)
+        ok_id, id_reason = verify_managed_process_identity(
+            pid,
+            profile_dir,
+            port,
+            expected_creation_time=exp_ct,
+            browser_exe=self.browser_exe,
+            require_port_listener=False,
+        )
+        if not ok_id:
+            return False, f"identity_verification_failed:{id_reason}"
+
+        err: str | None = None
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                    timeout=10,
+                )
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except Exception as exc:
+            err = str(exc)
+
+        deadline = time.monotonic() + max(0.2, float(timeout_sec))
+        while is_pid_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+
+        if is_pid_alive(pid) and os.name != "nt":
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except Exception as exc:
+                err = err or str(exc)
+            kill_deadline = time.monotonic() + 2.0
+            while is_pid_alive(pid) and time.monotonic() < kill_deadline:
+                time.sleep(0.1)
+
+        if not is_pid_alive(pid):
+            self._clear_pid_record_if_pid(acc, pid)
+            return True, None
+        return False, err or f"managed Chrome pid={pid} still alive after termination"
 
 
 # ---------------------------------------------------------------------------

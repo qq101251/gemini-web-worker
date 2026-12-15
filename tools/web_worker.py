@@ -3477,6 +3477,187 @@ def _reap_trigger_kind(
     return None
 
 
+def reap_expired_uncertain_jobs(
+    state_dir: Path | str,
+    cfg: dict[str, Any] | None = None,
+    *,
+    job_ids: list[str] | None = None,
+    expected_attempts: dict[str, int] | None = None,
+    idle_sec: float = DEFAULT_RESCUE_IDLE_SEC,
+    stale_reap_sec: float = DEFAULT_STALE_REAP_SEC,
+    deadline_reap_grace_sec: float = DEFAULT_DEADLINE_REAP_GRACE_SEC,
+    now_fn: Callable[[], float] = time.time,
+) -> list[dict[str, Any]]:
+    """Pure file/lock-state reaper for expired no-URL bridge jobs (zero browser tabs, zero AccountLock)."""
+    state_path = Path(state_dir)
+    now = now_fn()
+    active_cmds = read_active_commands_by_job(state_path, now_fn=now_fn)
+    if job_ids is not None:
+        jobs = [load_job_record(state_path, jid) for jid in job_ids]
+    else:
+        jobs = load_all_jobs(state_path)
+
+    reapable_statuses = ("uncertain", "running", "dispatched")
+    actions: list[dict[str, Any]] = []
+    for job in jobs:
+        job_status = str(job.get("status") or "").lower()
+        if job_status not in reapable_statuses:
+            continue
+        if str(job.get("backend") or "bridge").lower() != "bridge":
+            continue
+        if str(job.get("chat_url") or "").strip():
+            continue
+        jid = str(job.get("job_id") or "")
+        if not jid:
+            continue
+        target_attempt = int(job.get("active_attempt", job.get("attempt", 1)) or 1)
+        if expected_attempts is not None and jid in expected_attempts:
+            if target_attempt != int(expected_attempts[jid]):
+                continue
+
+        # 1. Verified DONE.json -> promote to done and notify after unlocking.
+        if read_verified_done(job) is not None:
+            became_done = False
+            with bridge_server.job_lock(state_path, jid):
+                cur = load_job_record(state_path, jid)
+                cur_att = int(cur.get("active_attempt", cur.get("attempt", 1)) or 1)
+                if (
+                    cur_att == target_attempt
+                    and read_verified_done(cur) is not None
+                    and str(cur.get("status") or "").lower() not in TERMINAL_JOB_STATUSES
+                ):
+                    now_lock = now_fn()
+                    cur["status"] = "done"
+                    cur.setdefault("finished_at", round(now_lock, 3))
+                    save_job_record(state_path, cur)
+                    became_done = True
+            if became_done:
+                _notify_orca_terminal_safe(state_path, jid, cfg)
+                actions.append({"job_id": jid, "action": "already_done", "status": "done"})
+            continue
+
+        # 2. Active bridge command running -> never kill.
+        if active_cmds.get(jid, 0) > 0:
+            continue
+
+        # 3. Recent bridge call on active attempt -> promote uncertain -> running, never reap.
+        last_call = read_last_bridge_call(
+            state_path, jid, attempt=target_attempt if target_attempt > 0 else None
+        )
+        recent_call_age = (
+            max(0.0, now - float(last_call["epoch"]))
+            if (last_call and isinstance(last_call.get("epoch"), (int, float)))
+            else None
+        )
+        if recent_call_age is not None and recent_call_age < float(idle_sec):
+            if job_status == "uncertain":
+                with bridge_server.job_lock(state_path, jid):
+                    cur = load_job_record(state_path, jid)
+                    cur_att = int(cur.get("active_attempt", cur.get("attempt", 1)) or 1)
+                    cur_status = str(cur.get("status") or "").lower()
+                    if (
+                        cur_att == target_attempt
+                        and cur_status == "uncertain"
+                        and cur_status not in TERMINAL_JOB_STATUSES
+                    ):
+                        cur["status"] = "running"
+                        cur["send_uncertain"] = False
+                        save_job_record(state_path, cur)
+            continue
+
+        # 4. Check deadline/stale reap trigger and re-verify everything inside job_lock.
+        idle_age, _ = _job_idle_age_sec(job, state_path, now=now)
+        trig = _reap_trigger_kind(
+            job,
+            now=now,
+            idle_age=idle_age,
+            idle_sec=idle_sec,
+            stale_reap_sec=stale_reap_sec,
+            deadline_reap_grace_sec=deadline_reap_grace_sec,
+            allow_stale=(_job_deadline_ts(job) is None),
+        )
+        if trig is None:
+            continue
+
+        became_done_lock = False
+        reaped_reason: str | None = None
+        with bridge_server.job_lock(state_path, jid):
+            cur = load_job_record(state_path, jid)
+            cur_att = int(cur.get("active_attempt", cur.get("attempt", 1)) or 1)
+            if cur_att != target_attempt:
+                continue
+            cur_status = str(cur.get("status") or "").lower()
+            if cur_status not in reapable_statuses:
+                continue
+            if str(cur.get("backend") or "bridge").lower() != "bridge":
+                continue
+            if str(cur.get("chat_url") or "").strip():
+                continue
+            if read_verified_done(cur) is not None:
+                now_lock = now_fn()
+                cur["status"] = "done"
+                cur.setdefault("finished_at", round(now_lock, 3))
+                save_job_record(state_path, cur)
+                became_done_lock = True
+            else:
+                if read_active_commands_by_job(state_path, now_fn=now_fn).get(jid, 0) > 0:
+                    continue
+                now_lock = now_fn()
+                fresh_call = read_last_bridge_call(
+                    state_path, jid, attempt=target_attempt if target_attempt > 0 else None
+                )
+                fresh_call_age = (
+                    max(0.0, now_lock - float(fresh_call["epoch"]))
+                    if (fresh_call and isinstance(fresh_call.get("epoch"), (int, float)))
+                    else None
+                )
+                if fresh_call_age is not None and fresh_call_age < float(idle_sec):
+                    if cur_status == "uncertain":
+                        cur["status"] = "running"
+                        cur["send_uncertain"] = False
+                        save_job_record(state_path, cur)
+                    continue
+                fresh_idle_age, _ = _job_idle_age_sec(cur, state_path, now=now_lock)
+                fresh_trig = _reap_trigger_kind(
+                    cur,
+                    now=now_lock,
+                    idle_age=fresh_idle_age,
+                    idle_sec=idle_sec,
+                    stale_reap_sec=stale_reap_sec,
+                    deadline_reap_grace_sec=deadline_reap_grace_sec,
+                    allow_stale=(_job_deadline_ts(cur) is None),
+                )
+                if fresh_trig is None or fresh_idle_age is None:
+                    continue
+                if cur_status == "uncertain":
+                    reaped_reason = f"{fresh_trig}_reaped_uncertain_idle_{int(fresh_idle_age)}s"
+                else:
+                    reaped_reason = (
+                        f"{fresh_trig}_reaped_no_url_{cur_status}_idle_{int(fresh_idle_age)}s"
+                    )
+                cur["status"] = "timeout"
+                cur["finished_at"] = round(now_lock, 3)
+                cur["last_rescue_check_at"] = round(now_lock, 3)
+                cur["last_rescue_reason"] = reaped_reason
+                cur.pop("deadline_probe_deferred_reason", None)
+                save_job_record(state_path, cur)
+
+        if became_done_lock:
+            _notify_orca_terminal_safe(state_path, jid, cfg)
+            actions.append({"job_id": jid, "action": "already_done", "status": "done"})
+        elif reaped_reason is not None:
+            _notify_orca_terminal_safe(state_path, jid, cfg)
+            actions.append(
+                {
+                    "job_id": jid,
+                    "action": "reaped_timeout",
+                    "reason": reaped_reason,
+                    "status": "timeout",
+                }
+            )
+    return actions
+
+
 def find_rescue_candidates(
     state_dir: Path | str,
     *,
@@ -4605,10 +4786,31 @@ def rescue_jobs(
         ]
 
     actions: list[dict[str, Any]] = []
+    handled_uncertain_ids: set[str] = set()
+    if allow_stale_reap and not deadline_probe:
+        uncertain_actions = reap_expired_uncertain_jobs(
+            state_dir,
+            cfg,
+            job_ids=job_ids,
+            expected_attempts=expected_attempts,
+            idle_sec=idle_sec,
+            stale_reap_sec=stale_reap_sec,
+            deadline_reap_grace_sec=deadline_reap_grace_sec,
+            now_fn=now_fn,
+        )
+        actions.extend(uncertain_actions)
+        handled_uncertain_ids = {
+            str(a.get("job_id") or "")
+            for a in uncertain_actions
+            if isinstance(a, dict) and a.get("job_id")
+        }
+
     eligible: list[tuple[float, dict[str, Any]]] = []
 
     for job in all_targets:
         jid = job["job_id"]
+        if jid in handled_uncertain_ids:
+            continue
         status = str(job.get("status") or "").lower()
         eligible_status, _approval_only = _is_rescue_eligible_status(
             job, state_dir, allow_dc_liveness_probe=deadline_probe
@@ -6528,7 +6730,7 @@ def _check_cdp_accounts(
     for acc in accounts:
         t0 = time.monotonic()
         raw_ep = mgr.endpoint_url(acc)
-        probe = mgr.probe_account(acc, timeout=3.0)
+        probe = mgr.probe_account(acc, timeout=cdp_driver.DEFAULT_CDP_PROBE_TIMEOUT_SEC)
         safe_ep = cdp_driver.sanitize_cdp_url(str(probe.get("endpoint") or raw_ep))
         entry: dict[str, Any] = {
             "account": acc,

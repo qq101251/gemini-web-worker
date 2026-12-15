@@ -47,6 +47,11 @@ DEFAULT_RESCUE_LOCK_TIMEOUT_SEC = 2.0
 DEFAULT_RESCUE_RENDER_TIMEOUT_SEC = 8.0
 DEFAULT_STALE_REAP_SEC = 3600.0
 DEFAULT_DEADLINE_REAP_GRACE_SEC = web_worker.DEFAULT_DEADLINE_REAP_GRACE_SEC
+DEFAULT_BROWSER_PROBE_TIMEOUT_SEC = cdp_driver.DEFAULT_CDP_PROBE_TIMEOUT_SEC
+DEFAULT_ADOPTED_PROBE_MISS_THRESHOLD = 3
+DEFAULT_MANAGED_WEDGED_THRESHOLD = 10
+DEFAULT_WS_REVERIFY_INTERVAL_SEC = 60.0
+DEFAULT_SPAWN_PORT_VERIFY_GRACE_SEC = 30.0
 
 
 def compute_backoff(
@@ -309,10 +314,17 @@ class ManagedAccountBrowser:
         popen_fn: Callable[..., Any] = subprocess.Popen,
         probe_fn: Callable[[int], dict[str, Any]] | None = None,
         verify_ownership_fn: Callable[[int, dict[str, Any]], tuple[bool, int | None, str]] | None = None,
+        listener_check_fn: Callable[[int], tuple[str, int | None, str]] | None = None,
+        is_descendant_fn: Callable[[int, int], bool | None] | None = None,
         now_fn: Callable[[], float] = time.time,
         backoff_base_sec: float = DEFAULT_BACKOFF_BASE_SEC,
         backoff_cap_sec: float = DEFAULT_BACKOFF_CAP_SEC,
         healthy_reset_sec: float = HEALTHY_UPTIME_RESET_SEC,
+        probe_timeout_sec: float = DEFAULT_BROWSER_PROBE_TIMEOUT_SEC,
+        adopted_miss_threshold: int = DEFAULT_ADOPTED_PROBE_MISS_THRESHOLD,
+        managed_wedged_threshold: int = DEFAULT_MANAGED_WEDGED_THRESHOLD,
+        ws_reverify_interval_sec: float = DEFAULT_WS_REVERIFY_INTERVAL_SEC,
+        spawn_port_verify_grace_sec: float = DEFAULT_SPAWN_PORT_VERIFY_GRACE_SEC,
     ) -> None:
         self.account = int(account)
         self.name = f"chrome-acct-{self.account}"
@@ -320,10 +332,17 @@ class ManagedAccountBrowser:
         self._popen = popen_fn
         self._probe_fn = probe_fn
         self._verify_ownership_fn = verify_ownership_fn
+        self._listener_check_fn = listener_check_fn
+        self._is_descendant_fn = is_descendant_fn
         self._now = now_fn
         self.backoff_base_sec = backoff_base_sec
         self.backoff_cap_sec = backoff_cap_sec
         self.healthy_reset_sec = healthy_reset_sec
+        self.probe_timeout_sec = max(0.1, float(probe_timeout_sec))
+        self.adopted_miss_threshold = max(1, int(adopted_miss_threshold))
+        self.managed_wedged_threshold = max(1, int(managed_wedged_threshold))
+        self.ws_reverify_interval_sec = max(0.0, float(ws_reverify_interval_sec))
+        self.spawn_port_verify_grace_sec = max(0.0, float(spawn_port_verify_grace_sec))
 
         self.proc: Any = None
         self._proc_creation_time: int | None = None
@@ -335,30 +354,211 @@ class ManagedAccountBrowser:
         self.last_exit_code: int | None = None
         self.last_error: str | None = None
         self.adopted: bool = False
+        self._adopted_miss_count: int = 0
+        self._managed_busy_misses: int = 0
+        self._adopted_pid: int | None = None
+        self._adopted_ws_url: str | None = None
+        self._last_ws_verified_at: float | None = None
+        self._last_spawn_port_check_at: float = 0.0
         self.last_probe: dict[str, Any] = {}
         self._zorder_pending: bool = False
 
-    def _verify_adopted_ownership(self, probe: dict[str, Any]) -> tuple[bool, str]:
+    def _reset_adopted_state(self) -> None:
+        self.adopted = False
+        self._adopted_miss_count = 0
+        self._managed_busy_misses = 0
+        self._adopted_pid = None
+        self._adopted_ws_url = None
+        self._last_ws_verified_at = None
+
+    def _is_descendant(self, child_pid: int, ancestor_pid: int) -> bool | None:
+        if self._is_descendant_fn is not None:
+            return self._is_descendant_fn(child_pid, ancestor_pid)
+        return cdp_driver.is_pid_descendant_of(child_pid, ancestor_pid)
+
+    def _check_port_listener(self) -> tuple[str, int | None, str] | None:
+        if self._listener_check_fn is not None:
+            return self._listener_check_fn(self.account)
+        if self._probe_fn is None:
+            return self.manager.check_local_port_listener(self.account)
+        return None
+
+    def _verify_adopted_ownership(
+        self, probe: dict[str, Any], *, verify_ws: bool = True
+    ) -> tuple[bool, int | None, str]:
         acc = self.account
         if self._verify_ownership_fn is not None:
-            ok, _pid, reason = self._verify_ownership_fn(acc, probe)
-            return bool(ok), str(reason or "ownership_mismatch")
+            ok, pid, reason = self._verify_ownership_fn(acc, probe)
+            return bool(ok), (int(pid) if isinstance(pid, int) and not isinstance(pid, bool) else None), str(reason or "ownership_mismatch")
         if self._probe_fn is None:
-            ok, _pid, reason = self.manager.verify_local_endpoint_ownership(
-                acc, probe, verify_ws=True
+            ok, pid, reason = self.manager.verify_local_endpoint_ownership(
+                acc, probe, verify_ws=verify_ws, timeout=self.probe_timeout_sec
             )
-            return bool(ok), str(reason or "ownership_mismatch")
+            return bool(ok), pid, str(reason or "ownership_mismatch")
         if probe.get("ownership_ok") is False:
-            return False, str(probe.get("ownership_error") or "ownership_rejected")
-        return True, "verified"
+            return False, None, str(probe.get("ownership_error") or "ownership_rejected")
+        raw_pid = probe.get("pid")
+        pid_val = int(raw_pid) if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
+        return True, pid_val, "verified"
 
     def _probe(self) -> dict[str, Any]:
         if self._probe_fn is not None:
             res = self._probe_fn(self.account)
         else:
-            res = self.manager.probe_account(self.account, timeout=2.0)
+            res = self.manager.probe_account(self.account, timeout=self.probe_timeout_sec)
         self.last_probe = dict(res) if isinstance(res, dict) else {"ok": False}
         return self.last_probe
+
+    def _maybe_reap_duplicate_shell_proc(self, now: float) -> bool:
+        """Clean up a self-spawned duplicate shell if another verified managed Chrome owns the port."""
+        acc = self.account
+        proc = self.proc
+        if proc is None or self.started_at is None:
+            return False
+        if (now - self.started_at) < self.spawn_port_verify_grace_sec:
+            return False
+        if cdp_driver.is_login_active(self.manager.state_dir, acc):
+            return False
+        # Skip pure mock processes unless an explicit listener_check_fn was injected for testing.
+        if self._listener_check_fn is None and (
+            self._probe_fn is not None or self._popen is not subprocess.Popen
+        ):
+            return False
+        check_interval = min(10.0, max(1.0, self.spawn_port_verify_grace_sec))
+        if self._last_spawn_port_check_at > 0.0 and (now - self._last_spawn_port_check_at) < check_interval:
+            return False
+        self._last_spawn_port_check_at = now
+
+        listener_info = self._check_port_listener()
+        if listener_info is None:
+            return False
+        l_state, l_pid, _l_reason = listener_info
+        proc_pid = getattr(proc, "pid", None)
+        if (
+            l_state != "managed"
+            or not isinstance(l_pid, int)
+            or isinstance(l_pid, bool)
+            or not isinstance(proc_pid, int)
+            or isinstance(proc_pid, bool)
+            or l_pid == proc_pid
+        ):
+            return False
+
+        # Lineage check: NEVER terminate proc if listener l_pid is a descendant of proc_pid or unknown!
+        desc = self._is_descendant(l_pid, proc_pid)
+        if desc is not False:
+            self.manager._clear_pid_record_if_pid(acc, proc_pid)
+            self.proc = None
+            self._proc_creation_time = None
+            self._zorder_pending = False
+            self.started_at = None
+            self._last_spawn_port_check_at = 0.0
+            if self._job_obj is not None:
+                self._job_obj.close()
+                self._job_obj = None
+            self.consecutive_failures = 0
+            self.next_restart_at = 0.0
+            self.last_error = None
+            sys.stderr.write(
+                f"[keeper] detached launcher proc pid={proc_pid} because listener pid={l_pid} is descendant/unknown\n"
+            )
+            sys.stderr.flush()
+            return True
+
+        # Verify self.proc PID was not reused before terminating the independent duplicate shell.
+        if self._proc_creation_time is not None and isinstance(proc, subprocess.Popen):
+            cur_ct = cdp_driver.get_process_creation_time(proc_pid)
+            if cur_ct is None or cur_ct != self._proc_creation_time:
+                self.manager._clear_pid_record_if_pid(acc, proc_pid)
+                self.proc = None
+                self._proc_creation_time = None
+                self._zorder_pending = False
+                self.started_at = None
+                self._last_spawn_port_check_at = 0.0
+                if self._job_obj is not None:
+                    self._job_obj.close()
+                    self._job_obj = None
+                return True
+
+        acct_lock = web_worker.AccountLock(
+            self.manager.state_dir, acc, timeout_sec=0.15, poll_sec=0.02
+        )
+        try:
+            acct_lock.acquire()
+        except TimeoutError:
+            return False
+
+        try:
+            if cdp_driver.is_login_active(self.manager.state_dir, acc):
+                return False
+            recheck_listener = self._check_port_listener()
+            if recheck_listener is None:
+                return False
+            rl_state, rl_pid, _rl_reason = recheck_listener
+            if (
+                rl_state != "managed"
+                or not isinstance(rl_pid, int)
+                or isinstance(rl_pid, bool)
+                or rl_pid == proc_pid
+            ):
+                return False
+            if rl_pid != l_pid and self._is_descendant(rl_pid, proc_pid) is not False:
+                return False
+
+            if self._job_obj is not None:
+                self._job_obj.close()
+                self._job_obj = None
+
+            # Terminate ONLY the single duplicate shell process (never terminate_process_tree!).
+            err: str | None = None
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    if proc.poll() is None and hasattr(proc, "wait"):
+                        try:
+                            proc.wait(timeout=3.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    if proc.poll() is None and hasattr(proc, "kill"):
+                        proc.kill()
+                        if hasattr(proc, "wait"):
+                            try:
+                                proc.wait(timeout=2.0)
+                            except subprocess.TimeoutExpired:
+                                pass
+            except Exception as exc:
+                err = str(exc)
+
+            exited = proc.poll() is not None
+            if exited:
+                self.manager._clear_pid_record_if_pid(acc, proc_pid)
+                rc = proc.poll()
+                if rc is not None:
+                    self.last_exit_code = int(rc)
+                self.proc = None
+                self._proc_creation_time = None
+                self._zorder_pending = False
+                self.started_at = None
+                self._last_spawn_port_check_at = 0.0
+                self.consecutive_failures = 0
+                self.next_restart_at = 0.0
+                self.last_error = None
+                sys.stderr.write(
+                    f"[keeper] cleaned duplicate shell {self.name} pid={proc_pid}; "
+                    f"port {self.manager.account_port(acc)} is served by managed pid={rl_pid}\n"
+                )
+                sys.stderr.flush()
+                return True
+
+            raw_err = err or f"failed to clean duplicate shell {self.name} pid={proc_pid}"
+            self.last_error = cdp_driver.redact_urls_in_text(
+                raw_err, extra_urls=[self.manager.endpoint_url(acc)]
+            )
+            sys.stderr.write(f"[keeper] WARNING {self.name}: {self.last_error}\n")
+            sys.stderr.flush()
+            return False
+        finally:
+            acct_lock.release()
 
     def is_managed_running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
@@ -376,6 +576,8 @@ class ManagedAccountBrowser:
         if self.proc is not None:
             rc = self.proc.poll()
             if rc is None:
+                if self._maybe_reap_duplicate_shell_proc(now):
+                    return
                 if self._zorder_pending and not cdp_driver.is_login_active(self.manager.state_dir, acc):
                     pid = getattr(self.proc, "pid", None)
                     if self.manager.push_account_to_bottom(acc, pid=pid) > 0:
@@ -386,6 +588,7 @@ class ManagedAccountBrowser:
             self.proc = None
             self._proc_creation_time = None
             self._zorder_pending = False
+            self._last_spawn_port_check_at = 0.0
             if self._job_obj is not None:
                 self._job_obj.close()
                 self._job_obj = None
@@ -412,7 +615,167 @@ class ManagedAccountBrowser:
             self._probe()
             return
 
-        # 4. Coordinate adopt/launch handoff with AccountLock(acc) to prevent TOCTOU races with `login`.
+        # 4. Lock-free read-only probe, ownership check, and local port listener check.
+        #    Never hold AccountLock(acc) across 6-12s HTTP/WS probes!
+        probe = self._probe()
+        if probe.get("ok"):
+            ws_url = str(probe.get("ws_url") or "")
+            need_ws_verify = not (
+                self.adopted
+                and self._adopted_pid is not None
+                and bool(ws_url)
+                and self._adopted_ws_url == ws_url
+                and self._last_ws_verified_at is not None
+                and 0.0 <= (now - self._last_ws_verified_at) < self.ws_reverify_interval_sec
+            )
+            owned_ok, owned_pid, owned_reason = self._verify_adopted_ownership(
+                probe, verify_ws=need_ws_verify
+            )
+            if owned_ok:
+                self.adopted = True
+                self._adopted_miss_count = 0
+                self._managed_busy_misses = 0
+                self.consecutive_failures = 0
+                self.next_restart_at = 0.0
+                self.last_error = None
+                if owned_pid is not None:
+                    self._adopted_pid = owned_pid
+                if ws_url:
+                    self._adopted_ws_url = ws_url
+                if need_ws_verify:
+                    self._last_ws_verified_at = now
+                return
+            # If periodic WS re-verify failed transiently while the exact same verified PID
+            # is still listening on the port, keep adopted state and never spawn a duplicate.
+            if (
+                self.adopted
+                and need_ws_verify
+                and self._adopted_pid is not None
+                and "CDP WS identity check failed" in owned_reason
+            ):
+                listener_info = self._check_port_listener()
+                if (
+                    listener_info is not None
+                    and listener_info[0] == "managed"
+                    and listener_info[1] == self._adopted_pid
+                ):
+                    # Apply a short cooldown so a busy Chrome is not hammered with 6s WS timeouts every tick.
+                    ws_retry_cooldown = min(15.0, self.ws_reverify_interval_sec)
+                    self._last_ws_verified_at = now - max(
+                        0.0, self.ws_reverify_interval_sec - ws_retry_cooldown
+                    )
+                    self.last_error = cdp_driver.redact_urls_in_text(
+                        f"Periodic WS re-verify timed out on port {self.manager.account_port(acc)} "
+                        f"(managed pid={self._adopted_pid} still listening): {owned_reason}",
+                        extra_urls=[self.manager.endpoint_url(acc)],
+                    )
+                    sys.stderr.write(f"[keeper] WARNING {self.name}: {self.last_error}\n")
+                    sys.stderr.flush()
+                    return
+            self._reset_adopted_state()
+            self.last_error = cdp_driver.redact_urls_in_text(
+                f"Refused to adopt port {self.manager.account_port(acc)}: {owned_reason}",
+                extra_urls=[self.manager.endpoint_url(acc)],
+            )
+            sys.stderr.write(f"[keeper] ERROR {self.name}: {self.last_error}\n")
+            sys.stderr.flush()
+            return
+
+        # Probe failed: inspect local port listener BEFORE dropping adopted, terminating wedged, or spawning.
+        listener_info = self._check_port_listener()
+        if listener_info is not None:
+            l_state, l_pid, l_reason = listener_info
+            port_num = self.manager.account_port(acc)
+            if l_state == "managed":
+                self._managed_busy_misses += 1
+                if self._managed_busy_misses < self.managed_wedged_threshold:
+                    self.last_error = cdp_driver.redact_urls_in_text(
+                        f"Port {port_num} managed chrome pid={l_pid} busy "
+                        f"({self._managed_busy_misses}/{self.managed_wedged_threshold} consecutive probe failures); "
+                        f"keeping existing instance without duplicate launch",
+                        extra_urls=[self.manager.endpoint_url(acc)],
+                    )
+                    sys.stderr.write(f"[keeper] INFO {self.name}: {self.last_error}\n")
+                    sys.stderr.flush()
+                    return
+                if cdp_driver.is_login_active(self.manager.state_dir, acc) or self.manager.is_external(acc):
+                    return
+                # Escalate: managed Chrome appears permanently wedged -> acquire short AccountLock and verify before terminating.
+                wedged_lock = web_worker.AccountLock(
+                    self.manager.state_dir, acc, timeout_sec=0.15, poll_sec=0.02
+                )
+                try:
+                    wedged_lock.acquire()
+                except TimeoutError:
+                    return
+                try:
+                    if cdp_driver.is_login_active(self.manager.state_dir, acc) or self.manager.is_external(acc):
+                        return
+                    recheck = self._check_port_listener()
+                    if (
+                        recheck is None
+                        or recheck[0] != "managed"
+                        or not isinstance(recheck[1], int)
+                        or isinstance(recheck[1], bool)
+                        or recheck[1] <= 0
+                    ):
+                        return
+                    target_pid = recheck[1]
+                    misses = self._managed_busy_misses
+                    ok_term, err_term = self.manager.terminate_verified_managed_pid(acc, target_pid)
+                    if ok_term:
+                        self._reset_adopted_state()
+                        self.next_restart_at = 0.0
+                        self.last_error = None
+                        sys.stderr.write(
+                            f"[keeper] terminated wedged managed chrome-acct-{acc} pid={target_pid} "
+                            f"after {misses} consecutive probe timeouts\n"
+                        )
+                        sys.stderr.flush()
+                    else:
+                        raw_err = err_term or f"failed to terminate wedged managed pid={target_pid}"
+                        self.last_error = cdp_driver.redact_urls_in_text(
+                            raw_err, extra_urls=[self.manager.endpoint_url(acc)]
+                        )
+                        sys.stderr.write(f"[keeper] WARNING {self.name}: {self.last_error}\n")
+                        sys.stderr.flush()
+                finally:
+                    wedged_lock.release()
+                return
+            if l_state == "foreign":
+                self._reset_adopted_state()
+                fmt_reason = (
+                    l_reason
+                    if "foreign_process_on_port_" in str(l_reason or "")
+                    else f"foreign_process_on_port_{port_num}:{l_reason}"
+                )
+                self.last_error = cdp_driver.redact_urls_in_text(
+                    f"Refused to launch on port {port_num}: {fmt_reason}",
+                    extra_urls=[self.manager.endpoint_url(acc)],
+                )
+                sys.stderr.write(f"[keeper] ERROR {self.name}: {self.last_error}\n")
+                sys.stderr.flush()
+                return
+            if l_state == "none":
+                # Port has no listener -> Chrome process is confirmed dead; clear adopted immediately without waiting 3 rounds.
+                self._reset_adopted_state()
+        else:
+            # No OS port listener check available (e.g., custom probe_fn without listener_check_fn):
+            # tolerate transient blips using adopted_miss_threshold.
+            if self.adopted:
+                self._adopted_miss_count += 1
+                if self._adopted_miss_count < self.adopted_miss_threshold:
+                    self.last_error = (
+                        f"Adopted chrome probe miss {self._adopted_miss_count}/{self.adopted_miss_threshold}; "
+                        f"deferring relaunch"
+                    )
+                    return
+                self._reset_adopted_state()
+
+        if now < self.next_restart_at:
+            return
+
+        # 5. Acquire short AccountLock(acc) ONLY for the launch critical section with millisecond-only TOCTOU re-checks.
         acct_lock = web_worker.AccountLock(
             self.manager.state_dir, acc, timeout_sec=0.15, poll_sec=0.02
         )
@@ -423,31 +786,29 @@ class ManagedAccountBrowser:
 
         try:
             if cdp_driver.is_login_active(self.manager.state_dir, acc):
-                self._probe()
                 return
-
-            # Probe CDP port first: adopt ONLY after strict local ownership verification!
-            probe = self._probe()
-            if probe.get("ok"):
-                owned_ok, owned_reason = self._verify_adopted_ownership(probe)
-                if owned_ok:
-                    self.adopted = True
-                    self.last_error = None
+            recheck_listener = self._check_port_listener()
+            if recheck_listener is not None:
+                rl_state, rl_pid, rl_reason = recheck_listener
+                port_num = self.manager.account_port(acc)
+                if rl_state == "managed":
                     return
-                self.adopted = False
-                self.last_error = cdp_driver.redact_urls_in_text(
-                    f"Refused to adopt port {self.manager.account_port(acc)}: {owned_reason}",
-                    extra_urls=[self.manager.endpoint_url(acc)],
-                )
-                sys.stderr.write(f"[keeper] ERROR {self.name}: {self.last_error}\n")
-                sys.stderr.flush()
-                return
-            self.adopted = False
+                if rl_state == "foreign":
+                    self._reset_adopted_state()
+                    fmt_reason = (
+                        rl_reason
+                        if "foreign_process_on_port_" in str(rl_reason or "")
+                        else f"foreign_process_on_port_{port_num}:{rl_reason}"
+                    )
+                    self.last_error = cdp_driver.redact_urls_in_text(
+                        f"Refused to launch on port {port_num}: {fmt_reason}",
+                        extra_urls=[self.manager.endpoint_url(acc)],
+                    )
+                    sys.stderr.write(f"[keeper] ERROR {self.name}: {self.last_error}\n")
+                    sys.stderr.flush()
+                    return
 
-            if now < self.next_restart_at:
-                return
-
-            # 5. Launch isolated Mode B Chrome without KILL_ON_JOB_CLOSE so keeper exit never kills
+            # Launch isolated Mode B Chrome without KILL_ON_JOB_CLOSE so keeper exit never kills
             # an active interactive login window; normal shutdown terminates via stop_account().
             try:
                 launched = self.manager.launch_account(
@@ -462,6 +823,7 @@ class ManagedAccountBrowser:
                 self._proc_creation_time = launched.get("creation_time")
                 self._job_obj = launched.get("job_obj")
                 self.started_at = now
+                self._last_spawn_port_check_at = 0.0
                 self.last_error = None
                 self._zorder_pending = True
                 if self.last_exit_code is not None or self.restarts > 0:
@@ -742,10 +1104,24 @@ def run_keeper(
                 candidates = web_worker.find_rescue_candidates(
                     state_dir, idle_sec=rescue_idle_sec, respect_cooldown=True
                 )
+                uncertain_actions = web_worker.reap_expired_uncertain_jobs(
+                    state_dir,
+                    rescue_cfg,
+                    idle_sec=rescue_idle_sec,
+                    stale_reap_sec=stale_reap_sec,
+                    deadline_reap_grace_sec=deadline_reap_grace_sec,
+                )
+                uncertain_reaped = sum(
+                    1
+                    for a in uncertain_actions
+                    if isinstance(a, dict) and a.get("action") == "reaped_timeout"
+                )
                 with rescue_lock:
                     rescue_state["scans"] += 1
                     rescue_state["last_scan_at"] = round(time.time(), 3)
                     rescue_state["last_error"] = None
+                    if uncertain_reaped:
+                        rescue_state["reaped"] += uncertain_reaped
                 if not candidates:
                     continue
                 res = web_worker._call_with_supported_kwargs(
@@ -832,7 +1208,9 @@ def run_keeper(
                     rescue_snap = dict(rescue_state)
                 browsers_snap = (
                     {
-                        str(bp.account): bp.status_dict(refresh_probe=True)
+                        str(bp.account): bp.status_dict(
+                            refresh_probe=(not bp.last_probe)
+                        )
                         for bp in browser_procs
                     }
                     if browser_driver == "cdp"
