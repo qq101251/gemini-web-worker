@@ -31,6 +31,7 @@ if str(_HERE) not in sys.path:
 import bridge_server  # noqa: E402
 import cdp_driver  # noqa: E402
 import web_worker  # noqa: E402
+import orca_notifications  # noqa: E402
 
 BRIDGE_SCRIPT = _HERE / "bridge_server.py"
 DEFAULT_STATUS_INTERVAL_SEC = 10.0
@@ -45,6 +46,7 @@ DEFAULT_RESCUE_MAX_NUDGES = 3
 DEFAULT_RESCUE_MAX_JOBS = 2
 DEFAULT_RESCUE_LOCK_TIMEOUT_SEC = 2.0
 DEFAULT_RESCUE_RENDER_TIMEOUT_SEC = 8.0
+DEFAULT_NOTIFICATION_FLUSH_INTERVAL_SEC = 5.0
 DEFAULT_STALE_REAP_SEC = 3600.0
 DEFAULT_DEADLINE_REAP_GRACE_SEC = web_worker.DEFAULT_DEADLINE_REAP_GRACE_SEC
 DEFAULT_BROWSER_PROBE_TIMEOUT_SEC = cdp_driver.DEFAULT_CDP_PROBE_TIMEOUT_SEC
@@ -988,6 +990,7 @@ def build_keeper_status(
     rescue_status: dict[str, Any] | None = None,
     browser_driver: str | None = None,
     browsers_status: dict[str, Any] | None = None,
+    notification_status: dict[str, Any] | None = None,
     now_fn: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
     now = now_fn()
@@ -1013,6 +1016,8 @@ def build_keeper_status(
         payload["browsers"] = dict(browsers_status or {})
     if rescue_status is not None:
         payload["rescue"] = dict(rescue_status)
+    if notification_status is not None:
+        payload["notifications"] = dict(notification_status)
     return payload
 
 
@@ -1020,6 +1025,51 @@ def write_keeper_status(state_dir: Path | str, payload: dict[str, Any]) -> Path:
     status_path = Path(state_dir) / "keeper-status.json"
     bridge_server.atomic_write_json(status_path, payload)
     return status_path
+
+
+def flush_pending_orca_notifications(
+    state_dir: Path | str,
+    *,
+    cfg: dict[str, Any] | None = None,
+    runner: Callable[..., Any] | None = None,
+    now_fn: Callable[[], float] = time.time,
+) -> dict[str, Any]:
+    secret_path = str((cfg or {}).get("secret_path") or "")
+
+    def _redact(text: str) -> str:
+        return bridge_server.redact_output_secrets(text, secret_path=secret_path)
+
+    def _on_result(event: dict[str, Any], result: dict[str, Any]) -> None:
+        bridge_server._mirror_orca_notification_result(
+            state_dir,
+            event,
+            result,
+            current_event_key_fn=bridge_server._make_current_event_key_fn(state_dir),
+        )
+
+    # Flush first so already-queued events deliver before recovery re-enqueues anything.
+    res = orca_notifications.flush_pending_orca_notifications(
+        state_dir,
+        runner=runner,
+        redact_fn=_redact,
+        now_fn=now_fn,
+        on_result=_on_result,
+        current_event_key_fn=bridge_server._make_current_event_key_fn(state_dir),
+    )
+    try:
+        recovery = bridge_server.recover_pending_orca_enqueues(
+            state_dir,
+            runner=runner,
+            secret_path=secret_path,
+            now_fn=now_fn,
+        )
+    except Exception:
+        recovery = {"scanned": 0, "recovered": 0, "failed": 0, "skipped": 0}
+    if isinstance(res, dict) and isinstance(recovery, dict):
+        recovered = int(recovery.get("recovered", 0) or 0)
+        res["recovered_enqueues"] = recovered
+        res["sent"] = int(res.get("sent", 0) or 0) + recovered
+    return res
 
 
 def run_keeper(
@@ -1036,6 +1086,9 @@ def run_keeper(
     rescue_max_jobs: int | None = DEFAULT_RESCUE_MAX_JOBS,
     rescue_lock_timeout_sec: float = DEFAULT_RESCUE_LOCK_TIMEOUT_SEC,
     rescue_render_timeout_sec: float = DEFAULT_RESCUE_RENDER_TIMEOUT_SEC,
+    notification_interval_sec: float = DEFAULT_NOTIFICATION_FLUSH_INTERVAL_SEC,
+    notification_flush_fn: Callable[..., dict[str, Any]] | None = None,
+    notification_runner: Callable[..., Any] | None = None,
     stale_reap_sec: float = DEFAULT_STALE_REAP_SEC,
     deadline_reap_grace_sec: float = DEFAULT_DEADLINE_REAP_GRACE_SEC,
     rescue_fn: Callable[..., dict[str, Any]] | None = None,
@@ -1093,6 +1146,21 @@ def run_keeper(
     }
     rescue_stop = threading.Event()
     rescue_thread: threading.Thread | None = None
+    notification_state: dict[str, Any] = {
+        "enabled": True,
+        "interval_sec": float(notification_interval_sec),
+        "scans": 0,
+        "sent": 0,
+        "failed": 0,
+        "skipped": 0,
+        "recovered_enqueues": 0,
+        "corrupt": 0,
+        "delivery_unknown": 0,
+        "superseded": 0,
+        "last_scan_at": None,
+        "last_error": None,
+    }
+    last_notification_flush = 0.0
 
     def _rescue_patrol_loop() -> None:
         eff_rescue = rescue_fn or web_worker.rescue_jobs
@@ -1202,10 +1270,43 @@ def run_keeper(
                 bproc.tick()
 
             now = time.time()
+            if last_notification_flush == 0.0 or (
+                now - last_notification_flush
+            ) >= max(0.05, float(notification_interval_sec)):
+                try:
+                    eff_flush = notification_flush_fn or flush_pending_orca_notifications
+                    flush_res = web_worker._call_with_supported_kwargs(
+                        eff_flush,
+                        state_dir,
+                        cfg=cfg,
+                        runner=notification_runner,
+                    )
+                    notification_state["scans"] += 1
+                    notification_state["last_scan_at"] = round(time.time(), 3)
+                    notification_state["last_error"] = None
+                    if isinstance(flush_res, dict):
+                        notification_state["sent"] += int(flush_res.get("sent", 0) or 0)
+                        notification_state["failed"] += int(flush_res.get("failed", 0) or 0)
+                        notification_state["skipped"] += int(flush_res.get("skipped", 0) or 0)
+                        for _key in (
+                            "recovered_enqueues",
+                            "corrupt",
+                            "delivery_unknown",
+                            "superseded",
+                        ):
+                            notification_state[_key] += int(
+                                flush_res.get(_key, 0) or 0
+                            )
+                except Exception as exc:
+                    notification_state["last_error"] = bridge_server.redact_output_secrets(
+                        str(exc), secret_path=secret_path
+                    )[:300]
+                last_notification_flush = now
             if (now - last_status_write) >= max(0.5, float(status_interval_sec)):
                 healthy = healthz_fn(cfg["local_host"], int(cfg["local_port"]))
                 with rescue_lock:
                     rescue_snap = dict(rescue_state)
+                notification_snap = dict(notification_state)
                 browsers_snap = (
                     {
                         str(bp.account): bp.status_dict(
@@ -1225,6 +1326,7 @@ def run_keeper(
                     healthz_ok=healthy,
                     state="running",
                     rescue_status=rescue_snap,
+                    notification_status=notification_snap,
                     browser_driver=browser_driver if browser_driver == "cdp" else None,
                     browsers_status=browsers_snap,
                 )
@@ -1256,6 +1358,7 @@ def run_keeper(
             exit_code = 1
         with rescue_lock:
             rescue_snap = dict(rescue_state)
+        notification_snap = dict(notification_state)
         final_browsers_snap = (
             {
                 str(bp.account): bp.status_dict(refresh_probe=False)
@@ -1273,6 +1376,7 @@ def run_keeper(
             healthz_ok=False,
             state="stopped" if all_stopped else "stop_failed",
             rescue_status=rescue_snap,
+            notification_status=notification_snap,
             browser_driver=browser_driver if browser_driver == "cdp" else None,
             browsers_status=final_browsers_snap,
         )

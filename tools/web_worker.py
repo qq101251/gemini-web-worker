@@ -25,7 +25,7 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Mapping
 import urllib.error
 from urllib.parse import urlparse
 import urllib.request
@@ -37,6 +37,8 @@ if str(_HERE) not in sys.path:
 
 import bridge_server  # noqa: E402
 import cdp_driver  # noqa: E402
+import orca_item_binding  # noqa: E402
+import orca_notifications  # noqa: E402
 
 CHAT_URL_RE = re.compile(r"/app/[A-Za-z0-9]{8,}")
 REF_RE = re.compile(r"\[(?:[^\]]*?,\s*)?ref=(e\d+)\]")
@@ -486,6 +488,8 @@ def resolve_orca_notify_target(
     *,
     notify_orca: bool = False,
     notify_session: str | None = None,
+    bot: str | None = None,
+    item: Any = None,
 ) -> dict[str, Any] | None:
     """Resolve optional Orca terminal notification config; fail-fast if enabled without session ID."""
     if notify_session is not None:
@@ -494,21 +498,30 @@ def resolve_orca_notify_target(
             raise ValueError("Invalid Orca session ID: empty string")
     else:
         raw_session = ""
-    if not notify_orca and not raw_session:
+    norm_bot = orca_notifications.normalize_bot(bot)
+    norm_item = orca_notifications.normalize_item(item)
+    has_bot_item = norm_bot is not None and norm_item is not None
+    if not notify_orca and not raw_session and not has_bot_item:
         return None
     if not raw_session:
         raw_session = os.environ.get("ORCA_AGENT_SESSION_ID", "").strip()
-    if not raw_session:
+    if not raw_session and not has_bot_item:
         raise ValueError(
             "--notify-orca requires --notify-session <id> or environment variable ORCA_AGENT_SESSION_ID"
         )
-    session_id = bridge_server.normalize_orca_session_id(raw_session)
+    session_id = bridge_server.normalize_orca_session_id(raw_session) if raw_session else None
     resolved_cli = bridge_server._resolve_orca_notify_executable()
-    return {
+    target: dict[str, Any] = {
         "session_id": session_id,
         "orca_cli": resolved_cli,
         "sent_at": None,
+        "notification_version": 2,
     }
+    if norm_bot is not None:
+        target["bot"] = norm_bot
+    if norm_item is not None:
+        target["item"] = norm_item
+    return target
 
 
 def _notify_orca_terminal_safe(
@@ -5792,6 +5805,40 @@ def wait_for_jobs(
     return result_payload
 
 
+def _summarize_notify_state(
+    job: Mapping[str, Any], state_dir: Path | str
+) -> dict[str, Any]:
+    """Read-only notification runtime state surfaced by status --json."""
+    no = job.get("notify_orca")
+    source: Mapping[str, Any] = no if isinstance(no, Mapping) else job
+    batch_id = str(job.get("notify_batch_id") or "").strip()
+    if batch_id:
+        try:
+            batch_path = bridge_server.batch_file_path(state_dir, batch_id)
+            if batch_path.is_file():
+                brec = json.loads(batch_path.read_text(encoding="utf-8"))
+                if isinstance(brec, Mapping):
+                    source = brec
+        except Exception:
+            pass
+    out: dict[str, Any] = {
+        "configured": bool(batch_id or isinstance(no, Mapping)),
+        "delivery_unknown": bool(source.get("delivery_unknown")),
+        "pending_enqueue": bool(
+            source.get("pending_enqueue")
+            or source.get("notify_pending_enqueue")
+            or job.get("notify_pending_enqueue")
+        ),
+    }
+    for key in ("sent_at", "message_id", "last_error", "next_attempt_at", "retry_count"):
+        value = source.get(key)
+        if value is not None:
+            out[key] = value
+    if batch_id:
+        out["batch_id"] = batch_id
+    return out
+
+
 def _summarize_job(
     job: dict[str, Any],
     state_dir: Path | str,
@@ -5860,6 +5907,7 @@ def _summarize_job(
         "job_id": jid,
         "status": status,
         "send_uncertain": bool(job.get("send_uncertain", False)),
+        "notify": _summarize_notify_state(job, state_dir),
         "mode": job.get("mode"),
         "model": job.get("model"),
         "backend": job.get("backend"),
@@ -6120,12 +6168,23 @@ def prepare_job_record(
     eff_notify_orca = notify_orca if notify_orca is not None else spec.get("notify_orca")
     if eff_batch_id:
         record["notify_batch_id"] = bridge_server.validate_batch_id(str(eff_batch_id))
-    elif isinstance(eff_notify_orca, dict) and eff_notify_orca.get("session_id"):
-        record["notify_orca"] = {
-            "session_id": bridge_server.normalize_orca_session_id(eff_notify_orca["session_id"]),
+    elif orca_notifications.has_notify_target(eff_notify_orca):
+        parsed_notify = orca_notifications.parse_target(
+            eff_notify_orca, session_normalizer=bridge_server.normalize_orca_session_id
+        )
+        notify_record: dict[str, Any] = {
+            "session_id": parsed_notify.get("session_id"),
             "orca_cli": eff_notify_orca.get("orca_cli"),
             "sent_at": None,
+            "notification_version": 2,
         }
+        norm_bot = orca_notifications.normalize_bot(eff_notify_orca.get("bot"))
+        norm_item = orca_notifications.normalize_item(eff_notify_orca.get("item"))
+        if norm_bot is not None:
+            notify_record["bot"] = norm_bot
+        if norm_item is not None:
+            notify_record["item"] = norm_item
+        record["notify_orca"] = notify_record
     if mode == "verify" and root_dir.is_dir():
         base_snap = bridge_server.inspect_git_worktree_dirty_full(
             root_dir, secret_path=str(cfg.get("secret_path") or "")
@@ -6953,15 +7012,201 @@ def _is_async_dispatch_ok(summary: dict[str, Any]) -> bool:
     return int(summary.get("attempts", 0) or 0) > 0
 
 
-def _cmd_run(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+_ITEM_TITLE_MAX_CHARS = 80
+_ITEM_TITLE_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|\\\\)[^\s，。；;]+"
+    r"|/(?:Users|home|root|tmp|var|opt|mnt|workspaces)/[^\s，。；;]+"
+    r"|~[/\\][^\s，。；;]+"
+)
+
+
+def _item_binding_redact_fn(cfg: dict[str, Any]):
+    secret_path = str(cfg.get("secret_path") or "")
+
+    def _redact(text: str) -> str:
+        return bridge_server.redact_output_secrets(str(text), secret_path=secret_path)
+
+    return _redact
+
+
+def _sanitize_item_title_line(
+    line: str, cfg: dict[str, Any], extra_paths: list[str] | tuple[str, ...] = ()
+) -> str:
+    text = bridge_server.redact_output_secrets(
+        str(line), secret_path=str(cfg.get("secret_path") or "")
+    )
+    for raw_path in (cfg.get("secret_path"), cfg.get("state_dir"), *extra_paths):
+        path_text = str(raw_path or "").strip()
+        if path_text and path_text in text:
+            text = text.replace(path_text, "[redacted]")
+    text = _ITEM_TITLE_PATH_RE.sub("[path]", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _first_nonempty_line(text: str) -> str:
+    for line in str(text or "").splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def _default_single_item_title(
+    args: argparse.Namespace, job_id: str, mode: str, cfg: dict[str, Any]
+) -> str:
+    raw_line = ""
+    inline_task = getattr(args, "task", None)
+    if inline_task:
+        raw_line = _first_nonempty_line(str(inline_task))
+    elif getattr(args, "task_file", None):
+        try:
+            with open(Path(str(args.task_file)).expanduser(), "r", encoding="utf-8") as handle:
+                raw_line = _first_nonempty_line(handle.read())
+        except (OSError, UnicodeError):
+            raw_line = ""
+    if raw_line:
+        cleaned = _sanitize_item_title_line(
+            raw_line,
+            cfg,
+            (getattr(args, "worktree", None), getattr(args, "output_dir", None)),
+        )
+        cleaned = cleaned[:_ITEM_TITLE_MAX_CHARS].strip()
+        if cleaned:
+            return cleaned
+    return f"{mode} {job_id}"
+
+
+def _default_batch_item_title(batch_id: str) -> str:
+    return f"批任务 {batch_id}"
+
+
+def _bind_dispatch_item(
+    item_spec: Any,
+    *,
+    cfg: dict[str, Any],
+    title: str,
+    done_means: str,
+    job_id: str | None = None,
+    batch_id: str | None = None,
+    mode: str | None = None,
+    model: str | None = None,
+    worktree: str | None = None,
+    output_dir: str | None = None,
+    job_count: int | None = None,
+    item_runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    return orca_item_binding.bind_item_for_dispatch(
+        item_spec,
+        job_id=job_id,
+        batch_id=batch_id,
+        mode=mode,
+        model=model,
+        worktree=worktree,
+        output_dir=output_dir,
+        job_count=job_count,
+        title=title,
+        done_means=done_means,
+        runner=item_runner,
+        redact_fn=_item_binding_redact_fn(cfg),
+    )
+
+
+def _validate_notify_args(notify_session: Any) -> None:
+    """Validate --notify-session before any auto-created card can be left behind."""
+    if notify_session is None:
+        return
+    resolve_orca_notify_target(notify_orca=False, notify_session=notify_session)
+
+
+def _cancel_auto_item_if_needed(
+    bound: dict[str, Any] | None,
+    *,
+    cfg: dict[str, Any],
+    item_runner: Callable[..., Any] | None,
+    job: dict[str, Any] | None = None,
+) -> None:
+    """Best-effort close an auto-created card when dispatch never started; never masks errors."""
+    if not isinstance(bound, dict) or not bound.get("created"):
+        return
+    if isinstance(job, dict):
+        status = str(job.get("status") or "").lower()
+        if status in ("running", "dispatched", "uncertain") or job.get("send_uncertain"):
+            # Sending may already have happened; keep the card in progress for the owner to inspect.
+            return
+    try:
+        orca_item_binding.cancel_auto_created_item(
+            bound.get("item"),
+            orca_exe=bridge_server._resolve_orca_notify_executable(),
+            runner=item_runner,
+            redact_fn=_item_binding_redact_fn(cfg),
+        )
+    except Exception:
+        pass
+
+
+def _cancel_auto_item_after_failure(
+    bound: dict[str, Any] | None,
+    *,
+    cfg: dict[str, Any],
+    item_runner: Callable[..., Any] | None,
+    job_ids: list[str],
+) -> None:
+    """Cancel an auto-created card only when no job shows signs of an attempted send."""
+    if not isinstance(bound, dict) or not bound.get("created"):
+        return
+    state_dir = Path(cfg["state_dir"])
+    for jid in job_ids:
+        try:
+            rec = load_job_record(state_dir, jid)
+        except Exception:
+            continue
+        status = str(rec.get("status") or "").lower()
+        if (
+            status in ("running", "dispatched", "uncertain")
+            or rec.get("send_uncertain")
+            or rec.get("dispatched_at")
+        ):
+            # A send may already have happened; keep the card visible instead of canceling.
+            return
+    _cancel_auto_item_if_needed(bound, cfg=cfg, item_runner=item_runner)
+
+
+def _cmd_run(
+    args: argparse.Namespace,
+    cfg: dict[str, Any],
+    *,
+    item_runner: Callable[..., Any] | None = None,
+) -> int:
     if args.timeout is not None:
         _parse_timeout_sec(args.timeout, field_name="--timeout")
+    item_spec = getattr(args, "item", None)
+    _validate_notify_args(getattr(args, "notify_session", None))
+    job_id = args.job_id
+    bound: dict[str, Any] | None = None
+    if item_spec is not None:
+        job_id = bridge_server.validate_job_id(args.job_id or generate_job_id(args.mode))
+        custom_title = str(getattr(args, "item_title", "") or "").strip()
+        title = custom_title or _default_single_item_title(args, job_id, args.mode, cfg)
+        bound = _bind_dispatch_item(
+            item_spec,
+            cfg=cfg,
+            title=title,
+            done_means="网页版任务交卷并核对产物",
+            job_id=job_id,
+            mode=args.mode,
+            model=args.model or cfg.get("default_model"),
+            worktree=args.worktree,
+            output_dir=args.output_dir,
+            item_runner=item_runner,
+        )
     notify_target = resolve_orca_notify_target(
-        notify_orca=bool(getattr(args, "notify_orca", False)),
+        notify_orca=bool(getattr(args, "notify_orca", False)) or bound is not None,
         notify_session=getattr(args, "notify_session", None),
+        bot=bound["bot"] if bound is not None else getattr(args, "notify_bot", None),
+        item=bound["item"] if bound is not None else getattr(args, "notify_item", None),
     )
+    spec_job_id = job_id if item_spec is not None else args.job_id
     spec: dict[str, Any] = {
-        "job_id": args.job_id,
+        "job_id": spec_job_id,
         "mode": args.mode,
         "model": args.model,
         "worktree": args.worktree,
@@ -6976,9 +7221,22 @@ def _cmd_run(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         "allow_commands": not bool(args.no_commands),
         "timeout_sec": args.timeout,
     }
-    job = prepare_job_record(spec, cfg, notify_orca=notify_target)
+    try:
+        job = prepare_job_record(spec, cfg, notify_orca=notify_target)
+    except Exception:
+        _cancel_auto_item_if_needed(bound, cfg=cfg, item_runner=item_runner)
+        raise
     timeout_opt = None if args.async_mode else float(job["timeout_sec"])
-    dispatched = dispatch_jobs([job], cfg, timeout_sec=timeout_opt)
+    try:
+        dispatched = dispatch_jobs([job], cfg, timeout_sec=timeout_opt)
+    except Exception:
+        _cancel_auto_item_after_failure(
+            bound,
+            cfg=cfg,
+            item_runner=item_runner,
+            job_ids=[job["job_id"]],
+        )
+        raise
     if args.async_mode:
         state_dir = Path(cfg["state_dir"])
         summaries = [_summarize_job(j, state_dir) for j in dispatched]
@@ -7107,6 +7365,11 @@ def execute_batch_items(
     auto_rescue: bool = True,
     notify_orca: bool = False,
     notify_session: str | None = None,
+    bot: str | None = None,
+    item: Any = None,
+    item_spec: Any = None,
+    item_title: str | None = None,
+    item_runner: Callable[..., Any] | None = None,
     runner: OrcaRunner | None = None,
     cdp_runner_factory: Callable[[int], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -7114,27 +7377,61 @@ def execute_batch_items(
 ) -> dict[str, Any]:
     """Prepare, dispatch, and optionally wait on batch manifest items with per-item failure isolation."""
     state_dir = Path(cfg["state_dir"])
-    notify_target = resolve_orca_notify_target(
-        notify_orca=notify_orca,
-        notify_session=notify_session,
-    )
-    batch_id = generate_batch_id() if notify_target is not None else None
-    prepared_indexed, prep_failed_indexed = prepare_batch_records(
-        items,
-        cfg,
-        default_model=default_model,
-        default_backend=default_backend,
-        cli_driver_override=cli_driver_override,
-        default_timeout_sec=timeout_sec,
-        notify_batch_id=batch_id,
-    )
+    _validate_notify_args(notify_session)
+    batch_id: str | None = None
+    bound: dict[str, Any] | None = None
+    if item_spec is not None:
+        batch_id = generate_batch_id()
+        custom_title = str(item_title).strip() if item_title is not None else ""
+        title = custom_title or _default_batch_item_title(batch_id)
+        bound = _bind_dispatch_item(
+            item_spec,
+            cfg=cfg,
+            title=title,
+            done_means="整批交卷并核对产物",
+            batch_id=batch_id,
+            model=default_model or cfg.get("default_model") or "neon",
+            job_count=len(items),
+            item_runner=item_runner,
+        )
+        notify_target = resolve_orca_notify_target(
+            notify_orca=True,
+            notify_session=notify_session,
+            bot=bound["bot"],
+            item=bound["item"],
+        )
+    else:
+        notify_target = resolve_orca_notify_target(
+            notify_orca=notify_orca,
+            notify_session=notify_session,
+            bot=bot,
+            item=item,
+        )
+        batch_id = generate_batch_id() if notify_target is not None else None
+    try:
+        prepared_indexed, prep_failed_indexed = prepare_batch_records(
+            items,
+            cfg,
+            default_model=default_model,
+            default_backend=default_backend,
+            cli_driver_override=cli_driver_override,
+            default_timeout_sec=timeout_sec,
+            notify_batch_id=batch_id,
+        )
+    except Exception:
+        _cancel_auto_item_if_needed(bound, cfg=cfg, item_runner=item_runner)
+        raise
     prepared_records = [rec for _, rec in prepared_indexed]
     idx_by_jid = {rec["job_id"]: idx for idx, rec in prepared_indexed}
+    if not prepared_records:
+        # Nothing can be dispatched (all items failed validation): close an auto-created card.
+        _cancel_auto_item_if_needed(bound, cfg=cfg, item_runner=item_runner)
     if notify_target is not None and batch_id is not None and prepared_records:
         batch_manifest = {
             "batch_id": batch_id,
-            "session_id": notify_target["session_id"],
+            "session_id": notify_target.get("session_id"),
             "orca_cli": notify_target.get("orca_cli"),
+            "notification_version": 2,
             "job_ids": [rec["job_id"] for rec in prepared_records],
             "prep_failed": [
                 {
@@ -7151,6 +7448,10 @@ def execute_batch_items(
             "sent_at": None,
             "error": None,
         }
+        if notify_target.get("bot") is not None:
+            batch_manifest["bot"] = notify_target["bot"]
+        if notify_target.get("item") is not None:
+            batch_manifest["item"] = notify_target["item"]
         bridge_server.atomic_write_json(
             bridge_server.batch_file_path(state_dir, batch_id),
             batch_manifest,
@@ -7172,7 +7473,16 @@ def execute_batch_items(
         }
         if cdp_runner_factory is not None:
             dispatch_kw["cdp_runner_factory"] = cdp_runner_factory
-        dispatched = dispatch_jobs(prepared_records, cfg, **dispatch_kw)
+        try:
+            dispatched = dispatch_jobs(prepared_records, cfg, **dispatch_kw)
+        except Exception:
+            _cancel_auto_item_after_failure(
+                bound,
+                cfg=cfg,
+                item_runner=item_runner,
+                job_ids=[rec["job_id"] for rec in prepared_records],
+            )
+            raise
 
     if async_mode:
         combined_indexed: list[tuple[int, dict[str, Any]]] = [
@@ -7240,7 +7550,12 @@ def execute_batch_items(
     }
 
 
-def _cmd_batch(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+def _cmd_batch(
+    args: argparse.Namespace,
+    cfg: dict[str, Any],
+    *,
+    item_runner: Callable[..., Any] | None = None,
+) -> int:
     if args.timeout is not None:
         _parse_timeout_sec(args.timeout, field_name="--timeout")
     manifest_path = Path(args.jobs_file).expanduser()
@@ -7262,6 +7577,11 @@ def _cmd_batch(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         auto_rescue=not bool(args.no_rescue),
         notify_orca=bool(getattr(args, "notify_orca", False)),
         notify_session=getattr(args, "notify_session", None),
+        bot=getattr(args, "notify_bot", None),
+        item=getattr(args, "notify_item", None),
+        item_spec=getattr(args, "item", None),
+        item_title=getattr(args, "item_title", None),
+        item_runner=item_runner,
     )
     if args.async_mode:
         summaries = result["jobs"]
@@ -7539,6 +7859,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Explicit target Orca session ID for terminal notification (automatically enables notification).",
     )
+    p_run.add_argument(
+        "--item",
+        default=None,
+        help="Bind an existing Orca item number, or 'auto' to create one in the current bot chat before dispatch; omitted means no item binding.",
+    )
+    p_run.add_argument(
+        "--item-title",
+        default=None,
+        help="Optional title override for --item auto.",
+    )
     p_run.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     p_batch = sub.add_parser("batch", parents=[common_cfg], help="Dispatch a concurrent batch from manifest JSON.")
@@ -7565,6 +7895,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--notify-session",
         default=None,
         help="Explicit target Orca session ID for batch aggregate terminal notification (automatically enables notification).",
+    )
+    p_batch.add_argument(
+        "--item",
+        default=None,
+        help="Bind one Orca item for the whole batch: existing item number, or 'auto' to create one in the current bot chat before dispatch.",
+    )
+    p_batch.add_argument(
+        "--item-title",
+        default=None,
+        help="Optional title override for --item auto.",
     )
     p_batch.add_argument("--json", action="store_true", help="Emit JSON output.")
 
