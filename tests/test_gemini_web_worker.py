@@ -20099,5 +20099,1120 @@ class CardANudgeAndDeadlineReapTests(unittest.TestCase):
             self.assertEqual(notified_live, [], msg=case_name)
 
 
+class KeeperChromeGuardAndUncertainReapTests(unittest.TestCase):
+    """Regression tests for Bug A (keeper Chrome probe/duplicate-shell guards) and Bug B (expired uncertain reap)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.state_dir = self.base / "state"
+        self.work_dir = self.base / "work"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.cfg: dict[str, Any] = {
+            "local_host": "127.0.0.1",
+            "local_port": 18799,
+            "remote_port": 18799,
+            "remote_ssh_host": "",
+            "secret_path": VALID_TEST_SECRET,
+            "state_dir": str(self.state_dir),
+            "accounts": [1],
+            "browser_driver": "cdp",
+            "cdp_port_base": 19280,
+            "config_exists": False,
+        }
+        cdp_driver.enrich_config(self.cfg)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _seed_uncertain_job(
+        self,
+        job_id: str,
+        *,
+        dispatched_at: float,
+        deadline_at: float,
+        chat_url: str | None = None,
+        attempt: int = 1,
+    ) -> dict[str, Any]:
+        rec = web_worker.prepare_job_record(
+            {
+                "job_id": job_id,
+                "mode": "coding",
+                "worktree": str(self.work_dir),
+                "task": "uncertain test task",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        rec["status"] = "uncertain"
+        rec["send_uncertain"] = True
+        rec["chat_url"] = chat_url
+        rec["attempt"] = attempt
+        rec["active_attempt"] = attempt
+        rec["dispatched_at"] = dispatched_at
+        rec["deadline_at"] = deadline_at
+        web_worker.save_job_record(self.state_dir, rec)
+        return rec
+
+    def test_bug_a_default_probe_timeouts_and_cold_start_launch(self) -> None:
+        mgr = cdp_driver.ChromeAccountManager(self.cfg)
+        self.assertGreaterEqual(cdp_driver.DEFAULT_CDP_PROBE_TIMEOUT_SEC, 6.0)
+        self.assertGreaterEqual(cdp_driver.DEFAULT_CDP_WS_VERIFY_TIMEOUT_SEC, 6.0)
+        mb = service_keeper.ManagedAccountBrowser(1, mgr)
+        self.assertGreaterEqual(mb.probe_timeout_sec, 6.0)
+        self.assertEqual(mb.adopted_miss_threshold, 3)
+        self.assertGreaterEqual(mb.ws_reverify_interval_sec, 60.0)
+        self.assertGreaterEqual(mb.spawn_port_verify_grace_sec, 30.0)
+
+        # Verify default probe passes >= 6.0s timeout to probe_account
+        seen_timeouts: list[float] = []
+        with patch.object(
+            mgr,
+            "probe_account",
+            side_effect=lambda acc, *, timeout=cdp_driver.DEFAULT_CDP_PROBE_TIMEOUT_SEC: (
+                seen_timeouts.append(float(timeout)) or {"ok": False}
+            ),
+        ):
+            mb._probe()
+        self.assertEqual(len(seen_timeouts), 1)
+        self.assertGreaterEqual(seen_timeouts[0], 6.0)
+
+        # Cold start (adopted=False, listener="none") still launches immediately on first tick
+        class _ColdProc:
+            pid = 61001
+            def poll(self) -> int | None:
+                return None
+
+        spawned: list[Any] = []
+        mb_cold = service_keeper.ManagedAccountBrowser(
+            1,
+            mgr,
+            probe_fn=lambda _a: {"ok": False},
+            listener_check_fn=lambda _a: ("none", None, "no_listener_on_port_19281"),
+            now_fn=lambda: 1000.0,
+        )
+        with patch.object(
+            mgr,
+            "launch_account",
+            side_effect=lambda acc, **_kw: spawned.append(acc) or {"ok": True, "proc": _ColdProc(), "job_obj": None, "pid": 61001},
+        ):
+            mb_cold.tick()
+        self.assertEqual(spawned, [1])
+        self.assertIsNotNone(mb_cold.proc)
+
+    def test_bug_a_adopted_transient_misses_managed_busy_and_foreign_port_never_duplicate_launch(self) -> None:
+        mgr = cdp_driver.ChromeAccountManager(self.cfg)
+        now_box = {"t": 1000.0}
+        probe_state: dict[str, Any] = {
+            "ok": True,
+            "ws_url": "ws://127.0.0.1:19281/devtools/browser/abc-1",
+            "pid": 30604,
+        }
+        listener_state: dict[str, tuple[str, int | None, str] | None] = {
+            "val": None
+        }
+        spawned: list[Any] = []
+
+        mb = service_keeper.ManagedAccountBrowser(
+            1,
+            mgr,
+            popen_fn=lambda cmd: spawned.append(cmd),
+            probe_fn=lambda _a: dict(probe_state),
+            listener_check_fn=lambda _a: listener_state["val"],  # type: ignore[arg-type,return-value]
+            now_fn=lambda: now_box["t"],
+            adopted_miss_threshold=3,
+        )
+
+        # Initial adopt
+        mb.tick()
+        self.assertTrue(mb.adopted)
+        self.assertEqual(spawned, [])
+
+        # 1-2 transient probe failures (below threshold 3) -> stays adopted, 0 launches
+        probe_state["ok"] = False
+        now_box["t"] += 2.0
+        mb.tick()
+        now_box["t"] += 2.0
+        mb.tick()
+        self.assertTrue(mb.adopted)
+        self.assertEqual(mb._adopted_miss_count, 2)
+        self.assertEqual(spawned, [])
+
+        # Probe recovers -> miss count resets to 0
+        probe_state["ok"] = True
+        now_box["t"] += 2.0
+        mb.tick()
+        self.assertTrue(mb.adopted)
+        self.assertEqual(mb._adopted_miss_count, 0)
+
+        # Managed Chrome is alive & listening on port but probe times out 5 times -> NEVER relaunch!
+        probe_state["ok"] = False
+        listener_state["val"] = ("managed", 30604, "verified")
+        for _ in range(5):
+            now_box["t"] += 2.0
+            mb.tick()
+        self.assertTrue(mb.adopted)
+        self.assertEqual(spawned, [])
+        self.assertEqual(mb.consecutive_failures, 0)
+
+        # Foreign process occupies port -> NEVER launch duplicate and records foreign_process_on_port_ error
+        listener_state["val"] = ("foreign", 88888, "foreign_process_on_port_19281:pid_88888_cmdline_profile_or_port_mismatch")
+        now_box["t"] += 2.0
+        mb.tick()
+        self.assertFalse(mb.adopted)
+        self.assertEqual(spawned, [])
+        self.assertIn("foreign_process_on_port_19281", str(mb.last_error or ""))
+
+    def test_bug_a_adopted_ws_reverify_throttling_and_transient_ws_timeout_guard(self) -> None:
+        mgr = cdp_driver.ChromeAccountManager(self.cfg)
+        now_box = {"t": 2000.0}
+        ws_calls: list[bool] = []
+        ws_fail_mode = {"fail": False}
+        spawned: list[Any] = []
+
+        live_probe = {
+            "ok": True,
+            "ws_url": "ws://127.0.0.1:19281/devtools/browser/live-1",
+            "browser_version": "Chrome/134.0",
+        }
+
+        def _fake_verify_ownership(
+            acc: int,
+            probe_res: dict[str, Any] | None = None,
+            *,
+            verify_ws: bool = True,
+            timeout: float = 6.0,
+            **_kw: Any,
+        ) -> tuple[bool, int | None, str]:
+            ws_calls.append(bool(verify_ws))
+            if verify_ws and ws_fail_mode["fail"]:
+                return False, None, "CDP WS identity check failed: Timed out reading WebSocket frame"
+            return True, 30604, "verified"
+
+        mb = service_keeper.ManagedAccountBrowser(
+            1,
+            mgr,
+            popen_fn=lambda cmd: spawned.append(cmd),
+            probe_fn=None,  # exercise real ownership verification path
+            now_fn=lambda: now_box["t"],
+            ws_reverify_interval_sec=60.0,
+        )
+
+        with (
+            patch.object(mgr, "probe_account", return_value=dict(live_probe)),
+            patch.object(mgr, "verify_local_endpoint_ownership", side_effect=_fake_verify_ownership),
+            patch.object(mgr, "check_local_port_listener", return_value=("managed", 30604, "verified")),
+        ):
+            # First tick -> full verify_ws=True
+            mb.tick()
+            self.assertTrue(mb.adopted)
+            self.assertEqual(ws_calls, [True])
+
+            # High-frequency ticks within 60s -> verify_ws=False
+            for dt in (2.0, 10.0, 20.0, 25.0):
+                now_box["t"] += dt
+                mb.tick()
+            self.assertEqual(ws_calls, [True, False, False, False, False])
+
+            # After >= 60s -> periodic verify_ws=True runs; if it transiently times out while
+            # same verified PID 30604 is still listening, MUST keep adopted=True & 0 spawns!
+            ws_fail_mode["fail"] = True
+            now_box["t"] += 10.0  # total 67s since t=2000
+            mb.tick()
+            self.assertEqual(ws_calls[-1], True)
+            self.assertTrue(mb.adopted)
+            self.assertEqual(spawned, [])
+            self.assertIn("30604", str(mb.last_error or ""))
+
+    def test_bug_a_duplicate_empty_shell_proc_reaped_without_touching_real_listener(self) -> None:
+        mgr = cdp_driver.ChromeAccountManager(self.cfg)
+        now_box = {"t": 5000.0}
+
+        terminated_pids: list[int] = []
+
+        class _ShellProc:
+            pid = 55780
+            def __init__(self) -> None:
+                self.rc: int | None = None
+            def poll(self) -> int | None:
+                return self.rc
+            def terminate(self) -> None:
+                terminated_pids.append(self.pid)
+                self.rc = 0
+
+        shell_proc = _ShellProc()
+        adopted_probe = {
+            "ok": True,
+            "ws_url": "ws://127.0.0.1:19281/devtools/browser/real-30604",
+            "pid": 30604,
+        }
+
+        mb = service_keeper.ManagedAccountBrowser(
+            1,
+            mgr,
+            probe_fn=lambda _a: dict(adopted_probe),
+            listener_check_fn=lambda _a: ("managed", 30604, "verified"),
+            now_fn=lambda: now_box["t"],
+            spawn_port_verify_grace_sec=30.0,
+        )
+        mb.proc = shell_proc
+        mb._proc_creation_time = 123456
+        mb.started_at = 5000.0
+
+        with (
+            patch.object(
+                bridge_server,
+                "terminate_process_tree",
+                side_effect=AssertionError("MUST NOT call terminate_process_tree when cleaning duplicate shell"),
+            ),
+            patch.object(
+                mgr,
+                "stop_account",
+                side_effect=AssertionError("MUST NOT call stop_account/Browser.close when cleaning duplicate shell"),
+            ),
+        ):
+            # Within grace period (20s < 30s) -> do not touch yet
+            now_box["t"] = 5020.0
+            mb.tick()
+            self.assertEqual(terminated_pids, [])
+            self.assertIs(mb.proc, shell_proc)
+
+            # Past grace period (35s >= 30s) -> terminates ONLY shell PID 55780, never touches 30604
+            now_box["t"] = 5035.0
+            mb.tick()
+            self.assertEqual(terminated_pids, [55780])
+            self.assertIsNone(mb.proc)
+
+            # Next tick adopts real listener PID 30604 cleanly
+            now_box["t"] = 5037.0
+            mb.tick()
+            self.assertTrue(mb.adopted)
+            self.assertEqual(mb._adopted_pid, 30604)
+
+    def test_bug_b_reap_expired_uncertain_jobs_guards_and_notify_after_unlock(self) -> None:
+        base_now = 20000.0
+
+        # 1. Before deadline -> NOT reaped
+        self._seed_uncertain_job("unc_before_dl", dispatched_at=base_now - 300.0, deadline_at=base_now + 600.0)
+        res_before = web_worker.reap_expired_uncertain_jobs(
+            self.state_dir,
+            self.cfg,
+            idle_sec=180.0,
+            stale_reap_sec=3600.0,
+            deadline_reap_grace_sec=180.0,
+            now_fn=lambda: base_now,
+        )
+        self.assertEqual(res_before, [])
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "unc_before_dl")["status"], "uncertain")
+
+        # 2. Past deadline + grace -> reaped to timeout and notifies AFTER releasing job_lock
+        self._seed_uncertain_job("unc_expired", dispatched_at=base_now - 2000.0, deadline_at=base_now - 400.0)
+        notified_with_lock_free: list[tuple[str, bool]] = []
+
+        def _spy_notify(sd: Path | str, jid: str, _c: Any) -> None:
+            # Verify job_lock is NOT held during notification by acquiring it non-blockingly!
+            lock_free = False
+            with bridge_server.job_lock(sd, jid, timeout_sec=0.2):
+                lock_free = True
+            notified_with_lock_free.append((jid, lock_free))
+
+        with patch.object(web_worker, "_notify_orca_terminal_safe", side_effect=_spy_notify):
+            res_exp = web_worker.reap_expired_uncertain_jobs(
+                self.state_dir,
+                self.cfg,
+                job_ids=["unc_expired"],
+                idle_sec=180.0,
+                stale_reap_sec=3600.0,
+                deadline_reap_grace_sec=180.0,
+                now_fn=lambda: base_now,
+            )
+        self.assertEqual(len(res_exp), 1)
+        self.assertEqual(res_exp[0]["action"], "reaped_timeout")
+        self.assertEqual(res_exp[0]["status"], "timeout")
+        self.assertEqual(notified_with_lock_free, [("unc_expired", True)])
+        disk_exp = web_worker.load_job_record(self.state_dir, "unc_expired")
+        self.assertEqual(disk_exp["status"], "timeout")
+        self.assertIn("deadline_reaped_uncertain_idle_", str(disk_exp.get("last_rescue_reason") or ""))
+
+        # 3. Uncertain job with valid DONE.json -> promoted to done & notified, NEVER timeout
+        done_job = self._seed_uncertain_job("unc_has_done", dispatched_at=base_now - 5000.0, deadline_at=base_now - 1000.0)
+        out_dir = Path(done_job["output_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "SUMMARY.md").write_text("# done\n", encoding="utf-8")
+        (out_dir / "DONE.json").write_text(
+            json.dumps({"job_id": "unc_has_done", "attempt": 1, "status": "done", "result": {"ok": True}}),
+            encoding="utf-8",
+        )
+        notified_done: list[str] = []
+        with patch.object(
+            web_worker, "_notify_orca_terminal_safe", side_effect=lambda _sd, jid, _c: notified_done.append(jid)
+        ):
+            res_done = web_worker.reap_expired_uncertain_jobs(
+                self.state_dir,
+                self.cfg,
+                job_ids=["unc_has_done"],
+                idle_sec=180.0,
+                stale_reap_sec=3600.0,
+                deadline_reap_grace_sec=180.0,
+                now_fn=lambda: base_now,
+            )
+        self.assertEqual(res_done, [{"job_id": "unc_has_done", "action": "already_done", "status": "done"}])
+        self.assertEqual(notified_done, ["unc_has_done"])
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "unc_has_done")["status"], "done")
+
+        # 4. Uncertain job with active_cmds > 0 -> skipped, NEVER killed
+        self._seed_uncertain_job("unc_active_cmd", dispatched_at=base_now - 5000.0, deadline_at=base_now - 1000.0)
+        with patch.object(web_worker, "read_active_commands_by_job", return_value={"unc_active_cmd": 1}):
+            res_act = web_worker.reap_expired_uncertain_jobs(
+                self.state_dir,
+                self.cfg,
+                job_ids=["unc_active_cmd"],
+                idle_sec=180.0,
+                stale_reap_sec=3600.0,
+                deadline_reap_grace_sec=180.0,
+                now_fn=lambda: base_now,
+            )
+        self.assertEqual(res_act, [])
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "unc_active_cmd")["status"], "uncertain")
+
+        # 5. Uncertain job with recent bridge call (< idle_sec) -> promoted to running, NEVER reaped
+        self._seed_uncertain_job("unc_recent_call", dispatched_at=base_now - 5000.0, deadline_at=base_now - 1000.0)
+        call_log = bridge_server.call_log_path(self.state_dir, "unc_recent_call")
+        call_log.parent.mkdir(parents=True, exist_ok=True)
+        call_log.write_text(
+            json.dumps({"tool": "read_files", "attempt": 1, "epoch": base_now - 30.0, "ok": True}) + "\n",
+            encoding="utf-8",
+        )
+        res_rec = web_worker.reap_expired_uncertain_jobs(
+            self.state_dir,
+            self.cfg,
+            job_ids=["unc_recent_call"],
+            idle_sec=180.0,
+            stale_reap_sec=3600.0,
+            deadline_reap_grace_sec=180.0,
+            now_fn=lambda: base_now,
+        )
+        self.assertEqual(res_rec, [])
+        rec_after = web_worker.load_job_record(self.state_dir, "unc_recent_call")
+        self.assertEqual(rec_after["status"], "running")
+        self.assertFalse(rec_after["send_uncertain"])
+
+    def test_bug_b_rescue_jobs_flags_and_keeper_patrol_with_empty_candidates(self) -> None:
+        base_now = time.time()
+        self._seed_uncertain_job("unc_flags", dispatched_at=base_now - 5000.0, deadline_at=base_now - 1000.0)
+
+        # allow_stale_reap=False MUST NOT reap uncertain job
+        r_no_reap = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["unc_flags"],
+            idle_sec=180.0,
+            deadline_reap_grace_sec=180.0,
+            allow_stale_reap=False,
+            now_fn=lambda: base_now,
+        )
+        self.assertEqual(r_no_reap["reaped"], 0)
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "unc_flags")["status"], "uncertain")
+
+        # deadline_probe=True MUST NOT reap uncertain job (PR #309 non-destructive observation window)
+        r_probe = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["unc_flags"],
+            idle_sec=180.0,
+            deadline_reap_grace_sec=180.0,
+            deadline_probe=True,
+            now_fn=lambda: base_now,
+        )
+        self.assertEqual(r_probe["reaped"], 0)
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "unc_flags")["status"], "uncertain")
+
+        # Normal rescue_jobs (allow_stale_reap=True, deadline_probe=False) reaps uncertain job with 0 browser tabs
+        notified_rj: list[str] = []
+        with patch.object(
+            web_worker, "_notify_orca_terminal_safe", side_effect=lambda _sd, jid, _c: notified_rj.append(jid)
+        ):
+            r_ok = web_worker.rescue_jobs(
+                self.cfg,
+                job_ids=["unc_flags"],
+                idle_sec=180.0,
+                deadline_reap_grace_sec=180.0,
+                runner=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("MUST NOT open browser tab for uncertain reap")),
+                now_fn=lambda: base_now,
+            )
+        self.assertEqual(r_ok["reaped"], 1)
+        self.assertEqual(notified_rj, ["unc_flags"])
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "unc_flags")["status"], "timeout")
+
+        # service_keeper _rescue_patrol_loop reaps expired uncertain job even when find_rescue_candidates is empty!
+        self._seed_uncertain_job("unc_keeper_patrol", dispatched_at=base_now - 5000.0, deadline_at=base_now - 1000.0)
+        notified_kp: list[str] = []
+
+        class _DummyProc:
+            pid = 91001
+            def poll(self) -> int | None:
+                return None
+            def terminate(self) -> None:
+                pass
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        with (
+            patch.object(
+                web_worker, "_notify_orca_terminal_safe", side_effect=lambda _sd, jid, _c: notified_kp.append(jid)
+            ),
+            patch.object(bridge_server, "terminate_process_tree", return_value=(True, None)),
+        ):
+            rc = service_keeper.run_keeper(
+                self.cfg,
+                no_tunnel=True,
+                max_loops=4,
+                poll_interval_sec=0.05,
+                status_interval_sec=0.5,
+                enable_rescue=True,
+                rescue_interval_sec=0.05,
+                rescue_idle_sec=180.0,
+                deadline_reap_grace_sec=180.0,
+                popen_fn=lambda _cmd, **_kw: _DummyProc(),
+                healthz_fn=lambda _h, _p: True,
+                probe_cdp_fn=lambda _a: {"ok": True, "ws_url": "ws://127.0.0.1:19281/devtools/browser/x", "pid": 30604},
+                sleep_fn=lambda s: time.sleep(s),
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(notified_kp, ["unc_keeper_patrol"])
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "unc_keeper_patrol")["status"], "timeout")
+        keeper_status = json.loads((self.state_dir / "keeper-status.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(int(keeper_status.get("rescue", {}).get("reaped", 0)), 1)
+
+    def test_r1_b1_promoted_no_url_running_job_reaped_after_deadline_and_url_skips_file_reap(self) -> None:
+        t0 = 30000.0
+        # 1. Seed uncertain (chat_url=None) job; at T0+60s a recent bridge call promotes it to running (still chat_url=None)
+        self._seed_uncertain_job("b1_promoted", dispatched_at=t0, deadline_at=t0 + 1800.0, chat_url=None)
+        call_log = bridge_server.call_log_path(self.state_dir, "b1_promoted")
+        call_log.parent.mkdir(parents=True, exist_ok=True)
+        call_log.write_text(
+            json.dumps({"tool": "read_files", "attempt": 1, "epoch": t0 + 50.0, "ok": True}) + "\n",
+            encoding="utf-8",
+        )
+        res_promote = web_worker.reap_expired_uncertain_jobs(
+            self.state_dir,
+            self.cfg,
+            job_ids=["b1_promoted"],
+            idle_sec=180.0,
+            stale_reap_sec=3600.0,
+            deadline_reap_grace_sec=180.0,
+            now_fn=lambda: t0 + 60.0,
+        )
+        self.assertEqual(res_promote, [])
+        promoted = web_worker.load_job_record(self.state_dir, "b1_promoted")
+        self.assertEqual(promoted["status"], "running")
+        self.assertIsNone(promoted["chat_url"])
+
+        # Before deadline -> rescue_jobs reports skipped_no_chat_url and does NOT reap
+        r_early = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["b1_promoted"],
+            idle_sec=180.0,
+            deadline_reap_grace_sec=180.0,
+            now_fn=lambda: t0 + 600.0,
+        )
+        self.assertEqual(r_early["reaped"], 0)
+        self.assertEqual(r_early["actions"][0]["action"], "skipped_no_chat_url")
+
+        # Past deadline + grace -> reap_expired_uncertain_jobs reaps promoted no-URL running job & notifies after unlock
+        notified_lock_free: list[tuple[str, bool]] = []
+
+        def _spy_notify(sd: Path | str, jid: str, _c: Any) -> None:
+            lock_free = False
+            with bridge_server.job_lock(sd, jid, timeout_sec=0.2):
+                lock_free = True
+            notified_lock_free.append((jid, lock_free))
+
+        with patch.object(web_worker, "_notify_orca_terminal_safe", side_effect=_spy_notify):
+            res_reap = web_worker.reap_expired_uncertain_jobs(
+                self.state_dir,
+                self.cfg,
+                job_ids=["b1_promoted"],
+                idle_sec=180.0,
+                stale_reap_sec=3600.0,
+                deadline_reap_grace_sec=180.0,
+                now_fn=lambda: t0 + 1800.0 + 180.0 + 10.0,
+            )
+        self.assertEqual(len(res_reap), 1)
+        self.assertEqual(res_reap[0]["action"], "reaped_timeout")
+        self.assertEqual(res_reap[0]["status"], "timeout")
+        self.assertEqual(notified_lock_free, [("b1_promoted", True)])
+        disk_reaped = web_worker.load_job_record(self.state_dir, "b1_promoted")
+        self.assertEqual(disk_reaped["status"], "timeout")
+        self.assertIn("deadline_reaped_no_url_running_idle_", str(disk_reaped.get("last_rescue_reason") or ""))
+
+        # 2. rescue_jobs on expired no-URL running job reaps via pure-file reaper (not swallowed by skipped_no_chat_url)
+        rec_r2 = self._seed_uncertain_job("b1_rescue_no_url", dispatched_at=t0, deadline_at=t0 + 1800.0, chat_url=None)
+        rec_r2["status"] = "running"
+        web_worker.save_job_record(self.state_dir, rec_r2)
+        notified_r2: list[str] = []
+        with patch.object(
+            web_worker, "_notify_orca_terminal_safe", side_effect=lambda _sd, jid, _c: notified_r2.append(jid)
+        ):
+            r_reap2 = web_worker.rescue_jobs(
+                self.cfg,
+                job_ids=["b1_rescue_no_url"],
+                idle_sec=180.0,
+                deadline_reap_grace_sec=180.0,
+                runner=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("MUST NOT open browser tab for no-URL reap")),
+                now_fn=lambda: t0 + 2100.0,
+            )
+        self.assertEqual(r_reap2["reaped"], 1)
+        self.assertEqual(notified_r2, ["b1_rescue_no_url"])
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "b1_rescue_no_url")["status"], "timeout")
+
+        # 3. Once a valid chat_url is populated, pure-file reaper MUST skip it (must go through tab inspection)
+        rec_url = self._seed_uncertain_job(
+            "b1_has_url",
+            dispatched_at=t0,
+            deadline_at=t0 + 1800.0,
+            chat_url="https://gemini.google.com/app/test-chat-123",
+        )
+        rec_url["status"] = "running"
+        web_worker.save_job_record(self.state_dir, rec_url)
+        res_skip_url = web_worker.reap_expired_uncertain_jobs(
+            self.state_dir,
+            self.cfg,
+            job_ids=["b1_has_url"],
+            idle_sec=180.0,
+            stale_reap_sec=3600.0,
+            deadline_reap_grace_sec=180.0,
+            now_fn=lambda: t0 + 5000.0,
+        )
+        self.assertEqual(res_skip_url, [])
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "b1_has_url")["status"], "running")
+
+    def test_r1_b2_backend_dc_and_deadline_contract_no_premature_stale_reap(self) -> None:
+        t0 = 40000.0
+        # 1. --backend dc uncertain job MUST NEVER be reaped even past deadline and > 3600s
+        dc_rec = self._seed_uncertain_job("b2_dc_job", dispatched_at=t0, deadline_at=t0 + 1800.0, chat_url=None)
+        dc_rec["backend"] = "dc"
+        web_worker.save_job_record(self.state_dir, dc_rec)
+        res_dc = web_worker.reap_expired_uncertain_jobs(
+            self.state_dir,
+            self.cfg,
+            job_ids=["b2_dc_job"],
+            idle_sec=180.0,
+            stale_reap_sec=3600.0,
+            deadline_reap_grace_sec=180.0,
+            now_fn=lambda: t0 + 9000.0,
+        )
+        self.assertEqual(res_dc, [])
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "b2_dc_job")["status"], "uncertain")
+
+        # 2. --backend bridge with explicit --timeout 7200 (deadline_at = T0 + 7200):
+        #    at T0 + 3700s (> 3600s stale_reap_sec, < deadline_at) MUST NOT be killed;
+        #    at T0 + 7200 + 180 + 10s reaps via deadline.
+        self._seed_uncertain_job("b2_timeout_7200", dispatched_at=t0, deadline_at=t0 + 7200.0, chat_url=None)
+        res_mid = web_worker.reap_expired_uncertain_jobs(
+            self.state_dir,
+            self.cfg,
+            job_ids=["b2_timeout_7200"],
+            idle_sec=180.0,
+            stale_reap_sec=3600.0,
+            deadline_reap_grace_sec=180.0,
+            now_fn=lambda: t0 + 3700.0,
+        )
+        self.assertEqual(res_mid, [])
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "b2_timeout_7200")["status"], "uncertain")
+
+        with patch.object(web_worker, "_notify_orca_terminal_safe"):
+            res_after_7200 = web_worker.reap_expired_uncertain_jobs(
+                self.state_dir,
+                self.cfg,
+                job_ids=["b2_timeout_7200"],
+                idle_sec=180.0,
+                stale_reap_sec=3600.0,
+                deadline_reap_grace_sec=180.0,
+                now_fn=lambda: t0 + 7200.0 + 180.0 + 10.0,
+            )
+        self.assertEqual(len(res_after_7200), 1)
+        self.assertEqual(res_after_7200[0]["status"], "timeout")
+        self.assertIn("deadline_reaped_uncertain_idle_", str(res_after_7200[0].get("reason") or ""))
+
+        # 3. carbon/coding (timeout_sec=3600): at T0 + 3650s (within 180s grace) NOT reaped; at T0 + 3800s reaped
+        self._seed_uncertain_job("b2_coding_3600", dispatched_at=t0, deadline_at=t0 + 3600.0, chat_url=None)
+        res_grace = web_worker.reap_expired_uncertain_jobs(
+            self.state_dir,
+            self.cfg,
+            job_ids=["b2_coding_3600"],
+            idle_sec=180.0,
+            stale_reap_sec=3600.0,
+            deadline_reap_grace_sec=180.0,
+            now_fn=lambda: t0 + 3650.0,
+        )
+        self.assertEqual(res_grace, [])
+        self.assertEqual(web_worker.load_job_record(self.state_dir, "b2_coding_3600")["status"], "uncertain")
+
+        with patch.object(web_worker, "_notify_orca_terminal_safe"):
+            res_past_grace = web_worker.reap_expired_uncertain_jobs(
+                self.state_dir,
+                self.cfg,
+                job_ids=["b2_coding_3600"],
+                idle_sec=180.0,
+                stale_reap_sec=3600.0,
+                deadline_reap_grace_sec=180.0,
+                now_fn=lambda: t0 + 3800.0,
+            )
+        self.assertEqual(len(res_past_grace), 1)
+        self.assertEqual(res_past_grace[0]["status"], "timeout")
+        self.assertIn("deadline_reaped_uncertain_idle_", str(res_past_grace[0].get("reason") or ""))
+
+    def test_r1_b3_a1_a2_ensure_running_managed_busy_foreign_timeout_and_shell_pid_cleanup(self) -> None:
+        mgr = cdp_driver.ChromeAccountManager(self.cfg)
+
+        # 1. ensure_running: initial probe fails + listener is "managed" -> 0 launches, retry probe succeeds & adopts
+        probe_timeouts: list[float] = []
+        probe_calls = {"n": 0}
+
+        def _flaky_probe(acc: int, *, timeout: float = cdp_driver.DEFAULT_CDP_PROBE_TIMEOUT_SEC) -> dict[str, Any]:
+            probe_timeouts.append(float(timeout))
+            probe_calls["n"] += 1
+            if probe_calls["n"] == 1:
+                return {"ok": False, "error": "timed out"}
+            return {"ok": True, "ws_url": "ws://127.0.0.1:19281/devtools/browser/live-30604", "browser_version": "Chrome/134"}
+
+        with (
+            patch.object(mgr, "probe_account", side_effect=_flaky_probe),
+            patch.object(mgr, "check_local_port_listener", return_value=("managed", 30604, "verified")),
+            patch.object(mgr, "verify_local_endpoint_ownership", return_value=(True, 30604, "verified")),
+            patch.object(mgr, "push_account_to_bottom", return_value=1),
+            patch.object(mgr, "launch_account", side_effect=AssertionError("MUST NOT call launch_account while managed")),
+            patch.object(cdp_driver.time, "sleep", return_value=None),
+        ):
+            res = mgr.ensure_running(1, startup_timeout_sec=2.0)
+        self.assertTrue(res.get("ok"))
+        self.assertTrue(res.get("adopted"))
+        self.assertEqual(res.get("pid"), 30604)
+        self.assertGreaterEqual(probe_timeouts[0], cdp_driver.DEFAULT_CDP_PROBE_TIMEOUT_SEC)
+
+        # 2. ensure_running: initial probe fails + listener is "foreign" -> immediate PermissionError, 0 launches
+        with (
+            patch.object(mgr, "probe_account", return_value={"ok": False, "error": "refused"}),
+            patch.object(
+                mgr,
+                "check_local_port_listener",
+                return_value=("foreign", 88888, "foreign_process_on_port_19281:pid_88888_cmdline_profile_or_port_mismatch"),
+            ),
+            patch.object(mgr, "launch_account", side_effect=AssertionError("MUST NOT launch on foreign port")),
+        ):
+            with self.assertRaisesRegex(PermissionError, r"foreign process"):
+                mgr.ensure_running(1, startup_timeout_sec=1.0)
+
+        # 3. ensure_running: listener stays "managed" and probe never recovers -> TimeoutError, 0 launches, PID file intact
+        mgr._save_pid_record(1, 30604, mgr.account_port(1), mgr.account_profile_dir(1), creation_time=999999)
+        pid_file = mgr.pid_file_path(1)
+        pid_before = pid_file.read_text(encoding="utf-8")
+        mono_box = {"t": 100.0}
+
+        def _fake_monotonic() -> float:
+            return mono_box["t"]
+
+        def _fake_sleep(sec: float) -> None:
+            mono_box["t"] += max(0.25, float(sec))
+
+        with (
+            patch.object(mgr, "probe_account", return_value={"ok": False, "error": "timed out"}),
+            patch.object(mgr, "check_local_port_listener", return_value=("managed", 30604, "verified")),
+            patch.object(mgr, "launch_account", side_effect=AssertionError("MUST NOT launch duplicate on managed timeout")),
+            patch.object(cdp_driver.time, "monotonic", side_effect=_fake_monotonic),
+            patch.object(cdp_driver.time, "sleep", side_effect=_fake_sleep),
+        ):
+            with self.assertRaisesRegex(TimeoutError, r"refusing to launch duplicate Chrome"):
+                mgr.ensure_running(1, startup_timeout_sec=1.0)
+        self.assertEqual(pid_file.read_text(encoding="utf-8"), pid_before)
+
+        # 4. A1: _maybe_reap_duplicate_shell_proc clears stale PID record for shell PID after terminating it
+        mgr._save_pid_record(1, 55780, mgr.account_port(1), mgr.account_profile_dir(1), creation_time=123456)
+        self.assertTrue(pid_file.is_file())
+
+        class _ShellProcA1:
+            pid = 55780
+            def __init__(self) -> None:
+                self.rc: int | None = None
+            def poll(self) -> int | None:
+                return self.rc
+            def terminate(self) -> None:
+                self.rc = 0
+
+        shell_proc = _ShellProcA1()
+        mb = service_keeper.ManagedAccountBrowser(
+            1,
+            mgr,
+            probe_fn=lambda _a: {"ok": True, "ws_url": "ws://127.0.0.1:19281/devtools/browser/real-30604", "pid": 30604},
+            listener_check_fn=lambda _a: ("managed", 30604, "verified"),
+            now_fn=lambda: 6040.0,
+            spawn_port_verify_grace_sec=30.0,
+        )
+        mb.proc = shell_proc
+        mb._proc_creation_time = 123456
+        mb.started_at = 6000.0
+        with patch.object(
+            bridge_server,
+            "terminate_process_tree",
+            side_effect=lambda p, **_kw: (p.terminate(), (True, None))[1],
+        ):
+            reaped_shell = mb._maybe_reap_duplicate_shell_proc(6040.0)
+        self.assertTrue(reaped_shell)
+        self.assertIsNone(mb.proc)
+        self.assertFalse(pid_file.exists())
+
+        # 5. A2: doctor (_check_cdp_accounts) uses DEFAULT_CDP_PROBE_TIMEOUT_SEC (6.0s)
+        doc_timeouts: list[float] = []
+        with patch.object(
+            mgr,
+            "probe_account",
+            side_effect=lambda acc, *, timeout=cdp_driver.DEFAULT_CDP_PROBE_TIMEOUT_SEC: (
+                doc_timeouts.append(float(timeout)) or {"ok": False, "error": "down", "endpoint": mgr.endpoint_url(acc)}
+            ),
+        ):
+            web_worker._check_cdp_accounts(self.cfg, manager=mgr)
+        self.assertEqual(doc_timeouts, [cdp_driver.DEFAULT_CDP_PROBE_TIMEOUT_SEC])
+
+    def test_p1_lock_free_probe_short_lock_launch_and_no_redundant_status_probe(self) -> None:
+        mgr = cdp_driver.ChromeAccountManager(self.cfg)
+        probe_state: dict[str, Any] = {
+            "ok": True,
+            "ws_url": "ws://127.0.0.1:19281/devtools/browser/p1-live",
+            "pid": 30604,
+            "browser_version": "Chrome/134.0",
+            "open_tabs": 2,
+        }
+        probe_lock_free: list[bool] = []
+        verify_lock_free: list[bool] = []
+
+        def _probe_check_lock(acc: int) -> dict[str, Any]:
+            lock = web_worker.AccountLock(self.state_dir, acc, timeout_sec=0.05, poll_sec=0.01)
+            lock.acquire()
+            try:
+                probe_lock_free.append(True)
+            finally:
+                lock.release()
+            return dict(probe_state)
+
+        def _verify_check_lock(acc: int, _p: dict[str, Any]) -> tuple[bool, int | None, str]:
+            lock = web_worker.AccountLock(self.state_dir, acc, timeout_sec=0.05, poll_sec=0.01)
+            lock.acquire()
+            try:
+                verify_lock_free.append(True)
+            finally:
+                lock.release()
+            return True, 30604, "verified"
+
+        mb = service_keeper.ManagedAccountBrowser(
+            1,
+            mgr,
+            probe_fn=_probe_check_lock,
+            verify_ownership_fn=_verify_check_lock,
+            listener_check_fn=lambda _a: ("none", None, "no_listener"),
+            now_fn=lambda: 7000.0,
+        )
+        # 1. Healthy adopted tick: AccountLock MUST NOT be held during _probe or _verify_adopted_ownership
+        mb.tick()
+        self.assertTrue(mb.adopted)
+        self.assertEqual(probe_lock_free, [True])
+        self.assertEqual(verify_lock_free, [True])
+
+        # 2. Launch path: AccountLock MUST be held briefly ONLY around launch_account and released right after
+        probe_state["ok"] = False
+        lock_held_in_launch: list[bool] = []
+
+        class _LaunchedProc:
+            pid = 71001
+            def poll(self) -> int | None:
+                return None
+
+        def _spy_launch(acc: int, **_kw: Any) -> dict[str, Any]:
+            lock = web_worker.AccountLock(self.state_dir, acc, timeout_sec=0.05, poll_sec=0.01)
+            try:
+                lock.acquire()
+                lock.release()
+                lock_held_in_launch.append(False)
+            except TimeoutError:
+                lock_held_in_launch.append(True)
+            return {"ok": True, "proc": _LaunchedProc(), "job_obj": None, "pid": 71001}
+
+        with patch.object(mgr, "launch_account", side_effect=_spy_launch):
+            mb.tick()
+        self.assertEqual(lock_held_in_launch, [True])
+        # Lock must be released after tick() returns
+        post_lock = web_worker.AccountLock(self.state_dir, 1, timeout_sec=0.05, poll_sec=0.01)
+        post_lock.acquire()
+        post_lock.release()
+
+        # 3. run_keeper single loop MUST NOT double-probe healthy adopted account when writing keeper-status.json
+        probe_calls = {"n": 0}
+
+        def _counting_probe(_acc: int) -> dict[str, Any]:
+            probe_calls["n"] += 1
+            return {
+                "ok": True,
+                "ws_url": "ws://127.0.0.1:19281/devtools/browser/p1-keeper",
+                "pid": 30604,
+                "browser_version": "Chrome/134.0",
+                "open_tabs": 1,
+            }
+
+        class _BridgeDummy:
+            pid = 91011
+            def poll(self) -> int | None:
+                return None
+            def terminate(self) -> None:
+                pass
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        with patch.object(bridge_server, "terminate_process_tree", return_value=(True, None)):
+            rc = service_keeper.run_keeper(
+                self.cfg,
+                no_tunnel=True,
+                max_loops=1,
+                poll_interval_sec=0.05,
+                status_interval_sec=0.5,
+                enable_rescue=False,
+                popen_fn=lambda _cmd, **_kw: _BridgeDummy(),
+                healthz_fn=lambda _h, _p: True,
+                probe_cdp_fn=_counting_probe,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(probe_calls["n"], 1)
+        st = json.loads((self.state_dir / "keeper-status.json").read_text(encoding="utf-8"))
+        self.assertTrue(st["browsers"]["1"]["cdp_ok"])
+        self.assertEqual(st["browsers"]["1"]["mode"], "adopted")
+
+    def test_p2_fast_relaunch_on_dead_port_and_wedged_managed_self_heal(self) -> None:
+        mgr = cdp_driver.ChromeAccountManager(self.cfg)
+        now_box = {"t": 8000.0}
+
+        class _FreshProc:
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+            def poll(self) -> int | None:
+                return None
+
+        # 1. Fast relaunch when port listener is confirmed "none" (process dead) -> launches on 1st miss tick
+        probe_dead: dict[str, Any] = {
+            "ok": True,
+            "ws_url": "ws://127.0.0.1:19281/devtools/browser/p2-dead",
+            "pid": 30604,
+        }
+        launched_dead: list[int] = []
+        mb_dead = service_keeper.ManagedAccountBrowser(
+            1,
+            mgr,
+            probe_fn=lambda _a: dict(probe_dead),
+            listener_check_fn=lambda _a: ("none", None, "no_listener"),
+            now_fn=lambda: now_box["t"],
+            adopted_miss_threshold=3,
+        )
+        mb_dead.tick()
+        self.assertTrue(mb_dead.adopted)
+        probe_dead["ok"] = False
+        now_box["t"] += 2.0
+        with patch.object(
+            mgr,
+            "launch_account",
+            side_effect=lambda acc, **_kw: launched_dead.append(acc) or {"ok": True, "proc": _FreshProc(72001), "job_obj": None, "pid": 72001},
+        ):
+            mb_dead.tick()
+        self.assertEqual(launched_dead, [1])
+        self.assertFalse(mb_dead.adopted)
+        self.assertEqual(mb_dead._adopted_miss_count, 0)
+        self.assertEqual(mb_dead._managed_busy_misses, 0)
+
+        # 2. Wedged managed Chrome escalation: absorbs < threshold, resets on recovery, respects login_active, terminates at threshold, then relaunches
+        probe_wedge: dict[str, Any] = {
+            "ok": True,
+            "ws_url": "ws://127.0.0.1:19281/devtools/browser/p2-wedge",
+            "pid": 30604,
+        }
+        listener_wedge: dict[str, tuple[str, int | None, str]] = {"val": ("managed", 30604, "verified")}
+        terminated_wedged: list[tuple[int, int]] = []
+        relaunched_wedged: list[int] = []
+
+        mb_w = service_keeper.ManagedAccountBrowser(
+            1,
+            mgr,
+            probe_fn=lambda _a: dict(probe_wedge),
+            listener_check_fn=lambda _a: listener_wedge["val"],
+            now_fn=lambda: now_box["t"],
+            managed_wedged_threshold=3,
+        )
+        # Adopt healthy instance
+        mb_w.tick()
+        self.assertTrue(mb_w.adopted)
+        self.assertEqual(mb_w._managed_busy_misses, 0)
+
+        with (
+            patch.object(
+                mgr,
+                "terminate_verified_managed_pid",
+                side_effect=lambda acc, pid, **_kw: terminated_wedged.append((acc, pid)) or (True, None),
+            ),
+            patch.object(
+                mgr,
+                "launch_account",
+                side_effect=lambda acc, **_kw: relaunched_wedged.append(acc) or {"ok": True, "proc": _FreshProc(72002), "job_obj": None, "pid": 72002},
+            ),
+        ):
+            # 2 consecutive busy timeouts (< threshold 3) -> 0 launches, 0 terminations, counter increments 1 -> 2
+            probe_wedge["ok"] = False
+            now_box["t"] += 2.0
+            mb_w.tick()
+            self.assertEqual(mb_w._managed_busy_misses, 1)
+            now_box["t"] += 2.0
+            mb_w.tick()
+            self.assertEqual(mb_w._managed_busy_misses, 2)
+            self.assertTrue(mb_w.adopted)
+            self.assertEqual(terminated_wedged, [])
+            self.assertEqual(relaunched_wedged, [])
+
+            # Mid-way recovery -> _managed_busy_misses resets to 0
+            probe_wedge["ok"] = True
+            now_box["t"] += 2.0
+            mb_w.tick()
+            self.assertEqual(mb_w._managed_busy_misses, 0)
+            self.assertEqual(mb_w.consecutive_failures, 0)
+
+            # Ramp to threshold 3 while login_active=True -> MUST NOT terminate!
+            probe_wedge["ok"] = False
+            now_box["t"] += 2.0
+            mb_w.tick()
+            now_box["t"] += 2.0
+            mb_w.tick()
+            self.assertEqual(mb_w._managed_busy_misses, 2)
+            _, login_tok = cdp_driver.acquire_login_marker(self.state_dir, 1, pid=os.getpid())
+            try:
+                now_box["t"] += 2.0
+                mb_w.tick()
+                self.assertEqual(terminated_wedged, [])
+            finally:
+                cdp_driver.clear_login_marker(self.state_dir, 1, token=login_tok)
+
+            # Login cleared -> next timeout hits threshold and terminates verified managed PID 30604
+            now_box["t"] += 2.0
+            mb_w.tick()
+            self.assertEqual(terminated_wedged, [(1, 30604)])
+            self.assertFalse(mb_w.adopted)
+            self.assertEqual(mb_w._managed_busy_misses, 0)
+            self.assertIsNone(mb_w._adopted_pid)
+            self.assertEqual(relaunched_wedged, [])
+
+            # Next tick sees port "none" -> cold-launches healthy replacement Chrome
+            listener_wedge["val"] = ("none", None, "no_listener")
+            now_box["t"] += 2.0
+            mb_w.tick()
+            self.assertEqual(relaunched_wedged, [1])
+            self.assertIsNotNone(mb_w.proc)
+
+    def test_p3_duplicate_shell_lineage_guard_and_is_pid_descendant_of(self) -> None:
+        # 1. Unit tests for cdp_driver.is_pid_descendant_of
+        self.assertTrue(cdp_driver.is_pid_descendant_of(os.getpid(), os.getpid()))
+        ppid = os.getppid()
+        if ppid > 0:
+            self.assertTrue(cdp_driver.is_pid_descendant_of(os.getpid(), ppid))
+            self.assertFalse(cdp_driver.is_pid_descendant_of(ppid, os.getpid()))
+        self.assertFalse(cdp_driver.is_pid_descendant_of(0, os.getpid()))
+        self.assertFalse(cdp_driver.is_pid_descendant_of(-1, os.getpid()))
+        self.assertFalse(cdp_driver.is_pid_descendant_of(os.getpid(), 0))
+
+        mgr = cdp_driver.ChromeAccountManager(self.cfg)
+        pid_file = mgr.pid_file_path(1)
+        adopted_probe = {
+            "ok": True,
+            "ws_url": "ws://127.0.0.1:19281/devtools/browser/p3-30604",
+            "pid": 30604,
+        }
+
+        # 2. Descendant (True) or Unknown (None): NEVER terminate/kill; detach, clear stale PID, adopt next tick
+        for desc_val in (True, None):
+            now_box = {"t": 9000.0}
+            mgr._save_pid_record(1, 55780, mgr.account_port(1), mgr.account_profile_dir(1), creation_time=123456)
+            self.assertTrue(pid_file.is_file())
+
+            class _NoKillLauncherProc:
+                pid = 55780
+                def poll(self) -> int | None:
+                    return None
+                def terminate(self) -> None:
+                    raise AssertionError(f"MUST NOT terminate launcher proc when is_descendant={desc_val!r}")
+                def kill(self) -> None:
+                    raise AssertionError(f"MUST NOT kill launcher proc when is_descendant={desc_val!r}")
+
+            mb_desc = service_keeper.ManagedAccountBrowser(
+                1,
+                mgr,
+                probe_fn=lambda _a: dict(adopted_probe),
+                listener_check_fn=lambda _a: ("managed", 30604, "verified"),
+                is_descendant_fn=lambda _child, _anc, _v=desc_val: _v,
+                now_fn=lambda: now_box["t"],
+                spawn_port_verify_grace_sec=30.0,
+            )
+            mb_desc.proc = _NoKillLauncherProc()
+            mb_desc._proc_creation_time = 123456
+            mb_desc.started_at = 9000.0
+
+            with patch.object(
+                bridge_server,
+                "terminate_process_tree",
+                side_effect=AssertionError("MUST NOT call terminate_process_tree"),
+            ):
+                now_box["t"] = 9035.0
+                mb_desc.tick()
+                self.assertIsNone(mb_desc.proc)
+                self.assertFalse(pid_file.exists())
+
+                # Next tick adopts real listener PID 30604 cleanly
+                now_box["t"] = 9037.0
+                mb_desc.tick()
+                self.assertTrue(mb_desc.adopted)
+                self.assertEqual(mb_desc._adopted_pid, 30604)
+
+        # 3. Confirmed independent duplicate shell (is_descendant_fn -> False): single-process terminate() only
+        now_box2 = {"t": 9500.0}
+        mgr._save_pid_record(1, 55780, mgr.account_port(1), mgr.account_profile_dir(1), creation_time=123456)
+        self.assertTrue(pid_file.is_file())
+        single_terminated: list[int] = []
+
+        class _IndependentShellProc:
+            pid = 55780
+            def __init__(self) -> None:
+                self.rc: int | None = None
+            def poll(self) -> int | None:
+                return self.rc
+            def terminate(self) -> None:
+                single_terminated.append(self.pid)
+                self.rc = 0
+
+        mb_indep = service_keeper.ManagedAccountBrowser(
+            1,
+            mgr,
+            probe_fn=lambda _a: dict(adopted_probe),
+            listener_check_fn=lambda _a: ("managed", 30604, "verified"),
+            is_descendant_fn=lambda _child, _anc: False,
+            now_fn=lambda: now_box2["t"],
+            spawn_port_verify_grace_sec=30.0,
+        )
+        mb_indep.proc = _IndependentShellProc()
+        mb_indep._proc_creation_time = 123456
+        mb_indep.started_at = 9500.0
+
+        with patch.object(
+            bridge_server,
+            "terminate_process_tree",
+            side_effect=AssertionError("MUST NOT call terminate_process_tree for independent duplicate shell"),
+        ):
+            now_box2["t"] = 9535.0
+            mb_indep.tick()
+        self.assertEqual(single_terminated, [55780])
+        self.assertIsNone(mb_indep.proc)
+        self.assertFalse(pid_file.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
