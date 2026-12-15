@@ -48,6 +48,8 @@ bridge_server = _load_module("bridge_server", TOOL_DIR / "bridge_server.py")
 cdp_driver = _load_module("cdp_driver", TOOL_DIR / "cdp_driver.py")
 web_worker = _load_module("web_worker", TOOL_DIR / "web_worker.py")
 service_keeper = _load_module("service_keeper", TOOL_DIR / "service_keeper.py")
+import orca_notifications  # noqa: E402
+import orca_item_binding  # noqa: E402
 
 
 def _raw_http_request(
@@ -2340,6 +2342,74 @@ class ServiceKeeperTests(unittest.TestCase):
         cmd = service_keeper.build_tunnel_command(self.cfg)
         self.assertIn("BatchMode=yes", cmd)
         self.assertIn("127.0.0.1:18791:127.0.0.1:18791", cmd)
+
+    def test_keeper_loop_flushes_pending_notification_outbox(self) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        event_key = orca_notifications.single_event_key("job_keeper_flush", 1, "done")
+        event_data = orca_notifications.create_event_data(
+            event_key,
+            kind="single",
+            target={"session_id": "sess_keeper", "orca_cli": "/mock/orca", "bot": None, "item": None},
+            sender_tag="job_keeper_flush",
+            subject="[web-worker] DONE job_keeper_flush",
+            body="body",
+            payload={
+                "job_id": "job_keeper_flush",
+                "status": "done",
+                "attempt": 1,
+                "output_dir": str(self.base / "out"),
+                "item": None,
+            },
+            status="done",
+            attempt=1,
+            job_id="job_keeper_flush",
+            output_dir=str(self.base / "out"),
+            created_at=1.0,
+        )
+        event_data["next_attempt_at"] = 0.0
+        event_path = orca_notifications.event_file_path(self.state_dir, event_key)
+        bridge_server.atomic_write_json(event_path, event_data)
+
+        class FakePopen:
+            def __init__(self, cmd: list[str]) -> None:
+                self.cmd = cmd
+                self.pid = 31000
+                self.returncode: int | None = None
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def terminate(self) -> None:
+                self.returncode = 0
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        def fake_stop_tree(proc: Any, **_kw: Any) -> tuple[bool, None]:
+            proc.terminate()
+            return True, None
+
+        sent_cmds: list[list[str]] = []
+        with patch.object(
+            bridge_server, "terminate_process_tree", side_effect=fake_stop_tree
+        ):
+            rc = service_keeper.run_keeper(
+                {**self.cfg, "config_exists": True},
+                no_tunnel=True,
+                max_loops=1,
+                popen_fn=FakePopen,
+                healthz_fn=lambda _h, _p: True,
+                notification_runner=lambda cmd, **kw: sent_cmds.append(list(cmd))
+                or {"ok": True, "message_id": "msg_keeper_loop"},
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(sent_cmds), 1)
+        event_after = json.loads(event_path.read_text(encoding="utf-8"))
+        self.assertIsNotNone(event_after["sent_at"])
+        self.assertEqual(event_after["message_id"], "msg_keeper_loop")
+        status = json.loads((self.state_dir / "keeper-status.json").read_text(encoding="utf-8"))
+        self.assertEqual(status["notifications"]["sent"], 1)
 
     def test_keeper_supervision_status_and_failed_stop_retains_handle(self) -> None:
         spawned: list[dict] = []
@@ -16291,7 +16361,14 @@ class Stage1R1BlindReviewFixTests(unittest.TestCase):
         import ast as _ast
 
         self.assertEqual(len(bridge_server.TOOLS), 8)
-        local_mods = {"bridge_server", "cdp_driver", "web_worker", "service_keeper"}
+        local_mods = {
+            "bridge_server",
+            "cdp_driver",
+            "web_worker",
+            "service_keeper",
+            "orca_notifications",
+            "orca_item_binding",
+        }
         allowed_roots = set(sys.stdlib_module_names) | local_mods
         for py_file in sorted(TOOL_DIR.glob("*.py")):
             tree = _ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
@@ -16662,6 +16739,7 @@ class OrcaNotifyAndTaskRetryTests(unittest.TestCase):
         }
 
     def tearDown(self) -> None:
+        orca_notifications.wait_for_pending_dispatches(timeout=3.0)
         self.tmp.cleanup()
 
     def _make_bridge_service(self) -> bridge_server.BridgeService:
@@ -16669,6 +16747,47 @@ class OrcaNotifyAndTaskRetryTests(unittest.TestCase):
             state_dir=self.state_dir,
             secret_path=self.secret_path,
         )
+
+    def _make_notify_job(
+        self,
+        job_id: str,
+        *,
+        status: str = "done",
+        attempt: int = 1,
+        notify_orca: dict[str, Any] | None = None,
+        notify_batch_id: str | None = None,
+    ) -> dict[str, Any]:
+        job = web_worker.prepare_job_record(
+            {
+                "job_id": job_id,
+                "mode": "coding",
+                "model": "carbon",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / job_id),
+                "task": f"notify test {job_id}",
+                "account": 1,
+            },
+            self.cfg,
+            notify_orca=notify_orca,
+            notify_batch_id=notify_batch_id,
+        )
+        job["status"] = status
+        job["attempt"] = attempt
+        job["active_attempt"] = attempt
+        job["attempts"] = attempt
+        job["dispatched_at"] = round(time.time() - 5.0, 3)
+        web_worker.save_job_record(self.state_dir, job)
+        return job
+
+    def _notify_events(self) -> list[dict[str, Any]]:
+        outbox = orca_notifications.notifications_dir_path(self.state_dir)
+        if not outbox.is_dir():
+            return []
+        return [
+            json.loads(path.read_text(encoding="utf-8"))
+            for path in sorted(outbox.glob("*.json"))
+            if path.is_file()
+        ]
 
     def test_default_silent_submit_done_zero_notify_and_no_batches_dir(self) -> None:
         out_dir = self.out_root / "job_silent"
@@ -16777,7 +16896,7 @@ class OrcaNotifyAndTaskRetryTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--from") + 1], "orca:gemini-web-worker:job_single_notify_1")
         self.assertEqual(cmd[cmd.index("--type") + 1], "handoff")
         self.assertIn("--json", cmd)
-        body = cmd[cmd.index("--body") + 1]
+        body = kwargs["input"]
         self.assertIn("job_single_notify_1", body)
         self.assertIn("SUMMARY.md", body)
         self.assertIn("DONE.json", body)
@@ -16821,14 +16940,21 @@ class OrcaNotifyAndTaskRetryTests(unittest.TestCase):
         )
         web_worker.save_job_record(self.state_dir, err_job)
         redacted_cmds: list[list[str]] = []
+        err_inputs: list[str] = []
+
+        def _err_runner(c: list[str], **kw: Any) -> dict[str, Any]:
+            redacted_cmds.append(c)
+            err_inputs.append(str(kw.get("input") or ""))
+            return {"ok": True}
+
         r_err = bridge_server.notify_orca_job_terminal(
             self.state_dir,
             "job_single_err_redact",
-            runner=lambda c, **kw: redacted_cmds.append(c) or {"ok": True},
+            runner=_err_runner,
             secret_path=self.secret_path,
         )
         self.assertTrue(r_err["notified"])
-        err_body = redacted_cmds[0][redacted_cmds[0].index("--body") + 1]
+        err_body = err_inputs[0]
         self.assertNotIn(self.secret_path, err_body)
         self.assertNotIn("supersecret_token_999999", err_body)
         self.assertNotIn("sk-proj-abcdefghijklmnopqrstuvwxyz1234", err_body)
@@ -16886,12 +17012,12 @@ class OrcaNotifyAndTaskRetryTests(unittest.TestCase):
         brec["orca_cli"] = "/mock/orca-batch"
         bridge_server.atomic_write_json(bpath, brec)
 
-        sent_cmds: list[list[str]] = []
+        sent_cmds: list[tuple[list[str], dict[str, Any]]] = []
         sent_lock = threading.Lock()
 
         def _stub_runner(cmd: list[str], **kwargs: Any) -> dict[str, Any]:
             with sent_lock:
-                sent_cmds.append(list(cmd))
+                sent_cmds.append((list(cmd), dict(kwargs)))
             return {"ok": True}
 
         # Job 1 done -> batch incomplete (2 pending)
@@ -16944,11 +17070,11 @@ class OrcaNotifyAndTaskRetryTests(unittest.TestCase):
         self.assertEqual(sum(1 for r in results if r.get("notified") is True), 1)
         self.assertEqual(sum(1 for r in results if r.get("reason") == "already_sent"), 5)
 
-        cmd = sent_cmds[0]
+        cmd = sent_cmds[0][0]
         self.assertEqual(cmd[cmd.index("--to") + 1], "orca_session_id:batch_sess_01")
         self.assertEqual(cmd[cmd.index("--from") + 1], f"orca:gemini-web-worker:{batch_id}")
         self.assertEqual(cmd[cmd.index("--type") + 1], "handoff")
-        body = cmd[cmd.index("--body") + 1]
+        body = sent_cmds[0][1].get("input") or ""
         self.assertIn("total: 3 | done: 2 | failed: 1 | timeout: 0", body)
         for jid in ("batch_j_1", "batch_j_2", "batch_j_3"):
             self.assertIn(jid, body)
@@ -17095,6 +17221,496 @@ class OrcaNotifyAndTaskRetryTests(unittest.TestCase):
             web_worker.resolve_orca_notify_target(notify_orca=False, notify_session="")
         with self.assertRaises(ValueError):
             web_worker.resolve_orca_notify_target(notify_orca=False, notify_session="   ")
+
+    def test_outbox_failure_rc_ok_false_no_early_sent_at_and_retry_success(self) -> None:
+        job_a = self._make_notify_job(
+            "job_retry_a",
+            status="done",
+            attempt=1,
+            notify_orca={"session_id": "sess_retry_a", "orca_cli": "/mock/orca"},
+        )
+        calls_a: list[list[str]] = []
+
+        def _fail_rc(cmd: list[str], **_kw: Any) -> Any:
+            calls_a.append(cmd)
+            return subprocess.CompletedProcess(
+                cmd, 2, stdout="", stderr=f"rc failure {self.secret_path}"
+            )
+
+        first = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job_a["job_id"],
+            runner=_fail_rc,
+            secret_path=self.secret_path,
+        )
+        self.assertFalse(first["notified"])
+        self.assertEqual(first["reason"], "send_failed")
+        saved_job = web_worker.load_job_record(self.state_dir, job_a["job_id"])
+        self.assertIsNone(saved_job["notify_orca"].get("sent_at"))
+        events = self._notify_events()
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertIsNone(event["sent_at"])
+        self.assertEqual(event["retry_count"], 1)
+        self.assertEqual(event["attempts"], 1)
+        self.assertGreater(event["next_attempt_at"], event["created_at"])
+        self.assertNotIn(self.secret_path, event["last_error"])
+        self.assertIsNone(event["lease_owner"])
+        self.assertIsNone(event["lease_expires_at"])
+
+        early_calls: list[list[str]] = []
+        early = service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: early_calls.append(cmd) or {"ok": True},
+            now_fn=lambda: float(event["next_attempt_at"]) - 0.1,
+        )
+        self.assertEqual(early["sent"], 0)
+        self.assertEqual(early["skipped"], 1)
+        self.assertEqual(early_calls, [])
+
+        keeper_calls: list[list[str]] = []
+        retried = service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: keeper_calls.append(cmd)
+            or {"ok": True, "message_id": "msg_keeper_retry_1"},
+            now_fn=lambda: float(event["next_attempt_at"]) + 0.1,
+        )
+        self.assertEqual(retried["sent"], 1)
+        self.assertEqual(len(keeper_calls), 1)
+        saved_job = web_worker.load_job_record(self.state_dir, job_a["job_id"])
+        self.assertIsNotNone(saved_job["notify_orca"].get("sent_at"))
+        self.assertEqual(saved_job["notify_orca"].get("message_id"), "msg_keeper_retry_1")
+        event = self._notify_events()[0]
+        self.assertIsNotNone(event["sent_at"])
+        self.assertEqual(event["message_id"], "msg_keeper_retry_1")
+        self.assertIsNone(event["last_error"])
+        self.assertIsNone(event["lease_owner"])
+
+        no_resend_calls: list[list[str]] = []
+        duplicate = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job_a["job_id"],
+            runner=lambda cmd, **kw: no_resend_calls.append(cmd) or {"ok": True},
+            secret_path=self.secret_path,
+        )
+        self.assertFalse(duplicate["notified"])
+        self.assertEqual(duplicate["reason"], "already_sent")
+        self.assertEqual(no_resend_calls, [])
+
+        job_b = self._make_notify_job(
+            "job_retry_b",
+            status="done",
+            attempt=1,
+            notify_orca={"session_id": "sess_retry_b", "orca_cli": "/mock/orca"},
+        )
+        ok_false = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job_b["job_id"],
+            runner=lambda cmd, **kw: {
+                "ok": False,
+                "error": f"rejected {self.secret_path}",
+            },
+            secret_path=self.secret_path,
+        )
+        self.assertFalse(ok_false["notified"])
+        self.assertEqual(ok_false["reason"], "send_failed")
+        saved_b = web_worker.load_job_record(self.state_dir, job_b["job_id"])
+        self.assertIsNone(saved_b["notify_orca"].get("sent_at"))
+        event_b = next(e for e in self._notify_events() if e.get("job_id") == "job_retry_b")
+        self.assertIsNone(event_b["sent_at"])
+        self.assertNotIn(self.secret_path, event_b["last_error"])
+
+        direct_ok_calls: list[list[str]] = []
+        direct_retry = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job_b["job_id"],
+            runner=lambda cmd, **kw: direct_ok_calls.append(cmd)
+            or {"ok": True, "message_id": "msg_direct_retry_1"},
+            secret_path=self.secret_path,
+        )
+        self.assertTrue(direct_retry["notified"])
+        self.assertEqual(len(direct_ok_calls), 1)
+        saved_b = web_worker.load_job_record(self.state_dir, job_b["job_id"])
+        self.assertIsNotNone(saved_b["notify_orca"].get("sent_at"))
+        self.assertEqual(saved_b["notify_orca"].get("message_id"), "msg_direct_retry_1")
+        duplicate_b = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job_b["job_id"],
+            runner=lambda cmd, **kw: direct_ok_calls.append(cmd) or {"ok": True},
+            secret_path=self.secret_path,
+        )
+        self.assertEqual(duplicate_b["reason"], "already_sent")
+        self.assertEqual(len(direct_ok_calls), 1)
+
+    def test_outbox_concurrent_six_threads_single_job_sends_once(self) -> None:
+        job = self._make_notify_job(
+            "job_concurrent_single",
+            status="done",
+            attempt=1,
+            notify_orca={"session_id": "sess_concurrent", "orca_cli": "/mock/orca"},
+        )
+        calls: list[list[str]] = []
+        calls_lock = threading.Lock()
+
+        def _slow_runner(cmd: list[str], **_kw: Any) -> dict[str, Any]:
+            time.sleep(0.05)
+            with calls_lock:
+                calls.append(list(cmd))
+            return {"ok": True, "message_id": "msg_concurrent_once"}
+
+        barrier = threading.Barrier(6)
+        results: list[dict[str, Any]] = []
+        results_lock = threading.Lock()
+
+        def _worker() -> None:
+            barrier.wait()
+            res = bridge_server.notify_orca_job_terminal(
+                self.state_dir,
+                job["job_id"],
+                runner=_slow_runner,
+                secret_path=self.secret_path,
+            )
+            with results_lock:
+                results.append(res)
+
+        threads = [threading.Thread(target=_worker) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10.0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(sum(1 for r in results if r.get("notified") is True), 1)
+        self.assertEqual(sum(1 for r in results if r.get("reason") == "already_sent"), 5)
+        events = self._notify_events()
+        self.assertEqual(len(events), 1)
+        self.assertIsNotNone(events[0]["sent_at"])
+        saved_job = web_worker.load_job_record(self.state_dir, job["job_id"])
+        self.assertEqual(saved_job["notify_orca"].get("message_id"), "msg_concurrent_once")
+
+    def test_outbox_timeout_to_done_and_attempt_two_create_new_events(self) -> None:
+        job = self._make_notify_job(
+            "job_terminal_changes",
+            status="timeout",
+            attempt=1,
+            notify_orca={"session_id": "sess_change", "orca_cli": "/mock/orca"},
+        )
+        sent_cmds: list[list[str]] = []
+
+        def _ok_runner(cmd: list[str], **_kw: Any) -> dict[str, Any]:
+            sent_cmds.append(list(cmd))
+            return {"ok": True, "message_id": f"msg_change_{len(sent_cmds)}"}
+
+        first = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=_ok_runner,
+            secret_path=self.secret_path,
+        )
+        self.assertTrue(first["notified"])
+        job["status"] = "done"
+        web_worker.save_job_record(self.state_dir, job)
+        second = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=_ok_runner,
+            secret_path=self.secret_path,
+        )
+        self.assertTrue(second["notified"])
+        self.assertNotEqual(first["event_key"], second["event_key"])
+
+        job["status"] = "done"
+        job["attempt"] = 2
+        job["active_attempt"] = 2
+        web_worker.save_job_record(self.state_dir, job)
+        third = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=_ok_runner,
+            secret_path=self.secret_path,
+        )
+        self.assertTrue(third["notified"])
+        self.assertEqual(len(sent_cmds), 3)
+        events = self._notify_events()
+        self.assertEqual(len(events), 3)
+        self.assertEqual(
+            sorted((e["status"], e["attempt"]) for e in events),
+            [("done", 1), ("done", 2), ("timeout", 1)],
+        )
+        duplicate = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=_ok_runner,
+            secret_path=self.secret_path,
+        )
+        self.assertEqual(duplicate["reason"], "already_sent")
+        self.assertEqual(len(sent_cmds), 3)
+
+    def test_outbox_lease_recovery_via_keeper_after_crash(self) -> None:
+        job = self._make_notify_job(
+            "job_lease_recovery",
+            status="done",
+            attempt=1,
+            notify_orca={"session_id": "sess_lease", "orca_cli": "/mock/orca"},
+        )
+        failed = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=lambda cmd, **kw: (_ for _ in ()).throw(RuntimeError("sender crashed")),
+            secret_path=self.secret_path,
+        )
+        self.assertFalse(failed["notified"])
+        event = self._notify_events()[0]
+        crash_now = round(time.time(), 3)
+        event["lease_owner"] = "dead-process:4242:abcdef"
+        event["lease_expires_at"] = crash_now + 60.0
+        event["next_attempt_at"] = 0.0
+        event["delivery_unknown"] = False
+        event["state"] = "pending"
+        event_path = orca_notifications.event_file_path(self.state_dir, event["event_key"])
+        bridge_server.atomic_write_json(event_path, event)
+
+        lease_calls: list[list[str]] = []
+        busy = service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: lease_calls.append(cmd) or {"ok": True},
+            now_fn=lambda: crash_now + 30.0,
+        )
+        self.assertEqual(busy["sent"], 0)
+        self.assertEqual(busy["skipped"], 1)
+        self.assertEqual(lease_calls, [])
+
+        recovered = service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: lease_calls.append(cmd)
+            or {"ok": True, "message_id": "msg_lease_recovered"},
+            now_fn=lambda: crash_now + 61.0,
+        )
+        self.assertEqual(recovered["sent"], 1)
+        self.assertEqual(len(lease_calls), 1)
+        event = self._notify_events()[0]
+        self.assertIsNotNone(event["sent_at"])
+        self.assertEqual(event["message_id"], "msg_lease_recovered")
+        self.assertIsNone(event["lease_owner"])
+        saved_job = web_worker.load_job_record(self.state_dir, job["job_id"])
+        self.assertIsNotNone(saved_job["notify_orca"].get("sent_at"))
+
+    def test_batch_outbox_partial_aggregate_retry_payload_and_bot_item(self) -> None:
+        batch_id = "gww_batch_outbox_retry_1"
+        job_1 = self._make_notify_job(
+            "batch_outbox_j1", status="done", attempt=1, notify_batch_id=batch_id
+        )
+        job_2 = self._make_notify_job(
+            "batch_outbox_j2", status="running", attempt=1, notify_batch_id=batch_id
+        )
+        batch_path = bridge_server.batch_file_path(self.state_dir, batch_id)
+        manifest = {
+            "batch_id": batch_id,
+            "session_id": "sess_batch_fallback",
+            "bot": "33",
+            "item": 1234,
+            "orca_cli": "/mock/orca-batch",
+            "notification_version": 2,
+            "job_ids": [job_1["job_id"], job_2["job_id"]],
+            "prep_failed": [],
+            "created_at": round(time.time(), 3),
+            "sent_at": None,
+            "error": None,
+        }
+        bridge_server.atomic_write_json(batch_path, manifest)
+
+        partial = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job_1["job_id"],
+            runner=lambda cmd, **kw: {"ok": True},
+            secret_path=self.secret_path,
+        )
+        self.assertFalse(partial["notified"])
+        self.assertEqual(partial["reason"], "batch_incomplete")
+        self.assertEqual(self._notify_events(), [])
+
+        job_2["status"] = "failed"
+        job_2["error"] = f"dispatch failed {self.secret_path}"
+        web_worker.save_job_record(self.state_dir, job_2)
+        failed_send = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job_2["job_id"],
+            runner=lambda cmd, **kw: {"ok": False, "error": "temporary reject"},
+            secret_path=self.secret_path,
+        )
+        self.assertFalse(failed_send["notified"])
+        self.assertIsNone(json.loads(batch_path.read_text(encoding="utf-8")).get("sent_at"))
+        events = self._notify_events()
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertIsNone(event["sent_at"])
+        self.assertEqual(event["kind"], "batch")
+        self.assertEqual(event["payload"]["batch_id"], batch_id)
+        self.assertEqual(event["payload"]["item"], 1234)
+        self.assertEqual(event["payload"]["attempt"], 1)
+        self.assertIn("status", event["payload"])
+        self.assertIn("output_dir", event["payload"])
+        self.assertEqual(event["payload"]["jobs"][0]["job_id"], "batch_outbox_j1")
+        self.assertNotIn(self.secret_path, json.dumps(event, ensure_ascii=False))
+
+        sent_calls: list[list[str]] = []
+        keeper_res = service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: sent_calls.append(list(cmd))
+            or {"ok": True, "message_id": "msg_batch_retry_success"},
+            now_fn=lambda: float(event["next_attempt_at"]) + 0.1,
+        )
+        self.assertEqual(keeper_res["sent"], 1)
+        self.assertEqual(len(sent_calls), 1)
+        cmd = sent_calls[0]
+        self.assertEqual(cmd[cmd.index("--to") + 1], "bot:33")
+        self.assertEqual(cmd[cmd.index("--item") + 1], "1234")
+        sent_payload = json.loads(cmd[cmd.index("--payload") + 1])
+        self.assertEqual(sent_payload["batch_id"], batch_id)
+        self.assertEqual(sent_payload["item"], 1234)
+        for key in ("status", "attempt", "output_dir", "jobs"):
+            self.assertIn(key, sent_payload)
+        manifest_after = json.loads(batch_path.read_text(encoding="utf-8"))
+        self.assertIsNotNone(manifest_after.get("sent_at"))
+        self.assertEqual(manifest_after.get("message_id"), "msg_batch_retry_success")
+        duplicate = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job_1["job_id"],
+            runner=lambda cmd, **kw: {"ok": True},
+            secret_path=self.secret_path,
+        )
+        self.assertEqual(duplicate["reason"], "already_sent")
+        self.assertEqual(len(sent_calls), 1)
+
+    def test_bot_item_and_session_fallback_targets_and_payload(self) -> None:
+        job_card = self._make_notify_job(
+            "job_card_target",
+            status="done",
+            attempt=2,
+            notify_orca={
+                "session_id": "sess_fallback",
+                "bot": "33",
+                "item": "1234",
+                "orca_cli": "/mock/orca",
+            },
+        )
+        captured: list[list[str]] = []
+        res = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job_card["job_id"],
+            runner=lambda cmd, **kw: captured.append(list(cmd))
+            or {"ok": True, "message_id": "msg_card_1", "receipt": {"delivered": True}},
+            secret_path=self.secret_path,
+        )
+        self.assertTrue(res["notified"])
+        self.assertEqual(len(captured), 1)
+        cmd = captured[0]
+        self.assertEqual(cmd[cmd.index("--to") + 1], "bot:33")
+        self.assertEqual(cmd[cmd.index("--item") + 1], "1234")
+        self.assertNotIn("--file", cmd)
+        payload = json.loads(cmd[cmd.index("--payload") + 1])
+        self.assertEqual(payload["job_id"], "job_card_target")
+        self.assertEqual(payload["status"], "done")
+        self.assertEqual(payload["attempt"], 2)
+        self.assertEqual(payload["output_dir"], str(self.out_root / "job_card_target"))
+        self.assertEqual(payload["item"], 1234)
+        self.assertNotIn(self.secret_path, json.dumps(payload, ensure_ascii=False))
+        event = next(e for e in self._notify_events() if e.get("job_id") == "job_card_target")
+        self.assertEqual(event["message_id"], "msg_card_1")
+        self.assertEqual(event["receipt"]["receipt"], {"delivered": True})
+        self.assertEqual(event["target"]["bot"], "33")
+        self.assertEqual(event["target"]["item"], 1234)
+
+        job_fallback = self._make_notify_job(
+            "job_session_fallback",
+            status="done",
+            attempt=1,
+            notify_orca={
+                "session_id": "sess_fallback",
+                "bot": "33",
+                "orca_cli": "/mock/orca",
+            },
+        )
+        fallback_cmds: list[list[str]] = []
+        fallback_res = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job_fallback["job_id"],
+            runner=lambda cmd, **kw: fallback_cmds.append(list(cmd)) or {"ok": True},
+            secret_path=self.secret_path,
+        )
+        self.assertTrue(fallback_res["notified"])
+        fallback_cmd = fallback_cmds[0]
+        self.assertEqual(fallback_cmd[fallback_cmd.index("--to") + 1], "orca_session_id:sess_fallback")
+        self.assertNotIn("--item", fallback_cmd)
+        fallback_payload = json.loads(fallback_cmd[fallback_cmd.index("--payload") + 1])
+        self.assertIsNone(fallback_payload["item"])
+
+    def test_legacy_sent_job_and_batch_not_replayed_by_keeper(self) -> None:
+        legacy_job = self._make_notify_job(
+            "legacy_job_sent",
+            status="done",
+            attempt=1,
+            notify_orca={"session_id": "sess_legacy", "orca_cli": "/mock/orca"},
+        )
+        legacy_job["notify_orca"].pop("notification_version", None)
+        legacy_job["notify_orca"]["sent_at"] = 111.0
+        web_worker.save_job_record(self.state_dir, legacy_job)
+        legacy_job_before = web_worker.load_job_record(self.state_dir, "legacy_job_sent")
+
+        legacy_batch_id = "gww_batch_legacy_sent_1"
+        batch_job = self._make_notify_job(
+            "legacy_batch_job_sent",
+            status="done",
+            attempt=1,
+            notify_batch_id=legacy_batch_id,
+        )
+        legacy_batch_path = bridge_server.batch_file_path(self.state_dir, legacy_batch_id)
+        legacy_manifest = {
+            "batch_id": legacy_batch_id,
+            "session_id": "sess_legacy_batch",
+            "orca_cli": "/mock/orca-batch",
+            "job_ids": [batch_job["job_id"]],
+            "prep_failed": [],
+            "created_at": 100.0,
+            "sent_at": 222.0,
+            "error": None,
+        }
+        bridge_server.atomic_write_json(legacy_batch_path, legacy_manifest)
+        legacy_batch_before = json.loads(legacy_batch_path.read_text(encoding="utf-8"))
+
+        calls: list[list[str]] = []
+        single_res = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            "legacy_job_sent",
+            runner=lambda cmd, **kw: calls.append(cmd) or {"ok": True},
+            secret_path=self.secret_path,
+        )
+        batch_res = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            batch_job["job_id"],
+            runner=lambda cmd, **kw: calls.append(cmd) or {"ok": True},
+            secret_path=self.secret_path,
+        )
+        self.assertEqual(single_res["reason"], "already_sent")
+        self.assertEqual(batch_res["reason"], "already_sent")
+        self.assertEqual(calls, [])
+
+        flushed = service_keeper.flush_pending_orca_notifications(
+            self.state_dir, cfg=self.cfg, runner=lambda cmd, **kw: calls.append(cmd) or {"ok": True}
+        )
+        self.assertEqual(flushed["scanned"], 0)
+        self.assertEqual(flushed["sent"], 0)
+        self.assertEqual(calls, [])
+        self.assertEqual(
+            web_worker.load_job_record(self.state_dir, "legacy_job_sent"), legacy_job_before
+        )
+        self.assertEqual(
+            json.loads(legacy_batch_path.read_text(encoding="utf-8")), legacy_batch_before
+        )
 
     def test_fire_account_batch_missing_tasks_button_retries_once_and_fail_closes(self) -> None:
         # Case A: First tab misses 任务/Tasks button, second tab succeeds -> 1 send, status=dispatched
@@ -21212,6 +21828,3103 @@ class KeeperChromeGuardAndUncertainReapTests(unittest.TestCase):
         self.assertEqual(single_terminated, [55780])
         self.assertIsNone(mb_indep.proc)
         self.assertFalse(pid_file.exists())
+
+
+class OrcaNotificationOutboxTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.root = Path(self._tmp.name)
+        self.state_dir = self.root / "state"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.secret_path = "{{SECRET_7n2c9k4xq1m8v3tz}}"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _redact(self, text: str) -> str:
+        return str(text).replace(self.secret_path, "/mcp/[redacted]")
+
+    def _event(
+        self,
+        *,
+        event_key: str,
+        job_id: str = "job_outbox_1",
+        status: str = "done",
+        attempt: int = 1,
+        item: int | None = None,
+        bot: str | None = None,
+        session_id: str = "sess_outbox_1",
+        created_at: float = 100.0,
+    ) -> dict[str, Any]:
+        payload = {
+            "kind": "single",
+            "job_id": job_id,
+            "status": status,
+            "attempt": attempt,
+            "output_dir": str(self.root / "out"),
+            "item": item,
+        }
+        return orca_notifications.create_event_data(
+            event_key,
+            kind="single",
+            target={
+                "bot": bot,
+                "item": item,
+                "session_id": session_id,
+                "orca_cli": "/mock/orca",
+            },
+            sender_tag=job_id,
+            subject=f"[web-worker] {status.upper()} {job_id}",
+            body="body",
+            payload=payload,
+            status=status,
+            attempt=attempt,
+            job_id=job_id,
+            output_dir=str(self.root / "out"),
+            created_at=created_at,
+        )
+
+    def test_bot_item_command_and_session_fallback_payload(self) -> None:
+        payload = {
+            "kind": "single",
+            "job_id": "job_card_1",
+            "batch_id": None,
+            "status": "done",
+            "attempt": 2,
+            "output_dir": str(self.root / "out_card_1"),
+            "item": 1234,
+        }
+        cmd = orca_notifications.build_notify_command(
+            "/mock/orca",
+            sender_tag="job_card_1",
+            subject="subject",
+            body="body",
+            payload=payload,
+            target={"bot": "33", "item": 1234, "session_id": "sess_fallback"},
+        )
+        self.assertEqual(cmd[0], "/mock/orca")
+        self.assertEqual(cmd[1:4], ["orchestration", "send", "--to"])
+        self.assertEqual(cmd[cmd.index("--to") + 1], "bot:33")
+        self.assertEqual(cmd[cmd.index("--item") + 1], "1234")
+        self.assertEqual(cmd[cmd.index("--from") + 1], "orca:gemini-web-worker:job_card_1")
+        self.assertEqual(cmd[cmd.index("--type") + 1], "handoff")
+        self.assertEqual(
+            json.loads(cmd[cmd.index("--payload") + 1]),
+            payload,
+        )
+        self.assertEqual(cmd[-1], "--json")
+
+        fallback_cmd = orca_notifications.build_notify_command(
+            "/mock/orca",
+            sender_tag="job_card_1",
+            subject="subject",
+            body="body",
+            payload={"item": None, "job_id": "job_card_1"},
+            target={"bot": "33", "item": None, "session_id": "sess_fallback"},
+        )
+        self.assertEqual(fallback_cmd[fallback_cmd.index("--to") + 1], "orca_session_id:sess_fallback")
+        self.assertNotIn("--item", fallback_cmd)
+        self.assertIsNone(
+            json.loads(fallback_cmd[fallback_cmd.index("--payload") + 1])["item"]
+        )
+
+    def test_outbox_rc_ok_false_retry_backoff_and_lease_recovery(self) -> None:
+        event_key = orca_notifications.single_event_key("job_outbox_1", 1, "done")
+        event_data = self._event(event_key=event_key)
+        calls: list[list[str]] = []
+
+        def _fail_rc(cmd: list[str], **_kw: Any) -> Any:
+            calls.append(cmd)
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr=f"denied {self.secret_path}"
+            )
+
+        first = orca_notifications.submit_event(
+            self.state_dir,
+            event_key,
+            event_data,
+            runner=_fail_rc,
+            redact_fn=self._redact,
+            now_fn=lambda: 100.0,
+        )
+        self.assertFalse(first["notified"])
+        self.assertEqual(first["reason"], "send_failed")
+        path = orca_notifications.event_file_path(self.state_dir, event_key)
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertIsNone(saved["sent_at"])
+        self.assertEqual(saved["retry_count"], 1)
+        self.assertEqual(saved["attempts"], 1)
+        self.assertGreater(saved["next_attempt_at"], 100.0)
+        self.assertNotIn(self.secret_path, saved["last_error"])
+        self.assertIsNone(saved["lease_owner"])
+        self.assertIsNone(saved["lease_expires_at"])
+
+        skipped_calls: list[list[str]] = []
+        early = orca_notifications.flush_pending_orca_notifications(
+            self.state_dir,
+            runner=lambda cmd, **kw: skipped_calls.append(cmd) or {"ok": True},
+            redact_fn=self._redact,
+            now_fn=lambda: float(saved["next_attempt_at"]) - 0.1,
+        )
+        self.assertEqual(early["sent"], 0)
+        self.assertEqual(early["skipped"], 1)
+        self.assertEqual(skipped_calls, [])
+
+        def _fail_ok_false(cmd: list[str], **_kw: Any) -> Any:
+            calls.append(cmd)
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"ok": False, "error": f"rejected {self.secret_path}"}),
+                stderr="",
+            )
+
+        failed_json = orca_notifications.flush_pending_orca_notifications(
+            self.state_dir,
+            runner=_fail_ok_false,
+            redact_fn=self._redact,
+            now_fn=lambda: float(saved["next_attempt_at"]) + 0.1,
+        )
+        self.assertEqual(failed_json["failed"], 1)
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertIsNone(saved["sent_at"])
+        self.assertEqual(saved["retry_count"], 2)
+        self.assertEqual(saved["attempts"], 2)
+        self.assertNotIn(self.secret_path, saved["last_error"])
+
+        saved["lease_owner"] = "dead-pid:1:00000000"
+        saved["lease_expires_at"] = 500.0
+        orca_notifications._atomic_write_json(path, saved)
+        lease_busy = orca_notifications.flush_pending_orca_notifications(
+            self.state_dir,
+            runner=lambda cmd, **kw: calls.append(cmd) or {"ok": True},
+            redact_fn=self._redact,
+            now_fn=lambda: 499.0,
+        )
+        self.assertEqual(lease_busy["sent"], 0)
+        self.assertEqual(lease_busy["skipped"], 1)
+
+        success_calls: list[list[str]] = []
+        recovered = orca_notifications.flush_pending_orca_notifications(
+            self.state_dir,
+            runner=lambda cmd, **kw: success_calls.append(cmd)
+            or subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"ok": True, "message": {"id": "msg_retry_success_1"}}),
+                stderr="",
+            ),
+            redact_fn=self._redact,
+            now_fn=lambda: 501.0,
+        )
+        self.assertEqual(recovered["sent"], 1)
+        self.assertEqual(len(success_calls), 1)
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["sent_at"], 501.0)
+        self.assertEqual(saved["message_id"], "msg_retry_success_1")
+        self.assertIsNone(saved["lease_owner"])
+        self.assertIsNone(saved["next_attempt_at"])
+
+        duplicate = orca_notifications.submit_event(
+            self.state_dir,
+            event_key,
+            event_data,
+            runner=lambda cmd, **kw: calls.append(cmd) or {"ok": True},
+            redact_fn=self._redact,
+            now_fn=lambda: 502.0,
+        )
+        self.assertFalse(duplicate["notified"])
+        self.assertEqual(duplicate["reason"], "already_sent")
+        self.assertEqual(len(success_calls), 1)
+
+
+class OrcaItemBindingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.secret = "{{SECRET_7n2c9k4xq1m8v3tz}}"
+        self.exe = "/mock/orca"
+
+    def _redact(self, text: str) -> str:
+        return str(text).replace(self.secret, "[redacted]")
+
+    def _show_item(
+        self,
+        *,
+        number: int = 42,
+        status: str = "planned",
+        bot: str = "33-体系架构师",
+        chat_id: str = "chat-42",
+        chat_title: str | None = "根因分析1",
+        version: int | None = 7,
+    ) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "number": number,
+            "status": status,
+            "owner": {"name": bot},
+            "chat": {"id": chat_id, "title": chat_title},
+        }
+        if version is not None:
+            item["version"] = version
+        return {
+            "ok": True,
+            "result": {"item": item},
+        }
+
+    def _queue_runner(
+        self, responses: list[Any], calls: list[tuple[list[str], dict[str, Any]]]
+    ):
+        pending = list(responses)
+
+        def _run(cmd: list[str], **kwargs: Any) -> Any:
+            calls.append((cmd, kwargs))
+            if not pending:
+                raise AssertionError(f"unexpected Orca CLI call: {cmd!r}")
+            response = pending.pop(0)
+            if callable(response):
+                return response(cmd, **kwargs)
+            return response
+
+        return _run
+
+    def _completed(
+        self, cmd: list[str], rc: int = 0, stdout: str = "", stderr: str = ""
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, rc, stdout=stdout, stderr=stderr)
+
+    def test_none_spec_returns_none_and_makes_zero_orca_calls(self) -> None:
+        calls: list[list[str]] = []
+
+        def _runner(cmd: list[str], **_kwargs: Any) -> Any:
+            calls.append(cmd)
+            raise AssertionError("runner must not be called when item_spec is None")
+
+        self.assertIsNone(orca_item_binding.bind_item_for_dispatch(None, runner=_runner))
+        self.assertEqual(calls, [])
+        with patch.object(
+            orca_item_binding.orca_notifications,
+            "resolve_orca_executable",
+            side_effect=AssertionError("must not resolve orca executable for None"),
+        ):
+            self.assertIsNone(orca_item_binding.bind_item_for_dispatch(None))
+
+    def test_item_spec_numeric_string_and_auto_parsing(self) -> None:
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        add_resp = {
+            "ok": True,
+            "result": {
+                "item": {
+                    "number": 9,
+                    "status": "in_progress",
+                    "owner": {"name": "33"},
+                    "chat": {"id": "chat-9", "title": "自动卡"},
+                }
+            },
+        }
+        runner = self._queue_runner(
+            [
+                self._show_item(number=7, status="planned"),
+                {"ok": True},
+                self._show_item(number=8, status="in-progress"),
+                {"ok": True},
+                add_resp,
+            ],
+            calls,
+        )
+        res_int = orca_item_binding.bind_item_for_dispatch(
+            7, job_id="job_7", orca_exe=self.exe, runner=runner
+        )
+        self.assertEqual(res_int["item"], 7)
+        self.assertFalse(res_int["created"])
+        res_str = orca_item_binding.bind_item_for_dispatch(
+            " 8 ", job_id="job_8", orca_exe=self.exe, runner=runner
+        )
+        self.assertEqual(res_str["item"], 8)
+        self.assertFalse(res_str["created"])
+        res_auto = orca_item_binding.bind_item_for_dispatch(
+            "auto",
+            job_id="job_9",
+            title="自动卡",
+            description="job_id=job_9",
+            done_means="完成后回报",
+            orca_exe=self.exe,
+            runner=runner,
+        )
+        self.assertEqual(res_auto["item"], 9)
+        self.assertTrue(res_auto["created"])
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(calls[0][0][3:6], ["show", "7", "--json"])
+        self.assertEqual(calls[2][0][3:6], ["show", "8", "--json"])
+        self.assertEqual(calls[4][0][3:6], ["add", "--title", "自动卡"])
+
+        before = len(calls)
+        for bad in ("", "   ", "abc", "auto extra", "0", "-2", 0, -3, True, False, 1.5, [], {}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError) as ctx:
+                    orca_item_binding.bind_item_for_dispatch(
+                        bad, orca_exe=self.exe, runner=runner
+                    )
+                self.assertIn("item_spec", str(ctx.exception))
+        self.assertEqual(len(calls), before)
+
+    def test_existing_item_status_branches(self) -> None:
+        cases = (
+            ("planned", "set", "in-progress"),
+            ("waiting", "set", "in-progress"),
+            ("in-progress", "comment", "in-progress"),
+            ("in_progress", "comment", "in-progress"),
+            ("needs-you", "comment", "needs-you"),
+            ("needs_you", "comment", "needs-you"),
+        )
+        note = "[web-worker] 已接单 job_id=job_42 model=neon mode=coding"
+        for status, expected_op, expected_after in cases:
+            with self.subTest(status=status):
+                calls: list[tuple[list[str], dict[str, Any]]] = []
+                runner = self._queue_runner(
+                    [self._show_item(number=42, status=status), {"ok": True}], calls
+                )
+                result = orca_item_binding.bind_item_for_dispatch(
+                    42,
+                    job_id="job_42",
+                    model="neon",
+                    mode="coding",
+                    orca_exe=self.exe,
+                    runner=runner,
+                    timeout=9.0,
+                )
+                self.assertEqual(
+                    result,
+                    {
+                        "bot": "33-体系架构师",
+                        "item": 42,
+                        "chat_id": "chat-42",
+                        "chat_title": "根因分析1",
+                        "status_after": expected_after,
+                        "created": False,
+                    },
+                )
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(
+                    calls[0][0], [self.exe, "bot", "item", "show", "42", "--json"]
+                )
+                self.assertEqual(calls[0][1]["timeout"], 9.0)
+                mutate_cmd = calls[1][0]
+                if expected_op == "set":
+                    self.assertEqual(
+                        mutate_cmd,
+                        [
+                            self.exe,
+                            "bot",
+                            "item",
+                            "set",
+                            "42",
+                            "--expected-version",
+                            "7",
+                            "--status",
+                            "in-progress",
+                            "--comment",
+                            note,
+                            "--json",
+                        ],
+                    )
+                    self.assertNotIn("--ask", mutate_cmd)
+                else:
+                    self.assertEqual(
+                        mutate_cmd,
+                        [
+                            self.exe,
+                            "bot",
+                            "item",
+                            "comment",
+                            "42",
+                            "--text",
+                            note,
+                            "--json",
+                        ],
+                    )
+                    self.assertNotIn("--status", mutate_cmd)
+
+    def test_closed_and_unknown_status_fail_before_mutation(self) -> None:
+        for status in ("done", "canceled", "blocked"):
+            with self.subTest(status=status):
+                calls: list[tuple[list[str], dict[str, Any]]] = []
+                runner = self._queue_runner([self._show_item(status=status)], calls)
+                with self.assertRaises(orca_item_binding.OrcaItemBindingError) as ctx:
+                    orca_item_binding.bind_item_for_dispatch(
+                        42, job_id="job_closed", orca_exe=self.exe, runner=runner
+                    )
+                self.assertIn(status, str(ctx.exception))
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][0][2:5], ["item", "show", "42"])
+
+    def test_batch_start_note_contains_metadata_only(self) -> None:
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        runner = self._queue_runner(
+            [self._show_item(number=55, status="waiting"), {"ok": True}], calls
+        )
+        result = orca_item_binding.bind_item_for_dispatch(
+            "55",
+            batch_id="batch_77",
+            job_count=3,
+            model="carbon",
+            mode="review",
+            worktree="D:/private/worktree",
+            output_dir="D:/private/output",
+            orca_exe=self.exe,
+            runner=runner,
+        )
+        self.assertEqual(result["status_after"], "in-progress")
+        set_cmd = calls[1][0]
+        note = set_cmd[set_cmd.index("--comment") + 1]
+        self.assertEqual(
+            note,
+            "[web-worker] 已接单 batch_id=batch_77 job_count=3 model=carbon mode=review",
+        )
+        self.assertNotIn("private", note)
+        self.assertNotIn("worktree", note)
+        self.assertNotIn("output_dir", note)
+
+    def test_auto_creates_item_with_expected_add_args_and_no_show(self) -> None:
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        add_resp = {
+            "ok": True,
+            "result": {
+                "item": {
+                    "number": 88,
+                    "status": "in_progress",
+                    "owner": {"name": "33-体系架构师"},
+                    "chat": {"id": "chat_88", "title": "新卡"},
+                }
+            },
+        }
+        runner = self._queue_runner([add_resp], calls)
+        result = orca_item_binding.bind_item_for_dispatch(
+            "auto",
+            job_id="job_auto_1",
+            mode="coding",
+            model="neon",
+            worktree="D:/work/tree",
+            output_dir="D:/out/dir",
+            job_count=2,
+            title="修复登录",
+            description="job_id=job_auto_1\nmodel=neon",
+            done_means="单测通过并回报",
+            orca_exe=self.exe,
+            runner=runner,
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            calls[0][0],
+            [
+                self.exe,
+                "bot",
+                "item",
+                "add",
+                "--title",
+                "修复登录",
+                "--description",
+                "job_id=job_auto_1\nmodel=neon",
+                "--done-means",
+                "单测通过并回报",
+                "--status",
+                "in-progress",
+                "--json",
+            ],
+        )
+        self.assertEqual(
+            result,
+            {
+                "bot": "33-体系架构师",
+                "item": 88,
+                "chat_id": "chat_88",
+                "chat_title": "新卡",
+                "status_after": "in-progress",
+                "created": True,
+            },
+        )
+
+    def test_auto_default_description_is_redacted_metadata_only(self) -> None:
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        add_resp = {
+            "ok": True,
+            "result": {
+                "item": {
+                    "number": 89,
+                    "status": "in-progress",
+                    "owner": {"name": "33"},
+                    "chat": {"id": "chat_89", "title": "新卡"},
+                }
+            },
+        }
+        runner = self._queue_runner([add_resp], calls)
+        result = orca_item_binding.bind_item_for_dispatch(
+            "auto",
+            job_id="job_meta",
+            mode="review",
+            model="carbon",
+            worktree=f"D:/work/{self.secret}",
+            output_dir=f"D:/out/{self.secret}",
+            done_means=f"完成 {self.secret}",
+            orca_exe=self.exe,
+            runner=runner,
+            redact_fn=self._redact,
+        )
+        self.assertTrue(result["created"])
+        add_cmd = calls[0][0]
+        title = add_cmd[add_cmd.index("--title") + 1]
+        description = add_cmd[add_cmd.index("--description") + 1]
+        done_means = add_cmd[add_cmd.index("--done-means") + 1]
+        self.assertEqual(title, "[web-worker] job_meta")
+        self.assertNotIn(self.secret, title)
+        self.assertNotIn(self.secret, description)
+        self.assertNotIn(self.secret, done_means)
+        for token in (
+            "job_id=job_meta",
+            "model=carbon",
+            "mode=review",
+            "worktree=D:/work/[redacted]",
+            "output_dir=D:/out/[redacted]",
+        ):
+            self.assertIn(token, description)
+        self.assertNotIn("task", description.lower())
+
+    def test_auto_missing_owner_or_chat_fills_from_show(self) -> None:
+        add_variants = (
+            {"number": 91},
+            {"number": 91, "status": "in_progress", "owner": {"name": "33"}},
+            {"number": 91, "status": "in_progress", "owner": {"name": "33"}, "chat": {"id": "c91"}},
+        )
+        for add_item in add_variants:
+            with self.subTest(add_item=add_item):
+                calls: list[tuple[list[str], dict[str, Any]]] = []
+                runner = self._queue_runner(
+                    [
+                        {"ok": True, "result": {"item": add_item}},
+                        self._show_item(
+                            number=91,
+                            status="in_progress",
+                            bot="33",
+                            chat_id="c91",
+                            chat_title="补全卡",
+                        ),
+                    ],
+                    calls,
+                )
+                result = orca_item_binding.bind_item_for_dispatch(
+                    "auto",
+                    job_id="job_91",
+                    title="补全卡",
+                    description="job_id=job_91",
+                    done_means="完成后回报",
+                    orca_exe=self.exe,
+                    runner=runner,
+                )
+                self.assertEqual(
+                    result,
+                    {
+                        "bot": "33",
+                        "item": 91,
+                        "chat_id": "c91",
+                        "chat_title": "补全卡",
+                        "status_after": "in-progress",
+                        "created": True,
+                    },
+                )
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(
+                    calls[1][0], [self.exe, "bot", "item", "show", "91", "--json"]
+                )
+
+    def test_auto_add_and_show_fallback_failures(self) -> None:
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        runner = self._queue_runner(
+            [
+                {"ok": True, "result": {"item": {"owner": {"name": "33"}}}},
+            ],
+            calls,
+        )
+        with self.assertRaises(orca_item_binding.OrcaItemBindingError) as ctx:
+            orca_item_binding.bind_item_for_dispatch(
+                "auto", title="缺少卡号", orca_exe=self.exe, runner=runner
+            )
+        self.assertIn("result.item.number", str(ctx.exception))
+        self.assertEqual(len(calls), 1)
+
+        calls = []
+        runner = self._queue_runner(
+            [
+                {"ok": True, "result": {"item": {"number": 92}}},
+                {
+                    "ok": True,
+                    "result": {
+                        "item": {
+                            "number": 92,
+                            "status": "in-progress",
+                            "owner": {},
+                            "chat": {"id": "c92", "title": "卡"},
+                        }
+                    },
+                },
+            ],
+            calls,
+        )
+        with self.assertRaises(orca_item_binding.OrcaItemBindingError) as ctx:
+            orca_item_binding.bind_item_for_dispatch(
+                "auto", title="补全失败", orca_exe=self.exe, runner=runner
+            )
+        self.assertIn("result.item.owner.name", str(ctx.exception))
+        self.assertEqual(len(calls), 2)
+
+        failure_cases: list[tuple[Any, str]] = [
+            ({"ok": False, "error": f"denied {self.secret}"}, "ok=false"),
+            (
+                self._completed([], 1, stdout="", stderr=f"fatal {self.secret}"),
+                "rc=1",
+            ),
+            (
+                self._completed([], 0, stdout=f"not-json {self.secret}", stderr=""),
+                "invalid JSON",
+            ),
+            ({"ok": True}, "missing result"),
+            ({"ok": True, "result": {"item": {"number": "abc"}}}, "result.item.number"),
+        ]
+        for response, expected in failure_cases:
+            with self.subTest(expected=expected):
+                calls = []
+                runner = self._queue_runner([response], calls)
+                with self.assertRaises(orca_item_binding.OrcaItemBindingError) as ctx:
+                    orca_item_binding.bind_item_for_dispatch(
+                        "auto",
+                        title="失败测试",
+                        description="job_id=job_fail",
+                        done_means="完成后回报",
+                        orca_exe=self.exe,
+                        runner=runner,
+                        redact_fn=self._redact,
+                    )
+                message = str(ctx.exception)
+                self.assertIn(expected, message)
+                self.assertNotIn(self.secret, message)
+
+    def test_mutation_failures_require_ok_and_redact_errors(self) -> None:
+        cases = (
+            ("planned", {"ok": False, "error": f"set denied {self.secret}"}, "ok=false"),
+            (
+                "planned",
+                self._completed([], 1, stdout="", stderr=f"set rc {self.secret}"),
+                "rc=1",
+            ),
+            ("planned", {"result": {"item": {"number": 42}}}, "did not confirm ok=true"),
+            ("in-progress", {"ok": False, "error": f"comment denied {self.secret}"}, "ok=false"),
+            (
+                "in-progress",
+                self._completed([], 0, stdout="{bad json", stderr=""),
+                "invalid JSON",
+            ),
+            ("in-progress", {"message": "posted"}, "did not confirm ok=true"),
+        )
+        for status, mutate_response, expected in cases:
+            with self.subTest(status=status, expected=expected):
+                calls: list[tuple[list[str], dict[str, Any]]] = []
+                runner = self._queue_runner(
+                    [self._show_item(status=status), mutate_response], calls
+                )
+                with self.assertRaises(orca_item_binding.OrcaItemBindingError) as ctx:
+                    orca_item_binding.bind_item_for_dispatch(
+                        42,
+                        job_id="job_mutate_fail",
+                        orca_exe=self.exe,
+                        runner=runner,
+                        redact_fn=self._redact,
+                    )
+                message = str(ctx.exception)
+                self.assertIn(expected, message)
+                self.assertNotIn(self.secret, message)
+                self.assertEqual(len(calls), 2)
+
+    def test_cli_timeout_exception_bad_json_and_ok_false_redaction(self) -> None:
+        def _timeout(cmd: list[str], **kwargs: Any) -> Any:
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 15))
+
+        with self.assertRaises(orca_item_binding.OrcaItemBindingError) as ctx:
+            orca_item_binding.bind_item_for_dispatch(
+                42, orca_exe=self.exe, runner=_timeout
+            )
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertIn("15", str(ctx.exception))
+
+        def _boom(cmd: list[str], **kwargs: Any) -> Any:
+            raise RuntimeError(f"boom {self.secret}")
+
+        with self.assertRaises(orca_item_binding.OrcaItemBindingError) as ctx:
+            orca_item_binding.bind_item_for_dispatch(
+                42, orca_exe=self.exe, runner=_boom, redact_fn=self._redact
+            )
+        self.assertIn("boom", str(ctx.exception))
+        self.assertNotIn(self.secret, str(ctx.exception))
+
+        def _bad_json(cmd: list[str], **kwargs: Any) -> Any:
+            return self._completed(
+                cmd, 0, stdout=f"{{bad {self.secret}", stderr=""
+            )
+
+        with self.assertRaises(orca_item_binding.OrcaItemBindingError) as ctx:
+            orca_item_binding.bind_item_for_dispatch(
+                42, orca_exe=self.exe, runner=_bad_json, redact_fn=self._redact
+            )
+        self.assertIn("invalid JSON", str(ctx.exception))
+        self.assertNotIn(self.secret, str(ctx.exception))
+
+        def _ok_false(cmd: list[str], **kwargs: Any) -> Any:
+            return {"ok": False, "error": f"nope {self.secret}"}
+
+        with self.assertRaises(orca_item_binding.OrcaItemBindingError) as ctx:
+            orca_item_binding.bind_item_for_dispatch(
+                42, orca_exe=self.exe, runner=_ok_false, redact_fn=self._redact
+            )
+        self.assertIn("ok=false", str(ctx.exception))
+        self.assertNotIn(self.secret, str(ctx.exception))
+
+        def _rc_nonzero(cmd: list[str], **kwargs: Any) -> Any:
+            return self._completed(
+                cmd,
+                2,
+                stdout=f"stdout {self.secret}",
+                stderr=f"stderr {self.secret}",
+            )
+
+        with self.assertRaises(orca_item_binding.OrcaItemBindingError) as ctx:
+            orca_item_binding.bind_item_for_dispatch(
+                42, orca_exe=self.exe, runner=_rc_nonzero, redact_fn=self._redact
+            )
+        message = str(ctx.exception)
+        self.assertIn("rc=2", message)
+        self.assertIn("[redacted]", message)
+        self.assertNotIn(self.secret, message)
+
+    def test_show_missing_fields_and_completed_process_success(self) -> None:
+        base = self._show_item(number=42, status="planned")
+        mutations = (
+            ("result.item.number", lambda item: item.pop("number")),
+            ("result.item.status", lambda item: item.pop("status")),
+            ("result.item.owner", lambda item: item.pop("owner")),
+            ("result.item.owner.name", lambda item: item["owner"].pop("name")),
+            ("result.item.chat", lambda item: item.pop("chat")),
+            ("result.item.chat.id", lambda item: item["chat"].pop("id")),
+            ("result.item.chat.title", lambda item: item["chat"].pop("title")),
+        )
+        for expected_path, mutate in mutations:
+            with self.subTest(expected_path=expected_path):
+                payload = json.loads(json.dumps(base))
+                mutate(payload["result"]["item"])
+                calls: list[tuple[list[str], dict[str, Any]]] = []
+                runner = self._queue_runner([payload], calls)
+                with self.assertRaises(orca_item_binding.OrcaItemBindingError) as ctx:
+                    orca_item_binding.bind_item_for_dispatch(
+                        42, orca_exe=self.exe, runner=runner
+                    )
+                self.assertIn(expected_path, str(ctx.exception))
+                self.assertEqual(len(calls), 1)
+
+        null_title_payload = json.loads(json.dumps(base))
+        null_title_payload["result"]["item"]["chat"]["title"] = None
+        calls = []
+        runner = self._queue_runner([null_title_payload, {"ok": True}], calls)
+        result = orca_item_binding.bind_item_for_dispatch(
+            42, orca_exe=self.exe, runner=runner
+        )
+        self.assertIsNone(result["chat_title"])
+        self.assertEqual(result["status_after"], "in-progress")
+
+        calls = []
+
+        def _completed_runner(cmd: list[str], **kwargs: Any) -> Any:
+            calls.append((cmd, kwargs))
+            if len(calls) == 1:
+                return self._completed(
+                    cmd, 0, stdout=json.dumps(self._show_item(status="planned"))
+                )
+            return self._completed(cmd, 0, stdout=json.dumps({"ok": True}))
+
+        result = orca_item_binding.bind_item_for_dispatch(
+            42, orca_exe=self.exe, runner=_completed_runner
+        )
+        self.assertEqual(result["status_after"], "in-progress")
+        self.assertFalse(result["created"])
+        self.assertEqual(len(calls), 2)
+
+    def test_env_inherits_orca_vars_and_subprocess_runtime_kwargs(self) -> None:
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        runner = self._queue_runner(
+            [self._show_item(status="in-progress"), {"ok": True}], calls
+        )
+        with patch.dict(
+            os.environ,
+            {"ORCA_AGENT_SESSION_ID": "sess_keep", "ORCA_CUSTOM": "keep_me"},
+            clear=False,
+        ):
+            orca_item_binding.bind_item_for_dispatch(
+                42, orca_exe=self.exe, runner=runner
+            )
+        self.assertEqual(len(calls), 2)
+        env_passed = calls[0][1]["env"]
+        self.assertEqual(env_passed.get("ORCA_AGENT_SESSION_ID"), "sess_keep")
+        self.assertEqual(env_passed.get("ORCA_CUSTOM"), "keep_me")
+        self.assertEqual(calls[0][1]["timeout"], 15.0)
+
+        subprocess_calls: list[tuple[list[str], dict[str, Any]]] = []
+
+        def _fake_run(cmd: list[str], **kwargs: Any) -> Any:
+            subprocess_calls.append((cmd, kwargs))
+            if len(subprocess_calls) == 1:
+                return self._completed(
+                    cmd,
+                    0,
+                    stdout=json.dumps(self._show_item(status="in-progress")),
+                )
+            return self._completed(cmd, 0, stdout=json.dumps({"ok": True}))
+
+        with patch.dict(os.environ, {"ORCA_AGENT_SESSION_ID": "sess_sub"}, clear=False):
+            with patch.object(
+                orca_item_binding.subprocess, "run", side_effect=_fake_run
+            ):
+                result = orca_item_binding.bind_item_for_dispatch(
+                    42, orca_exe=self.exe, timeout=4.5
+                )
+        self.assertEqual(result["status_after"], "in-progress")
+        self.assertEqual(len(subprocess_calls), 2)
+        _cmd, kwargs = subprocess_calls[0]
+        self.assertTrue(kwargs["capture_output"])
+        self.assertTrue(kwargs["text"])
+        self.assertEqual(kwargs["encoding"], "utf-8")
+        self.assertEqual(kwargs["timeout"], 4.5)
+        self.assertEqual(kwargs["env"].get("ORCA_AGENT_SESSION_ID"), "sess_sub")
+        if os.name == "nt":
+            self.assertEqual(
+                kwargs.get("creationflags"), getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+        else:
+            self.assertNotIn("creationflags", kwargs)
+
+    def test_orca_executable_resolution_override_and_not_found(self) -> None:
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        runner = self._queue_runner(
+            [self._show_item(status="in-progress"), {"ok": True}], calls
+        )
+        with patch.object(
+            orca_item_binding.orca_notifications,
+            "resolve_orca_executable",
+            return_value="/resolved/orca",
+        ) as resolve:
+            result = orca_item_binding.bind_item_for_dispatch(42, runner=runner)
+        resolve.assert_called_once_with(allow_unresolved=True)
+        self.assertEqual(calls[0][0][0], "/resolved/orca")
+        self.assertFalse(result["created"])
+
+        calls2: list[tuple[list[str], dict[str, Any]]] = []
+        runner2 = self._queue_runner(
+            [self._show_item(status="in-progress"), {"ok": True}], calls2
+        )
+        with patch.object(
+            orca_item_binding.orca_notifications,
+            "resolve_orca_executable",
+            side_effect=AssertionError("must not resolve when orca_exe is overridden"),
+        ):
+            orca_item_binding.bind_item_for_dispatch(
+                42, orca_exe="/override/orca", runner=runner2
+            )
+        self.assertEqual(calls2[0][0][0], "/override/orca")
+
+        with patch.object(
+            orca_item_binding.orca_notifications,
+            "resolve_orca_executable",
+            return_value=None,
+        ):
+            with self.assertRaises(orca_item_binding.OrcaItemBindingError) as ctx:
+                orca_item_binding.bind_item_for_dispatch(42)
+        self.assertIn("not found", str(ctx.exception).lower())
+
+    def test_missing_or_bad_version_fails_closed_without_set(self) -> None:
+        for version in (None, "7", True, -1, 7.5):
+            with self.subTest(version=version):
+                calls: list[tuple[list[str], dict[str, Any]]] = []
+                runner = self._queue_runner(
+                    [self._show_item(status="planned", version=version)], calls
+                )
+                with self.assertRaises(orca_item_binding.OrcaItemBindingError) as ctx:
+                    orca_item_binding.bind_item_for_dispatch(
+                        42, orca_exe=self.exe, runner=runner
+                    )
+                message = str(ctx.exception)
+                if version is None:
+                    self.assertIn("no version", message)
+                else:
+                    self.assertIn("result.item.version", message)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][0][2:5], ["item", "show", "42"])
+
+    def test_version_conflict_rereads_and_refuses_closed_card(self) -> None:
+        for status in ("done", "canceled"):
+            with self.subTest(status=status):
+                calls: list[tuple[list[str], dict[str, Any]]] = []
+                runner = self._queue_runner(
+                    [
+                        self._show_item(status="waiting", version=5),
+                        {"ok": False, "error": "expected-version mismatch (stale version)"},
+                        self._show_item(status=status, version=6),
+                    ],
+                    calls,
+                )
+                with self.assertRaises(orca_item_binding.OrcaItemBindingError) as ctx:
+                    orca_item_binding.bind_item_for_dispatch(
+                        42, job_id="job_conflict_closed", orca_exe=self.exe, runner=runner
+                    )
+                self.assertIn(status, str(ctx.exception))
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(calls[1][0][2:5], ["item", "set", "42"])
+                self.assertEqual(
+                    calls[1][0][calls[1][0].index("--expected-version") + 1], "5"
+                )
+                self.assertEqual(calls[2][0][2:5], ["item", "show", "42"])
+                for cmd, _kwargs in calls:
+                    if "set" in cmd[:4]:
+                        self.assertNotIn(
+                            "canceled", cmd
+                        )
+
+    def test_version_conflict_rereads_needs_you_and_only_comments(self) -> None:
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        runner = self._queue_runner(
+            [
+                self._show_item(status="waiting", version=5),
+                {"ok": False, "error": "conflict: expected-version changed"},
+                self._show_item(status="needs-you", version=6),
+                {"ok": True},
+            ],
+            calls,
+        )
+        result = orca_item_binding.bind_item_for_dispatch(
+            42, job_id="job_conflict_needs_you", orca_exe=self.exe, runner=runner
+        )
+        self.assertEqual(result["status_after"], "needs-you")
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(calls[3][0][2:5], ["item", "comment", "42"])
+        for cmd, _kwargs in calls:
+            if "set" in cmd[:4]:
+                self.assertNotIn("needs-you", cmd)
+
+    def test_version_conflict_twice_reports_clear_concurrent_error(self) -> None:
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        runner = self._queue_runner(
+            [
+                self._show_item(status="planned", version=3),
+                {"ok": False, "error": "version conflict"},
+                self._show_item(status="waiting", version=4),
+                {"ok": False, "error": "version conflict"},
+            ],
+            calls,
+        )
+        with self.assertRaises(orca_item_binding.OrcaItemBindingError) as ctx:
+            orca_item_binding.bind_item_for_dispatch(
+                42, orca_exe=self.exe, runner=runner
+            )
+        self.assertIn("concurrently", str(ctx.exception))
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(
+            calls[3][0][calls[3][0].index("--expected-version") + 1], "4"
+        )
+
+    def test_normal_waiting_set_carries_expected_version(self) -> None:
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        runner = self._queue_runner(
+            [self._show_item(status="waiting", version=23), {"ok": True}], calls
+        )
+        result = orca_item_binding.bind_item_for_dispatch(
+            42, job_id="job_waiting_version", orca_exe=self.exe, runner=runner
+        )
+        self.assertEqual(result["status_after"], "in-progress")
+        self.assertEqual(len(calls), 2)
+        set_cmd = calls[1][0]
+        self.assertEqual(set_cmd[2:8], ["item", "set", "42", "--expected-version", "23", "--status"])
+
+
+class OrcaItemBindingCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.root = Path(self._tmp.name)
+        self.state_dir = self.root / "state"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.work_dir = self.root / "worktree"
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        (self.work_dir / "README.md").write_text("# demo\n", encoding="utf-8")
+        self.out_root = self.root / "outputs"
+        self.out_root.mkdir(parents=True, exist_ok=True)
+        self.secret_path = "{{SECRET_7n2c9k4x1m8v3tz}}"
+        self.cfg: dict[str, Any] = {
+            "state_dir": str(self.state_dir),
+            "default_backend": "bridge",
+            "default_model": "neon",
+            "browser_driver": "orca",
+            "accounts": [1, 2],
+            "secret_path": self.secret_path,
+        }
+
+    def tearDown(self) -> None:
+        orca_notifications.wait_for_pending_dispatches(timeout=3.0)
+        self._tmp.cleanup()
+
+    def _item_runner(
+        self,
+        calls: list[tuple[list[str], dict[str, Any]]],
+        *,
+        show_status: str = "planned",
+        show_bot: str = "33-体系架构师",
+        add_number: int = 7000,
+    ):
+        def _run(cmd: list[str], **kwargs: Any) -> Any:
+            calls.append((list(cmd), dict(kwargs)))
+            sub = cmd[3]
+            if sub == "show":
+                return {
+                    "ok": True,
+                    "result": {
+                        "item": {
+                            "number": int(cmd[4]),
+                            "status": show_status,
+                            "version": 11,
+                            "owner": {"name": show_bot},
+                            "chat": {"id": "chat_item", "title": "目标卡"},
+                        }
+                    },
+                }
+            if sub in ("set", "comment"):
+                return {"ok": True}
+            if sub == "add":
+                return {
+                    "ok": True,
+                    "result": {
+                        "item": {
+                            "number": add_number,
+                            "status": "in_progress",
+                            "owner": {"name": show_bot},
+                            "chat": {"id": "chat_auto", "title": "自动卡"},
+                        }
+                    },
+                }
+            raise AssertionError(f"unexpected Orca item command: {cmd!r}")
+
+        return _run
+
+    def _dispatch_and_wait(self, captured: list[dict[str, Any]]):
+        def _dispatch(
+            jobs: list[dict[str, Any]], _cfg: dict[str, Any], **_kwargs: Any
+        ) -> list[dict[str, Any]]:
+            captured.extend(jobs)
+            for job in jobs:
+                job["status"] = "dispatched"
+                job["dispatched_at"] = 1000.0
+                web_worker.save_job_record(self.state_dir, job)
+            return jobs
+
+        def _wait(
+            jids: list[str], _cfg: dict[str, Any], **_kwargs: Any
+        ) -> dict[str, Any]:
+            summaries = [
+                web_worker._summarize_job(
+                    web_worker.load_job_record(self.state_dir, jid), self.state_dir
+                )
+                for jid in jids
+            ]
+            total = len(summaries)
+            return {
+                "ok": True,
+                "total": total,
+                "done_count": total,
+                "failed_count": 0,
+                "timeout_count": 0,
+                "uncertain_count": 0,
+                "wall_sec": 1.0,
+                "jobs": summaries,
+            }
+
+        return _dispatch, _wait
+
+    def _write_batch_manifest(self, job_ids: list[str]) -> Path:
+        manifest = {
+            "jobs": [
+                {
+                    "job_id": job_id,
+                    "mode": "coding",
+                    "worktree": str(self.work_dir),
+                    "output_dir": str(self.out_root / job_id),
+                    "task": f"batch task token {job_id}",
+                    "account": 1,
+                }
+                for job_id in job_ids
+            ]
+        }
+        path = self.root / f"jobs_{job_ids[0]}.json"
+        path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def test_argparse_item_options_and_no_item_skips_bind(self) -> None:
+        parser = web_worker.build_arg_parser()
+        parsed_run = parser.parse_args(
+            [
+                "run",
+                "--worktree",
+                str(self.work_dir),
+                "--task",
+                "hello",
+                "--item",
+                "1234",
+                "--item-title",
+                "自定义标题",
+            ]
+        )
+        self.assertEqual(parsed_run.item, "1234")
+        self.assertEqual(parsed_run.item_title, "自定义标题")
+        default_run = parser.parse_args(
+            ["run", "--worktree", str(self.work_dir), "--task", "hello"]
+        )
+        self.assertIsNone(default_run.item)
+        self.assertIsNone(default_run.item_title)
+        parsed_batch = parser.parse_args(
+            ["batch", "--jobs-file", "jobs.json", "--item", "auto", "--item-title", "批量标题"]
+        )
+        self.assertEqual(parsed_batch.item, "auto")
+        self.assertEqual(parsed_batch.item_title, "批量标题")
+        default_batch = parser.parse_args(["batch", "--jobs-file", "jobs.json"])
+        self.assertIsNone(default_batch.item)
+        self.assertIsNone(default_batch.item_title)
+
+        with patch.object(
+            web_worker.orca_item_binding,
+            "bind_item_for_dispatch",
+            side_effect=AssertionError("bind must not run without --item"),
+        ):
+            capture: list[dict[str, Any]] = []
+            fake_dispatch, fake_wait = self._dispatch_and_wait(capture)
+            with (
+                patch.object(web_worker, "dispatch_jobs", side_effect=fake_dispatch),
+                patch.object(web_worker, "wait_for_jobs", side_effect=fake_wait),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc = web_worker._cmd_run(
+                    parser.parse_args(
+                        [
+                            "run",
+                            "--job-id",
+                            "job_no_item",
+                            "--worktree",
+                            str(self.work_dir),
+                            "--output-dir",
+                            str(self.out_root / "job_no_item"),
+                            "--task",
+                            "hello",
+                            "--notify-session",
+                            "sess_no_item",
+                        ]
+                    ),
+                    self.cfg,
+                )
+            self.assertEqual(rc, 0)
+            record = web_worker.load_job_record(self.state_dir, "job_no_item")
+            self.assertEqual(record["notify_orca"]["session_id"], "sess_no_item")
+            self.assertNotIn("bot", record["notify_orca"])
+            self.assertNotIn("item", record["notify_orca"])
+
+            manifest_path = self._write_batch_manifest(["batch_no_item"])
+            with (
+                patch.object(web_worker, "dispatch_jobs", side_effect=fake_dispatch),
+                patch.object(web_worker, "wait_for_jobs", side_effect=fake_wait),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc_batch = web_worker._cmd_batch(
+                    parser.parse_args(["batch", "--jobs-file", str(manifest_path)]),
+                    self.cfg,
+                )
+            self.assertEqual(rc_batch, 0)
+            self.assertFalse((self.state_dir / "batches").exists())
+
+    def test_single_existing_item_bind_success_enables_notify_and_reaches_dispatch(self) -> None:
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        runner = self._item_runner(calls, show_status="planned")
+        capture: list[dict[str, Any]] = []
+        fake_dispatch, fake_wait = self._dispatch_and_wait(capture)
+        parser = web_worker.build_arg_parser()
+        out_dir = self.out_root / "single_existing"
+        args = parser.parse_args(
+            [
+                "run",
+                "--job-id",
+                "job_item_1234",
+                "--mode",
+                "coding",
+                "--model",
+                "neon",
+                "--worktree",
+                str(self.work_dir),
+                "--output-dir",
+                str(out_dir),
+                "--task",
+                "修复登录按钮",
+                "--item",
+                "1234",
+            ]
+        )
+        with (
+            patch.dict(
+                os.environ, {"ORCA_AGENT_SESSION_ID": "sess_keep_bind"}, clear=False
+            ),
+            patch.object(web_worker, "dispatch_jobs", side_effect=fake_dispatch),
+            patch.object(web_worker, "wait_for_jobs", side_effect=fake_wait),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = web_worker._cmd_run(args, self.cfg, item_runner=runner)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0][2:6], ["item", "show", "1234", "--json"])
+        set_cmd = calls[1][0]
+        self.assertEqual(set_cmd[2:7], ["item", "set", "1234", "--expected-version", "11"])
+        self.assertEqual(set_cmd[set_cmd.index("--status") + 1], "in-progress")
+        note = set_cmd[set_cmd.index("--comment") + 1]
+        self.assertEqual(
+            note, "[web-worker] 已接单 job_id=job_item_1234 model=neon mode=coding"
+        )
+        self.assertNotIn("修复登录按钮", note)
+        self.assertEqual(
+            calls[0][1]["env"].get("ORCA_AGENT_SESSION_ID"), "sess_keep_bind"
+        )
+        record = web_worker.load_job_record(self.state_dir, "job_item_1234")
+        self.assertEqual(record["notify_orca"]["bot"], "33-体系架构师")
+        self.assertEqual(record["notify_orca"]["item"], 1234)
+        self.assertEqual(len(capture), 1)
+        self.assertEqual(capture[0]["notify_orca"]["bot"], "33-体系架构师")
+        self.assertEqual(capture[0]["notify_orca"]["item"], 1234)
+        self.assertTrue((out_dir / web_worker.OWNER_MARKER_NAME).is_file())
+
+    def test_single_bind_failure_aborts_before_prepare_and_dispatch(self) -> None:
+        parser = web_worker.build_arg_parser()
+        failure_cases: list[tuple[str, Any]] = [
+            ("existing_done", self._item_runner([], show_status="done")),
+            (
+                "auto_denied",
+                lambda cmd, **kwargs: {"ok": False, "error": "创建被拒"},
+            ),
+        ]
+        for name, runner in failure_cases:
+            with self.subTest(name=name):
+                job_id = f"job_bind_fail_{name}"
+                out_dir = self.out_root / job_id
+                item_arg = "1234" if name == "existing_done" else "auto"
+                args = parser.parse_args(
+                    [
+                        "run",
+                        "--job-id",
+                        job_id,
+                        "--mode",
+                        "coding",
+                        "--worktree",
+                        str(self.work_dir),
+                        "--output-dir",
+                        str(out_dir),
+                        "--task",
+                        "不得派发的任务",
+                        "--item",
+                        item_arg,
+                    ]
+                )
+                with (
+                    patch.object(
+                        web_worker,
+                        "dispatch_jobs",
+                        side_effect=AssertionError("dispatch must not run on bind failure"),
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    with self.assertRaises(
+                        orca_item_binding.OrcaItemBindingError
+                    ) as ctx:
+                        web_worker._cmd_run(args, self.cfg, item_runner=runner)
+                self.assertTrue(str(ctx.exception))
+                self.assertEqual(web_worker.load_all_jobs(self.state_dir), [])
+                self.assertFalse((self.state_dir / "jobs").exists())
+                self.assertFalse(out_dir.exists())
+                self.assertFalse(
+                    (out_dir / web_worker.OWNER_MARKER_NAME).exists()
+                )
+
+    def test_single_auto_titles_metadata_redaction_and_default_fallback(self) -> None:
+        parser = web_worker.build_arg_parser()
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        runner = self._item_runner(calls, add_number=777)
+        capture: list[dict[str, Any]] = []
+        fake_dispatch, fake_wait = self._dispatch_and_wait(capture)
+        out_dir = self.out_root / "single_auto_custom"
+        custom_task = f"完整任务全文不得进卡 {self.secret_path} 仅留在任务书"
+        args = parser.parse_args(
+            [
+                "run",
+                "--job-id",
+                "job_auto_custom",
+                "--mode",
+                "review",
+                "--model",
+                "carbon",
+                "--worktree",
+                str(self.work_dir),
+                "--output-dir",
+                str(out_dir),
+                "--task",
+                custom_task,
+                "--item",
+                "auto",
+                "--item-title",
+                "自定义标题",
+            ]
+        )
+        with (
+            patch.object(web_worker, "dispatch_jobs", side_effect=fake_dispatch),
+            patch.object(web_worker, "wait_for_jobs", side_effect=fake_wait),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = web_worker._cmd_run(args, self.cfg, item_runner=runner)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 1)
+        add_cmd = calls[0][0]
+        self.assertEqual(add_cmd[3], "add")
+        self.assertEqual(add_cmd[add_cmd.index("--title") + 1], "自定义标题")
+        description = add_cmd[add_cmd.index("--description") + 1]
+        for token in (
+            "job_id=job_auto_custom",
+            "model=carbon",
+            "mode=review",
+            f"worktree={self.work_dir}",
+            f"output_dir={out_dir}",
+        ):
+            self.assertIn(token, description)
+        self.assertNotIn("完整任务全文", description)
+        self.assertNotIn(self.secret_path, description)
+        self.assertEqual(
+            add_cmd[add_cmd.index("--done-means") + 1], "网页版任务交卷并核对产物"
+        )
+        self.assertEqual(add_cmd[add_cmd.index("--status") + 1], "in-progress")
+        self.assertEqual(add_cmd[-1], "--json")
+        record = web_worker.load_job_record(self.state_dir, "job_auto_custom")
+        self.assertEqual(record["notify_orca"]["bot"], "33-体系架构师")
+        self.assertEqual(record["notify_orca"]["item"], 777)
+        self.assertEqual(capture[0]["notify_orca"]["item"], 777)
+
+        long_first_line = (
+            "修复登录页面 "
+            + self.secret_path
+            + " D:\\secret\\repo\\file.py "
+            + "很长的任务描述" * 30
+        )
+        task_file = self.root / "long_task.md"
+        task_file.write_text(
+            "\n\n" + long_first_line + "\n第二行禁止进标题\n", encoding="utf-8"
+        )
+        calls2: list[tuple[list[str], dict[str, Any]]] = []
+        runner2 = self._item_runner(calls2, add_number=778)
+        args_file = parser.parse_args(
+            [
+                "run",
+                "--job-id",
+                "job_auto_default_title",
+                "--mode",
+                "coding",
+                "--model",
+                "neon",
+                "--worktree",
+                str(self.work_dir),
+                "--output-dir",
+                str(self.out_root / "single_auto_default"),
+                "--task-file",
+                str(task_file),
+                "--item",
+                "auto",
+            ]
+        )
+        with (
+            patch.object(web_worker, "dispatch_jobs", side_effect=fake_dispatch),
+            patch.object(web_worker, "wait_for_jobs", side_effect=fake_wait),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc_file = web_worker._cmd_run(args_file, self.cfg, item_runner=runner2)
+        self.assertEqual(rc_file, 0)
+        title = calls2[0][0][calls2[0][0].index("--title") + 1]
+        self.assertTrue(title.startswith("修复登录页面"))
+        self.assertLessEqual(len(title), web_worker._ITEM_TITLE_MAX_CHARS)
+        self.assertLess(len(title), len(long_first_line))
+        self.assertNotIn(self.secret_path, title)
+        self.assertNotIn("D:\\secret", title)
+        self.assertNotIn("第二行", title)
+        description2 = calls2[0][0][calls2[0][0].index("--description") + 1]
+        self.assertNotIn("第二行", description2)
+        self.assertNotIn(self.secret_path, description2)
+
+        blank_args = parser.parse_args(
+            [
+                "run",
+                "--mode",
+                "coding",
+                "--worktree",
+                str(self.work_dir),
+                "--task",
+                "   \n  ",
+            ]
+        )
+        self.assertEqual(
+            web_worker._default_single_item_title(
+                blank_args, "job_fallback", "coding", self.cfg
+            ),
+            "coding job_fallback",
+        )
+
+    def test_batch_existing_item_binds_once_before_prepare(self) -> None:
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        base_runner = self._item_runner(calls, show_status="waiting")
+        before_prepare: dict[str, Any] = {}
+        out_dirs = [self.out_root / "batch_existing_1", self.out_root / "batch_existing_2"]
+
+        def runner(cmd: list[str], **kwargs: Any) -> Any:
+            if not before_prepare:
+                before_prepare["jobs_exist"] = (self.state_dir / "jobs").exists()
+                before_prepare["batches_exist"] = (self.state_dir / "batches").exists()
+                before_prepare["outputs_exist"] = any(p.exists() for p in out_dirs)
+            return base_runner(cmd, **kwargs)
+
+        manifest = self._write_batch_manifest(["batch_existing_1", "batch_existing_2"])
+        capture: list[dict[str, Any]] = []
+        fake_dispatch, fake_wait = self._dispatch_and_wait(capture)
+        parser = web_worker.build_arg_parser()
+        with (
+            patch.object(web_worker, "dispatch_jobs", side_effect=fake_dispatch),
+            patch.object(web_worker, "wait_for_jobs", side_effect=fake_wait),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = web_worker._cmd_batch(
+                parser.parse_args(
+                    [
+                        "batch",
+                        "--jobs-file",
+                        str(manifest),
+                        "--model",
+                        "carbon",
+                        "--item",
+                        "1234",
+                    ]
+                ),
+                self.cfg,
+                item_runner=runner,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0][2:6], ["item", "show", "1234", "--json"])
+        set_cmd = calls[1][0]
+        self.assertEqual(set_cmd[set_cmd.index("--status") + 1], "in-progress")
+        note = set_cmd[set_cmd.index("--comment") + 1]
+        self.assertTrue(note.startswith("[web-worker] 已接单 batch_id=gww_batch_"))
+        self.assertIn("job_count=2", note)
+        self.assertIn("model=carbon", note)
+        self.assertNotIn("batch task token", note)
+        self.assertFalse(before_prepare["jobs_exist"])
+        self.assertFalse(before_prepare["batches_exist"])
+        self.assertFalse(before_prepare["outputs_exist"])
+
+        records = web_worker.load_all_jobs(self.state_dir)
+        self.assertEqual(len(records), 2)
+        batch_ids = {rec.get("notify_batch_id") for rec in records}
+        self.assertEqual(len(batch_ids), 1)
+        batch_id = next(iter(batch_ids))
+        self.assertIsNotNone(batch_id)
+        for rec in records:
+            self.assertNotIn("notify_orca", rec)
+        manifest_path = bridge_server.batch_file_path(self.state_dir, batch_id)
+        batch_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(batch_manifest["bot"], "33-体系架构师")
+        self.assertEqual(batch_manifest["item"], 1234)
+        self.assertEqual(
+            set(batch_manifest["job_ids"]),
+            {"batch_existing_1", "batch_existing_2"},
+        )
+        self.assertEqual(len(capture), 2)
+
+    def test_batch_auto_binds_once_with_default_title_and_manifest_target(self) -> None:
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        runner = self._item_runner(calls, add_number=888)
+        manifest = self._write_batch_manifest(["batch_auto_1", "batch_auto_2"])
+        capture: list[dict[str, Any]] = []
+        fake_dispatch, fake_wait = self._dispatch_and_wait(capture)
+        parser = web_worker.build_arg_parser()
+        with (
+            patch.object(web_worker, "dispatch_jobs", side_effect=fake_dispatch),
+            patch.object(web_worker, "wait_for_jobs", side_effect=fake_wait),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = web_worker._cmd_batch(
+                parser.parse_args(
+                    [
+                        "batch",
+                        "--jobs-file",
+                        str(manifest),
+                        "--model",
+                        "carbon",
+                        "--item",
+                        "auto",
+                    ]
+                ),
+                self.cfg,
+                item_runner=runner,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 1)
+        add_cmd = calls[0][0]
+        self.assertEqual(add_cmd[3], "add")
+        records = web_worker.load_all_jobs(self.state_dir)
+        self.assertEqual(len(records), 2)
+        batch_ids = {rec.get("notify_batch_id") for rec in records}
+        self.assertEqual(len(batch_ids), 1)
+        batch_id = next(iter(batch_ids))
+        self.assertIsNotNone(batch_id)
+        self.assertEqual(add_cmd[add_cmd.index("--title") + 1], f"批任务 {batch_id}")
+        description = add_cmd[add_cmd.index("--description") + 1]
+        self.assertIn(f"batch_id={batch_id}", description)
+        self.assertIn("job_count=2", description)
+        self.assertIn("model=carbon", description)
+        self.assertNotIn("batch task token", description)
+        self.assertEqual(
+            add_cmd[add_cmd.index("--done-means") + 1], "整批交卷并核对产物"
+        )
+        self.assertEqual(add_cmd[add_cmd.index("--status") + 1], "in-progress")
+        for rec in records:
+            self.assertNotIn("notify_orca", rec)
+        batch_manifest = json.loads(
+            bridge_server.batch_file_path(self.state_dir, batch_id).read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(batch_manifest["bot"], "33-体系架构师")
+        self.assertEqual(batch_manifest["item"], 888)
+        self.assertEqual(len(capture), 2)
+
+    def test_batch_bind_failure_creates_no_files_and_no_dispatch(self) -> None:
+        parser = web_worker.build_arg_parser()
+        failure_cases: list[tuple[str, str, Any]] = [
+            (
+                "existing_done",
+                "1234",
+                self._item_runner([], show_status="done"),
+            ),
+            (
+                "auto_denied",
+                "auto",
+                lambda cmd, **kwargs: {"ok": False, "error": "创建被拒"},
+            ),
+        ]
+        for name, item_arg, runner in failure_cases:
+            with self.subTest(name=name):
+                job_ids = [f"batch_fail_{name}_1", f"batch_fail_{name}_2"]
+                manifest = self._write_batch_manifest(job_ids)
+                with (
+                    patch.object(
+                        web_worker,
+                        "dispatch_jobs",
+                        side_effect=AssertionError("dispatch must not run on bind failure"),
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    with self.assertRaises(
+                        orca_item_binding.OrcaItemBindingError
+                    ):
+                        web_worker._cmd_batch(
+                            parser.parse_args(
+                                [
+                                    "batch",
+                                    "--jobs-file",
+                                    str(manifest),
+                                    "--item",
+                                    item_arg,
+                                ]
+                            ),
+                            self.cfg,
+                            item_runner=runner,
+                        )
+                self.assertEqual(web_worker.load_all_jobs(self.state_dir), [])
+                self.assertFalse((self.state_dir / "jobs").exists())
+                self.assertFalse((self.state_dir / "batches").exists())
+                for jid in job_ids:
+                    self.assertFalse((self.out_root / jid).exists())
+
+    def test_auto_item_canceled_when_prepare_or_dispatch_fails(self) -> None:
+        parser = web_worker.build_arg_parser()
+        cases = (
+            ("prepare", "prepare_job_record"),
+            ("dispatch", "dispatch_jobs"),
+        )
+        for name, target in cases:
+            with self.subTest(name=name):
+                calls: list[tuple[list[str], dict[str, Any]]] = []
+                runner = self._item_runner(calls, add_number=7100)
+                args = parser.parse_args(
+                    [
+                        "run",
+                        "--job-id",
+                        f"job_auto_cleanup_{name}",
+                        "--mode",
+                        "coding",
+                        "--worktree",
+                        str(self.work_dir),
+                        "--output-dir",
+                        str(self.out_root / f"job_auto_cleanup_{name}"),
+                        "--task",
+                        "auto cleanup",
+                        "--item",
+                        "auto",
+                    ]
+                )
+                boom = patch.object(
+                    web_worker, target, side_effect=RuntimeError("boom before start")
+                )
+                with boom:
+                    with self.assertRaises(RuntimeError):
+                        web_worker._cmd_run(args, self.cfg, item_runner=runner)
+                cancel_cmds = [c for c, _k in calls if c[3] == "set"]
+                self.assertEqual(len(cancel_cmds), 1)
+                self.assertEqual(cancel_cmds[0][4], "7100")
+                self.assertEqual(
+                    cancel_cmds[0][cancel_cmds[0].index("--status") + 1], "canceled"
+                )
+                self.assertIn(
+                    "派发前校验失败",
+                    cancel_cmds[0][cancel_cmds[0].index("--reason") + 1],
+                )
+
+    def test_existing_item_not_canceled_when_dispatch_fails(self) -> None:
+        parser = web_worker.build_arg_parser()
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        runner = self._item_runner(calls, show_status="planned")
+        args = parser.parse_args(
+            [
+                "run",
+                "--job-id",
+                "job_existing_no_cleanup",
+                "--mode",
+                "coding",
+                "--worktree",
+                str(self.work_dir),
+                "--output-dir",
+                str(self.out_root / "job_existing_no_cleanup"),
+                "--task",
+                "existing card",
+                "--item",
+                "1234",
+            ]
+        )
+        with patch.object(
+            web_worker, "dispatch_jobs", side_effect=RuntimeError("boom before start")
+        ):
+            with self.assertRaises(RuntimeError):
+                web_worker._cmd_run(args, self.cfg, item_runner=runner)
+        set_cmds = [c for c, _k in calls if c[3] == "set"]
+        self.assertEqual(len(set_cmds), 1)
+        self.assertEqual(set_cmds[0][set_cmds[0].index("--status") + 1], "in-progress")
+        self.assertNotIn("canceled", set_cmds[0])
+
+    def test_batch_auto_item_canceled_when_dispatch_fails(self) -> None:
+        parser = web_worker.build_arg_parser()
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        runner = self._item_runner(calls, add_number=7200)
+        manifest = self._write_batch_manifest(["batch_auto_cleanup_1"])
+        with patch.object(
+            web_worker, "dispatch_jobs", side_effect=RuntimeError("boom before start")
+        ):
+            with self.assertRaises(RuntimeError):
+                web_worker._cmd_batch(
+                    parser.parse_args(
+                        [
+                            "batch",
+                            "--jobs-file",
+                            str(manifest),
+                            "--item",
+                            "auto",
+                        ]
+                    ),
+                    self.cfg,
+                    item_runner=runner,
+                )
+        cancel_cmds = [c for c, _k in calls if c[3] == "set"]
+        self.assertEqual(len(cancel_cmds), 1)
+        self.assertEqual(cancel_cmds[0][4], "7200")
+        self.assertEqual(
+            cancel_cmds[0][cancel_cmds[0].index("--status") + 1], "canceled"
+        )
+
+    def test_batch_auto_item_canceled_when_all_items_fail_prepare(self) -> None:
+        parser = web_worker.build_arg_parser()
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        runner = self._item_runner(calls, add_number=7300)
+        manifest_path = self.root / "jobs_bad.json"
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "jobs": [
+                        {
+                            "job_id": "bad_missing_task",
+                            "mode": "coding",
+                            "worktree": str(self.work_dir),
+                            "output_dir": str(self.out_root / "bad_missing_task"),
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        with patch.object(
+            web_worker, "dispatch_jobs", side_effect=AssertionError("must not dispatch")
+        ), contextlib.redirect_stdout(io.StringIO()):
+            web_worker._cmd_batch(
+                parser.parse_args(
+                    ["batch", "--jobs-file", str(manifest_path), "--item", "auto"]
+                ),
+                self.cfg,
+                item_runner=runner,
+            )
+        cancel_cmds = [c for c, _k in calls if c[3] == "set"]
+        self.assertEqual(len(cancel_cmds), 1)
+        self.assertEqual(
+            cancel_cmds[0][cancel_cmds[0].index("--status") + 1], "canceled"
+        )
+        self.assertFalse((self.state_dir / "batches").exists())
+
+    def test_auto_item_not_canceled_after_send_clicked_uncertain(self) -> None:
+        parser = web_worker.build_arg_parser()
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        runner = self._item_runner(calls, add_number=7400)
+        args = parser.parse_args(
+            [
+                "run",
+                "--job-id",
+                "job_auto_after_click",
+                "--mode",
+                "coding",
+                "--worktree",
+                str(self.work_dir),
+                "--output-dir",
+                str(self.out_root / "job_auto_after_click"),
+                "--task",
+                "clicked then broke",
+                "--item",
+                "auto",
+            ]
+        )
+
+        def _dispatch_after_click(jobs: list[dict[str, Any]], _cfg: dict[str, Any], **_kw: Any):
+            job = jobs[0]
+            job["status"] = "uncertain"
+            job["send_uncertain"] = True
+            job["dispatched_at"] = round(time.time(), 3)
+            web_worker.save_job_record(self.state_dir, job)
+            raise RuntimeError("page disconnected after send")
+
+        with patch.object(web_worker, "dispatch_jobs", side_effect=_dispatch_after_click):
+            with self.assertRaises(RuntimeError):
+                web_worker._cmd_run(args, self.cfg, item_runner=runner)
+        cancel_cmds = [
+            c
+            for c, _k in calls
+            if c[3] == "set" and c[c.index("--status") + 1] == "canceled"
+        ]
+        self.assertEqual(cancel_cmds, [])
+        rec = web_worker.load_job_record(self.state_dir, "job_auto_after_click")
+        self.assertEqual(rec["status"], "uncertain")
+        self.assertTrue(rec["send_uncertain"])
+
+    def test_batch_auto_item_not_canceled_after_dispatch_marks_uncertain(self) -> None:
+        parser = web_worker.build_arg_parser()
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        runner = self._item_runner(calls, add_number=7500)
+        manifest = self._write_batch_manifest(["batch_after_click"])
+
+        def _dispatch_after_click(jobs: list[dict[str, Any]], _cfg: dict[str, Any], **_kw: Any):
+            for job in jobs:
+                job["status"] = "uncertain"
+                job["send_uncertain"] = True
+                job["dispatched_at"] = round(time.time(), 3)
+                web_worker.save_job_record(self.state_dir, job)
+            raise RuntimeError("page disconnected after send")
+
+        with patch.object(web_worker, "dispatch_jobs", side_effect=_dispatch_after_click):
+            with self.assertRaises(RuntimeError):
+                web_worker._cmd_batch(
+                    parser.parse_args(
+                        ["batch", "--jobs-file", str(manifest), "--item", "auto"]
+                    ),
+                    self.cfg,
+                    item_runner=runner,
+                )
+        cancel_cmds = [
+            c
+            for c, _k in calls
+            if c[3] == "set" and c[c.index("--status") + 1] == "canceled"
+        ]
+        self.assertEqual(cancel_cmds, [])
+
+    def test_auto_item_validates_notify_session_before_creating_card(self) -> None:
+        parser = web_worker.build_arg_parser()
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+        runner = self._item_runner(calls, add_number=7600)
+        args = parser.parse_args(
+            [
+                "run",
+                "--job-id",
+                "job_auto_bad_session",
+                "--mode",
+                "coding",
+                "--worktree",
+                str(self.work_dir),
+                "--output-dir",
+                str(self.out_root / "job_auto_bad_session"),
+                "--task",
+                "bad session",
+                "--item",
+                "auto",
+                "--notify-session",
+                "bad/slash",
+            ]
+        )
+        with self.assertRaises(ValueError):
+            web_worker._cmd_run(args, self.cfg, item_runner=runner)
+        self.assertEqual(calls, [])
+
+
+class NotificationDeliveryHardeningTests(unittest.TestCase):
+    """R1-A review blockers: provable success, idempotent recovery, isolation, argv, redaction."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.root = Path(self._tmp.name)
+        self.state_dir = self.root / "state"
+        self.work_dir = self.root / "worktree"
+        self.out_root = self.root / "outputs"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.out_root.mkdir(parents=True, exist_ok=True)
+        (self.work_dir / "README.md").write_text("# demo\n", encoding="utf-8")
+        self.secret_path = "{{SECRET_r1a9x2k4m7q1v3tz}}"
+        self.cfg: dict[str, Any] = {
+            "state_dir": str(self.state_dir),
+            "default_backend": "bridge",
+            "default_model": "neon",
+            "browser_driver": "orca",
+            "accounts": [1, 2],
+            "secret_path": self.secret_path,
+        }
+
+    def tearDown(self) -> None:
+        orca_notifications.wait_for_pending_dispatches(timeout=3.0)
+        self._tmp.cleanup()
+
+    def _make_job(self, job_id: str, *, status: str = "done", batch_id: str | None = None):
+        job = web_worker.prepare_job_record(
+            {
+                "job_id": job_id,
+                "mode": "coding",
+                "model": "carbon",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / job_id),
+                "task": f"r1a task {job_id}",
+                "account": 1,
+            },
+            self.cfg,
+            notify_orca={
+                "session_id": "sess_r1a",
+                "orca_cli": "/mock/orca",
+                "bot": "33",
+                "item": 321,
+            }
+            if batch_id is None
+            else None,
+            notify_batch_id=batch_id,
+        )
+        job["status"] = status
+        job["attempt"] = 1
+        job["active_attempt"] = 1
+        job["attempts"] = 1
+        job["dispatched_at"] = round(time.time() - 5.0, 3)
+        web_worker.save_job_record(self.state_dir, job)
+        return job
+
+    def _events(self) -> list[dict[str, Any]]:
+        outbox = orca_notifications.notifications_dir_path(self.state_dir)
+        if not outbox.is_dir():
+            return []
+        return [
+            json.loads(p.read_text(encoding="utf-8"))
+            for p in sorted(outbox.glob("*.json"))
+            if p.is_file()
+        ]
+
+    def test_unconfirmed_receipts_never_mark_sent(self) -> None:
+        for idx, stdout in enumerate(("", "{bad json", "{}", '{"ok": false}')):
+            with self.subTest(stdout=stdout):
+                job = self._make_job(f"job_unconfirmed_{idx}")
+                res = bridge_server.notify_orca_job_terminal(
+                    self.state_dir,
+                    job["job_id"],
+                    runner=lambda cmd, **kw: subprocess.CompletedProcess(
+                        cmd, 0, stdout=stdout, stderr=""
+                    ),
+                    secret_path=self.secret_path,
+                )
+                self.assertFalse(res.get("notified"))
+                event = next(
+                    e
+                    for e in self._events()
+                    if e.get("job_id") == job["job_id"]
+                )
+                self.assertIsNone(event["sent_at"])
+                fresh = web_worker.load_job_record(self.state_dir, job["job_id"])
+                self.assertIsNone(fresh["notify_orca"].get("sent_at"))
+
+    def test_first_enqueue_write_failure_recovers_once_via_keeper(self) -> None:
+        job = self._make_job("job_enqueue_recover")
+        real_write = orca_notifications._atomic_write_json
+        failed_once = {"done": False}
+        notif_dir = str(orca_notifications.notifications_dir_path(self.state_dir))
+
+        def _flaky(path: Path, obj: Any) -> None:
+            if not failed_once["done"] and str(path).startswith(notif_dir):
+                failed_once["done"] = True
+                raise OSError("disk full")
+            real_write(path, obj)
+
+        with patch.object(orca_notifications, "_atomic_write_json", side_effect=_flaky):
+            res = bridge_server.notify_orca_job_terminal(
+                self.state_dir,
+                job["job_id"],
+                runner=lambda cmd, **kw: {"ok": True, "message_id": "m0"},
+                secret_path=self.secret_path,
+            )
+        self.assertFalse(res.get("notified"))
+        self.assertEqual(self._events(), [])
+        fresh = web_worker.load_job_record(self.state_dir, job["job_id"])
+        self.assertTrue(fresh.get("notify_pending_enqueue"))
+        marker_dir = bridge_server._pending_enqueue_dir(self.state_dir)
+        self.assertEqual(len(list(marker_dir.glob("*.json"))), 1)
+
+        calls: list[list[str]] = []
+        first = service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: calls.append(cmd)
+            or {"ok": True, "message_id": "msg_recovered"},
+        )
+        # Recovery re-enqueues and delivers the event itself; reported once as sent.
+        self.assertEqual(first.get("recovered_enqueues"), 1)
+        self.assertEqual(first["sent"], 1)
+        self.assertEqual(len(calls), 1)
+        second = service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: calls.append(cmd) or {"ok": True},
+        )
+        self.assertEqual(second["sent"], 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(list(marker_dir.glob("*.json")), [])
+        events = self._events()
+        self.assertEqual(len(events), 1)
+        self.assertIsNotNone(events[0]["sent_at"])
+
+    def test_receipt_timeout_unknown_does_not_resend_and_request_id_retries(self) -> None:
+        job_unknown = self._make_job("job_timeout_unknown")
+        calls_unknown: list[list[str]] = []
+
+        def _timeout_no_id(cmd: list[str], **kw: Any) -> Any:
+            calls_unknown.append(cmd)
+            raise subprocess.TimeoutExpired(cmd, 15)
+
+        res = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job_unknown["job_id"],
+            runner=_timeout_no_id,
+            secret_path=self.secret_path,
+        )
+        self.assertFalse(res.get("notified"))
+        self.assertTrue(res.get("delivery_unknown"))
+        event = self._events()[0]
+        self.assertTrue(event["delivery_unknown"])
+        self.assertIsNone(event["sent_at"])
+        before = len(calls_unknown)
+        again = service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=_timeout_no_id,
+        )
+        self.assertEqual(again["sent"], 0)
+        self.assertEqual(len(calls_unknown), before)
+        self.assertGreaterEqual(again.get("delivery_unknown", 0), 1)
+
+        job_known = self._make_job("job_timeout_with_id")
+        req_id = "17b370b2-b821-4de1-9fe2-4d22d0639841"
+        calls_known: list[list[str]] = []
+        payload = json.dumps(
+            {
+                "ok": False,
+                "error": {
+                    "code": "delivery_in_progress",
+                    "message": "still delivering",
+                    "data": {"orchestrationRequestId": req_id},
+                },
+            }
+        )
+
+        def _timeout_with_id(cmd: list[str], **kw: Any) -> Any:
+            calls_known.append(cmd)
+            raise subprocess.TimeoutExpired(cmd, 15, output=payload)
+
+        res2 = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job_known["job_id"],
+            runner=_timeout_with_id,
+            secret_path=self.secret_path,
+        )
+        self.assertFalse(res2.get("notified"))
+        self.assertFalse(res2.get("delivery_unknown"))
+        self.assertEqual(res2.get("request_id"), req_id)
+        ev_known = next(e for e in self._events() if e.get("job_id") == job_known["job_id"])
+        self.assertEqual(ev_known["request_id"], req_id)
+        ev_known["next_attempt_at"] = 0.0
+        bridge_server.atomic_write_json(
+            orca_notifications.event_file_path(self.state_dir, ev_known["event_key"]),
+            ev_known,
+        )
+        retry_calls: list[list[str]] = []
+        retried = service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: retry_calls.append(cmd)
+            or {"ok": True, "message_id": "msg_joined"},
+        )
+        self.assertEqual(retried["sent"], 1)
+        self.assertEqual(len(retry_calls), 1)
+        self.assertEqual(retry_calls[0][retry_calls[0].index("--retry-request") + 1], req_id)
+
+    def test_stale_timeout_event_superseded_by_done_and_mirror_not_overwritten(self) -> None:
+        job = self._make_job("job_supersede", status="timeout")
+        old_res = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=lambda cmd, **kw: {"ok": False, "error": "temporary reject"},
+            secret_path=self.secret_path,
+        )
+        self.assertFalse(old_res.get("notified"))
+        old_event = self._events()[0]
+        old_event["next_attempt_at"] = 0.0
+        bridge_server.atomic_write_json(
+            orca_notifications.event_file_path(self.state_dir, old_event["event_key"]),
+            old_event,
+        )
+
+        job["status"] = "done"
+        job["done_sec"] = 9.0
+        web_worker.save_job_record(self.state_dir, job)
+        done_res = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=lambda cmd, **kw: {"ok": True, "message_id": "msg_done_new"},
+            secret_path=self.secret_path,
+        )
+        self.assertTrue(done_res["notified"])
+        fresh = web_worker.load_job_record(self.state_dir, job["job_id"])
+        sent_at = fresh["notify_orca"]["sent_at"]
+        last_key = fresh["notify_orca"]["last_sent_event_key"]
+        self.assertIsNotNone(sent_at)
+
+        stale_calls: list[list[str]] = []
+        res = service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: stale_calls.append(cmd)
+            or {"ok": True, "message_id": "msg_must_not_send"},
+        )
+        self.assertEqual(res["sent"], 0)
+        self.assertEqual(stale_calls, [])
+        stale = next(e for e in self._events() if e["event_key"] == old_event["event_key"])
+        self.assertTrue(stale.get("superseded"))
+        fresh2 = web_worker.load_job_record(self.state_dir, job["job_id"])
+        self.assertEqual(fresh2["notify_orca"]["sent_at"], sent_at)
+        self.assertEqual(fresh2["notify_orca"]["last_sent_event_key"], last_key)
+
+    def test_card_target_missing_falls_back_to_session(self) -> None:
+        job = self._make_job("job_fallback")
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+
+        def _runner(cmd: list[str], **kw: Any) -> Any:
+            calls.append((cmd, kw))
+            if cmd[cmd.index("--to") + 1].startswith("bot:"):
+                return {
+                    "ok": False,
+                    "error": {
+                        "code": "runtime_error",
+                        "message": "There is no item 321 on this computer",
+                    },
+                }
+            return {"ok": True, "message_id": "msg_session_fallback"}
+
+        res = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=_runner,
+            secret_path=self.secret_path,
+        )
+        self.assertTrue(res["notified"])
+        self.assertTrue(res.get("fallback_used"))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][0][calls[1][0].index("--to") + 1], "orca_session_id:sess_r1a")
+        event = self._events()[0]
+        self.assertTrue(event.get("fallback_used"))
+        self.assertIsNotNone(event["sent_at"])
+
+        # A generic/ambiguous rejection must NOT be treated as a missing target.
+        job2 = self._make_job("job_no_blind_fallback")
+        generic_calls: list[list[str]] = []
+
+        def _generic_runner(cmd: list[str], **kw: Any) -> Any:
+            generic_calls.append(cmd)
+            return {"ok": False, "error": {"code": "runtime_error", "message": "busy"}}
+
+        res2 = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job2["job_id"],
+            runner=_generic_runner,
+            secret_path=self.secret_path,
+        )
+        self.assertFalse(res2.get("notified"))
+        self.assertFalse(res2.get("fallback_used"))
+        self.assertEqual(len(generic_calls), 1)
+
+    def test_corrupt_event_does_not_block_later_events(self) -> None:
+        outbox = orca_notifications.notifications_dir_path(self.state_dir)
+        outbox.mkdir(parents=True, exist_ok=True)
+        bad_key = "single:job_corrupt:1:done"
+        bridge_server.atomic_write_json(
+            orca_notifications.event_file_path(self.state_dir, bad_key),
+            {
+                "event_key": bad_key,
+                "kind": "single",
+                "job_id": "job_corrupt",
+                "status": "done",
+                "attempt": 1,
+                "target": {"session_id": "sess_r1a", "orca_cli": "/mock/orca"},
+                "sender_tag": "job_corrupt",
+                "subject": "s",
+                "body": "b",
+                "payload": {},
+                "attempts": "not-a-number",
+                "retry_count": 0,
+                "created_at": 0.0,
+            },
+        )
+        good = self._make_job("job_good_after_corrupt")
+        bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            good["job_id"],
+            runner=lambda cmd, **kw: {
+                "ok": False,
+                "error": {"code": "runtime_error", "message": "temporary reject"},
+            },
+            secret_path=self.secret_path,
+        )
+        good_event = next(e for e in self._events() if e.get("job_id") == good["job_id"])
+        good_event["next_attempt_at"] = 0.0
+        bridge_server.atomic_write_json(
+            orca_notifications.event_file_path(self.state_dir, good_event["event_key"]),
+            good_event,
+        )
+        calls: list[list[str]] = []
+        for _ in range(2):
+            res = service_keeper.flush_pending_orca_notifications(
+                self.state_dir,
+                cfg=self.cfg,
+                runner=lambda cmd, **kw: calls.append(cmd)
+                or {"ok": True, "message_id": "msg_good"},
+            )
+        self.assertGreaterEqual(res.get("corrupt", 0), 1)
+        self.assertEqual(len(calls), 1)
+        good_events = [e for e in self._events() if e.get("job_id") == good["job_id"]]
+        self.assertEqual(len(good_events), 1)
+        self.assertIsNotNone(good_events[0]["sent_at"])
+        bad = next(e for e in self._events() if e["event_key"] == bad_key)
+        self.assertEqual(bad["state"], "corrupt")
+        self.assertIn("attempts", bad["last_error"])
+
+    def test_batch_75_argv_bounded_and_real_subprocess_spawns(self) -> None:
+        records = [
+            {
+                "job_id": f"batch_long_{i:02d}_" + "x" * 20,
+                "status": "done",
+                "attempt": 1,
+                "output_dir": "D:/very/long/output/directory/" + "y" * 40,
+            }
+            for i in range(75)
+        ]
+        payload = orca_notifications.build_batch_payload("gww_batch_r1a_75", records)
+        self.assertEqual(payload["job_count"], 75)
+        self.assertEqual(len(payload["jobs"]), orca_notifications.MAX_PAYLOAD_JOBS)
+        self.assertTrue(payload["jobs_truncated"])
+        cmd = orca_notifications.build_notify_command(
+            "/mock/orca",
+            sender_tag="gww_batch_r1a_75",
+            subject="subject",
+            body="x" * 40000,
+            payload=payload,
+            target={"session_id": "sess_r1a"},
+        )
+        self.assertIn("--body-file", cmd)
+        self.assertNotIn("--body", cmd)
+        argv_len = len(json.dumps(cmd, ensure_ascii=False))
+        self.assertLess(argv_len, 20000, f"argv too long: {argv_len}")
+
+        if os.name == "nt":
+            padding = ["p" * 200 for _ in range(max(1, (argv_len - 200) // 201))]
+            probe = [sys.executable, "-c", "pass", *padding]
+            proc = subprocess.run(probe, capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_structured_receipt_and_error_redaction_in_event_and_mirror(self) -> None:
+        job_ok = self._make_job("job_receipt_secret")
+        res = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job_ok["job_id"],
+            runner=lambda cmd, **kw: {
+                "ok": True,
+                "message_id": "msg_secret_receipt",
+                "token": "TOKEN_PLAINTEXT_ABC",
+                "nested": {"access_token": "ACCESS_PLAINTEXT_XYZ"},
+            },
+            secret_path=self.secret_path,
+        )
+        self.assertTrue(res["notified"])
+        event = next(e for e in self._events() if e.get("job_id") == job_ok["job_id"])
+        encoded = json.dumps(event, ensure_ascii=False)
+        self.assertNotIn("TOKEN_PLAINTEXT_ABC", encoded)
+        self.assertNotIn("ACCESS_PLAINTEXT_XYZ", encoded)
+        self.assertEqual(event["receipt"]["token"], "[redacted]")
+        self.assertEqual(event["receipt"]["nested"]["access_token"], "[redacted]")
+
+        job_err = self._make_job("job_error_secret")
+        bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job_err["job_id"],
+            runner=lambda cmd, **kw: {
+                "ok": False,
+                "error": {
+                    "code": "runtime_error",
+                    "message": "rejected",
+                    "access_token": "ERROR_ACCESS_PLAINTEXT",
+                },
+            },
+            secret_path=self.secret_path,
+        )
+        job_path = bridge_server.job_file_path(self.state_dir, job_err["job_id"])
+        job_text = job_path.read_text(encoding="utf-8")
+        self.assertNotIn("ERROR_ACCESS_PLAINTEXT", job_text)
+        err_event = next(e for e in self._events() if e.get("job_id") == job_err["job_id"])
+        self.assertNotIn(
+            "ERROR_ACCESS_PLAINTEXT", json.dumps(err_event, ensure_ascii=False)
+        )
+
+
+class NotificationR2HardeningTests(unittest.TestCase):
+    """R2 blockers: recovery without marker files, receipt parsing, lease, ordering, cleanup."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.root = Path(self._tmp.name)
+        self.state_dir = self.root / "state"
+        self.work_dir = self.root / "worktree"
+        self.out_root = self.root / "outputs"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.out_root.mkdir(parents=True, exist_ok=True)
+        (self.work_dir / "README.md").write_text("# demo\n", encoding="utf-8")
+        self.secret_path = "{{SECRET_r2b8y3n6p1q4w2tz}}"
+        self.cfg: dict[str, Any] = {
+            "state_dir": str(self.state_dir),
+            "default_backend": "bridge",
+            "default_model": "neon",
+            "browser_driver": "orca",
+            "accounts": [1, 2],
+            "secret_path": self.secret_path,
+        }
+
+    def tearDown(self) -> None:
+        orca_notifications.wait_for_pending_dispatches(timeout=3.0)
+        self._tmp.cleanup()
+
+    def _job(self, job_id: str, *, status: str = "done", notify: dict[str, Any] | None = None):
+        job = web_worker.prepare_job_record(
+            {
+                "job_id": job_id,
+                "mode": "coding",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / job_id),
+                "task": f"r2 {job_id}",
+                "account": 1,
+            },
+            self.cfg,
+            notify_orca=notify
+            or {"session_id": "sess_r2", "orca_cli": "/mock/orca"},
+        )
+        job["status"] = status
+        job["attempt"] = 1
+        job["active_attempt"] = 1
+        job["dispatched_at"] = round(time.time() - 5.0, 3)
+        web_worker.save_job_record(self.state_dir, job)
+        return job
+
+    def _events(self) -> list[dict[str, Any]]:
+        outbox = orca_notifications.notifications_dir_path(self.state_dir)
+        if not outbox.is_dir():
+            return []
+        return [
+            json.loads(p.read_text(encoding="utf-8"))
+            for p in sorted(outbox.glob("*.json"))
+            if p.is_file()
+        ]
+
+    def test_pending_enqueue_recovers_from_job_record_without_marker_dir(self) -> None:
+        job = self._job("job_r2_recover")
+        # Simulate an unwritable notifications dir: only the job record gets the pending flag.
+        jpath = bridge_server.job_file_path(self.state_dir, job["job_id"])
+        jrec = json.loads(jpath.read_text(encoding="utf-8"))
+        jrec["notify_orca"]["notification_version"] = 2
+        jrec["notify_orca"]["pending_enqueue"] = True
+        jrec["notify_orca"]["pending_enqueue_error"] = "notifications dir unwritable"
+        jrec["notify_pending_enqueue"] = True
+        bridge_server.atomic_write_json(jpath, jrec)
+        self.assertFalse(bridge_server._pending_enqueue_dir(self.state_dir).exists())
+
+        calls: list[list[str]] = []
+        first = service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: calls.append(cmd)
+            or {"ok": True, "message_id": "msg_r2_recovered"},
+        )
+        second = service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: calls.append(cmd) or {"ok": True},
+        )
+        self.assertEqual(first["sent"], 1)
+        self.assertEqual(second["sent"], 0)
+        self.assertEqual(len(calls), 1)
+        events = self._events()
+        self.assertEqual(len(events), 1)
+        self.assertIsNotNone(events[0]["sent_at"])
+
+    def test_legacy_v1_pending_like_records_never_replayed(self) -> None:
+        job = self._job("job_legacy_r2")
+        jpath = bridge_server.job_file_path(self.state_dir, job["job_id"])
+        jrec = json.loads(jpath.read_text(encoding="utf-8"))
+        jrec.pop("notification_version", None)
+        jrec["notify_orca"].pop("notification_version", None)
+        jrec["notify_pending_enqueue"] = True
+        jrec["notify_orca"]["pending_enqueue"] = True
+        bridge_server.atomic_write_json(jpath, jrec)
+        before = jpath.read_bytes()
+
+        calls: list[list[str]] = []
+        for _ in range(2):
+            res = service_keeper.flush_pending_orca_notifications(
+                self.state_dir,
+                cfg=self.cfg,
+                runner=lambda cmd, **kw: calls.append(cmd) or {"ok": True},
+            )
+            self.assertEqual(res["sent"], 0)
+        self.assertEqual(calls, [])
+        self.assertEqual(self._events(), [])
+        self.assertEqual(jpath.read_bytes(), before)
+
+    def test_unprovable_receipts_never_mark_sent(self) -> None:
+        cases = (
+            {"ok": False, "id": "msg_1", "error": {"code": "runtime_error"}},
+            {"ok": True, "messageId": False},
+            {"ok": True, "messageId": ""},
+            {"id": "msg_only"},
+            {"ok": True, "error": {"code": "runtime_error", "message": "nope"}},
+        )
+        for idx, response in enumerate(cases):
+            with self.subTest(idx=idx):
+                job = self._job(f"job_r2_receipt_{idx}")
+                res = bridge_server.notify_orca_job_terminal(
+                    self.state_dir,
+                    job["job_id"],
+                    runner=lambda cmd, **kw: dict(response),
+                    secret_path=self.secret_path,
+                )
+                self.assertFalse(res.get("notified"), msg=response)
+                event = next(
+                    e for e in self._events() if e.get("job_id") == job["job_id"]
+                )
+                self.assertIsNone(event["sent_at"])
+
+    def test_timeout_request_id_uses_structured_error_not_top_level_id(self) -> None:
+        job = self._job("job_r2_timeout_id")
+        req_b = "17b370b2-b821-4de1-9fe2-4d22d0639841"
+        payload = json.dumps(
+            {
+                "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                "error": {
+                    "code": "delivery_in_progress",
+                    "message": "still delivering",
+                    "data": {"orchestrationRequestId": req_b},
+                },
+            }
+        )
+
+        def _timeout(cmd: list[str], **kw: Any) -> Any:
+            raise subprocess.TimeoutExpired(cmd, 15, output=payload)
+
+        res = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=_timeout,
+            secret_path=self.secret_path,
+        )
+        self.assertFalse(res.get("notified"))
+        self.assertEqual(res.get("request_id"), req_b)
+        event = next(e for e in self._events() if e.get("job_id") == job["job_id"])
+        self.assertEqual(event["request_id"], req_b)
+        event["next_attempt_at"] = 0.0
+        bridge_server.atomic_write_json(
+            orca_notifications.event_file_path(self.state_dir, event["event_key"]), event
+        )
+        calls: list[list[str]] = []
+        service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: calls.append(cmd)
+            or {"ok": True, "message_id": "msg_joined"},
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][calls[0].index("--retry-request") + 1], req_b)
+
+    def test_session_uuid_or_access_token_never_becomes_retry_request(self) -> None:
+        job = self._job("job_r2_token_uuid")
+        token_uuid = "11111111-2222-3333-4444-555555555555"
+        payload = json.dumps(
+            {
+                "ok": False,
+                "access_token": token_uuid,
+                "error": {"code": "runtime_error", "message": f"bad token {token_uuid}"},
+            }
+        )
+
+        def _timeout(cmd: list[str], **kw: Any) -> Any:
+            raise subprocess.TimeoutExpired(cmd, 15, output=payload)
+
+        res = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=_timeout,
+            secret_path=self.secret_path,
+        )
+        self.assertFalse(res.get("notified"))
+        self.assertIsNone(res.get("request_id"))
+        event = next(e for e in self._events() if e.get("job_id") == job["job_id"])
+        self.assertIsNone(event["request_id"])
+        self.assertNotIn(token_uuid, json.dumps(event, ensure_ascii=False))
+        event["next_attempt_at"] = 0.0
+        event["delivery_unknown"] = False
+        event["state"] = "pending"
+        bridge_server.atomic_write_json(
+            orca_notifications.event_file_path(self.state_dir, event["event_key"]), event
+        )
+        calls: list[list[str]] = []
+        service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: calls.append(cmd) or {"ok": True, "message_id": "m"},
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("--retry-request", calls[0])
+
+    def test_lease_covers_fallback_and_prevents_duplicate_at_21s(self) -> None:
+        self.assertGreaterEqual(
+            orca_notifications.DEFAULT_LEASE_SEC,
+            2 * orca_notifications.ORCA_NOTIFY_TIMEOUT_SEC,
+        )
+        job = self._job(
+            "job_r2_lease",
+            notify={
+                "session_id": "sess_fallback",
+                "orca_cli": "/mock/orca",
+                "bot": "33",
+                "item": 42,
+            },
+        )
+        base = round(time.time(), 3)
+        calls: list[list[str]] = []
+
+        def _slow(cmd: list[str], **kw: Any) -> Any:
+            calls.append(cmd)
+            if cmd[cmd.index("--to") + 1].startswith("bot:"):
+                return {
+                    "ok": False,
+                    "error": {
+                        "code": "not_found",
+                        "message": "Item does not exist",
+                    },
+                }
+            return {"ok": True, "message_id": "msg_fallback"}
+
+        res = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=_slow,
+            secret_path=self.secret_path,
+        )
+        self.assertTrue(res["notified"])
+        self.assertTrue(res.get("fallback_used"))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][calls[1].index("--to") + 1], "orca_session_id:sess_fallback")
+        event = self._events()[0]
+        # A live-but-not-yet-finalized event must still hold a lease longer than 21s.
+        self.assertGreater(
+            float(event.get("lease_expires_at") or 0) - base,
+            2 * orca_notifications.ORCA_NOTIFY_TIMEOUT_SEC,
+        ) if event.get("lease_expires_at") else None
+        calls.clear()
+        again = service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: calls.append(cmd) or {"ok": True},
+        )
+        self.assertEqual(again["sent"], 0)
+        self.assertEqual(calls, [])
+
+    def test_late_timeout_receipt_does_not_overwrite_done(self) -> None:
+        job = self._job("job_r2_order", status="timeout")
+        bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=lambda cmd, **kw: {"ok": False, "error": "temporary"},
+            secret_path=self.secret_path,
+        )
+        old_event = self._events()[0]
+        old_event["next_attempt_at"] = 0.0
+        bridge_server.atomic_write_json(
+            orca_notifications.event_file_path(self.state_dir, old_event["event_key"]),
+            old_event,
+        )
+        job["status"] = "done"
+        web_worker.save_job_record(self.state_dir, job)
+        bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=lambda cmd, **kw: {"ok": True, "message_id": "msg_done_winner"},
+            secret_path=self.secret_path,
+        )
+        fresh = web_worker.load_job_record(self.state_dir, job["job_id"])
+        winner_key = fresh["notify_orca"]["last_sent_event_key"]
+        winner_msg = fresh["notify_orca"]["message_id"]
+        # A late completion of the stale timeout event must not touch the winner's mirror.
+        bridge_server._mirror_orca_notification_result(
+            self.state_dir,
+            {
+                **old_event,
+                "sent_at": round(time.time() + 100, 3),
+                "message_id": "msg_late_stale",
+                "event_key": old_event["event_key"],
+            },
+            {"notified": True},
+            current_event_key_fn=bridge_server._make_current_event_key_fn(self.state_dir),
+        )
+        after = web_worker.load_job_record(self.state_dir, job["job_id"])
+        self.assertEqual(after["status"], "done")
+        self.assertEqual(after["notify_orca"]["last_sent_event_key"], winner_key)
+        self.assertEqual(after["notify_orca"]["message_id"], winner_msg)
+
+    def test_status_json_exposes_notify_delivery_state(self) -> None:
+        job = self._job("job_r2_status")
+        job["notify_orca"]["delivery_unknown"] = True
+        job["notify_orca"]["last_error"] = "orca_notify_timeout"
+        web_worker.save_job_record(self.state_dir, job)
+        summary = web_worker._summarize_job(
+            web_worker.load_job_record(self.state_dir, job["job_id"]), self.state_dir
+        )
+        self.assertTrue(summary["notify"]["configured"])
+        self.assertTrue(summary["notify"]["delivery_unknown"])
+        self.assertEqual(summary["notify"]["last_error"], "orca_notify_timeout")
+
+
+class NotificationR3TargetBindingTests(unittest.TestCase):
+    """Final blocker: strict target-missing fallback and per-target retry request ids."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.root = Path(self._tmp.name)
+        self.state_dir = self.root / "state"
+        self.work_dir = self.root / "worktree"
+        self.out_root = self.root / "outputs"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.out_root.mkdir(parents=True, exist_ok=True)
+        (self.work_dir / "README.md").write_text("# demo\n", encoding="utf-8")
+        self.secret_path = "{{SECRET_r3c7m2x9q4p1w6tz}}"
+        self.cfg: dict[str, Any] = {
+            "state_dir": str(self.state_dir),
+            "default_backend": "bridge",
+            "default_model": "neon",
+            "browser_driver": "orca",
+            "accounts": [1, 2],
+            "secret_path": self.secret_path,
+        }
+
+    def tearDown(self) -> None:
+        orca_notifications.wait_for_pending_dispatches(timeout=3.0)
+        self._tmp.cleanup()
+
+    def _job(self, job_id: str) -> dict[str, Any]:
+        job = web_worker.prepare_job_record(
+            {
+                "job_id": job_id,
+                "mode": "coding",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / job_id),
+                "task": f"r3 {job_id}",
+                "account": 1,
+            },
+            self.cfg,
+            notify_orca={
+                "session_id": "sess_fallback",
+                "orca_cli": "/mock/orca",
+                "bot": "33",
+                "item": 42,
+            },
+        )
+        job["status"] = "done"
+        job["attempt"] = 1
+        job["active_attempt"] = 1
+        job["dispatched_at"] = round(time.time() - 5.0, 3)
+        web_worker.save_job_record(self.state_dir, job)
+        return job
+
+    def _events(self) -> list[dict[str, Any]]:
+        outbox = orca_notifications.notifications_dir_path(self.state_dir)
+        if not outbox.is_dir():
+            return []
+        return [
+            json.loads(p.read_text(encoding="utf-8"))
+            for p in sorted(outbox.glob("*.json"))
+            if p.is_file()
+        ]
+
+    def _save_event(self, event: dict[str, Any], **updates: Any) -> None:
+        event = dict(event)
+        event.update(updates)
+        bridge_server.atomic_write_json(
+            orca_notifications.event_file_path(self.state_dir, event["event_key"]), event
+        )
+
+    def _to(self, cmd: list[str]) -> str:
+        return cmd[cmd.index("--to") + 1]
+
+    def test_card_request_not_found_does_not_fall_back(self) -> None:
+        req_b = "17b370b2-b821-4de1-9fe2-4d22d0639841"
+        self._job("job_r3_card_replay_missing")
+        # Build event with request B bound to the card target via first timeout.
+        job = web_worker.load_job_record(self.state_dir, "job_r3_card_replay_missing")
+        payload = json.dumps(
+            {
+                "ok": False,
+                "error": {
+                    "code": "delivery_in_progress",
+                    "message": "still delivering",
+                    "data": {"orchestrationRequestId": req_b},
+                },
+            }
+        )
+
+        def _timeout(cmd: list[str], **kw: Any) -> Any:
+            raise subprocess.TimeoutExpired(cmd, 15, output=payload)
+
+        bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=_timeout,
+            secret_path=self.secret_path,
+        )
+        event = self._events()[0]
+        self._save_event(event, next_attempt_at=0.0)
+
+        calls: list[list[str]] = []
+
+        def _retry_card_not_found(cmd: list[str], **kw: Any) -> Any:
+            calls.append(list(cmd))
+            return {
+                "ok": False,
+                "error": {"code": "not_found", "message": "Request not found"},
+            }
+
+        service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=_retry_card_not_found,
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self._to(calls[0]), "bot:33")
+        self.assertEqual(calls[0][calls[0].index("--retry-request") + 1], req_b)
+        refreshed = self._events()[0]
+        self.assertIsNone(refreshed["sent_at"])
+        self.assertTrue(refreshed.get("delivery_unknown"))
+        self.assertFalse(any(self._to(c) == "orca_session_id:sess_fallback" for c in calls))
+
+    def test_card_missing_falls_back_session_then_retries_session_id(self) -> None:
+        req_c = "22222222-3333-4444-5555-666666666666"
+        job = self._job("job_r3_card_missing_session")
+        payload_c = json.dumps(
+            {
+                "ok": False,
+                "error": {
+                    "code": "delivery_in_progress",
+                    "message": "still delivering",
+                    "data": {"orchestrationRequestId": req_c},
+                },
+            }
+        )
+        calls: list[list[str]] = []
+
+        def _runner(cmd: list[str], **kw: Any) -> Any:
+            calls.append(list(cmd))
+            if self._to(cmd) == "bot:33":
+                return {
+                    "ok": False,
+                    "error": {"code": "not_found", "message": "Item does not exist"},
+                }
+            raise subprocess.TimeoutExpired(cmd, 15, output=payload_c)
+
+        res = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=_runner,
+            secret_path=self.secret_path,
+        )
+        self.assertFalse(res.get("notified"))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self._to(calls[0]), "bot:33")
+        self.assertNotIn("--retry-request", calls[0])
+        self.assertEqual(self._to(calls[1]), "orca_session_id:sess_fallback")
+        self.assertNotIn("--retry-request", calls[1])
+        event = self._events()[0]
+        self.assertEqual(event["retry_request_id"], req_c)
+        self.assertEqual(
+            event["request_target"]["session_id"], "sess_fallback"
+        )
+        self.assertEqual(event["active_target"]["session_id"], "sess_fallback")
+
+        self._save_event(event, next_attempt_at=0.0)
+        calls.clear()
+        service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: calls.append(list(cmd))
+            or {"ok": True, "message_id": "msg_session_ok"},
+        )
+        # Switched target is persisted: retry goes straight to the session with its own id.
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self._to(calls[0]), "orca_session_id:sess_fallback")
+        self.assertEqual(calls[0][calls[0].index("--retry-request") + 1], req_c)
+        self.assertIsNotNone(self._events()[0]["sent_at"])
+
+    def test_invalid_argument_alone_does_not_fall_back(self) -> None:
+        job = self._job("job_r3_invalid_argument")
+        calls: list[list[str]] = []
+
+        def _runner(cmd: list[str], **kw: Any) -> Any:
+            calls.append(list(cmd))
+            return {
+                "ok": False,
+                "error": {"code": "invalid_argument", "message": "message body invalid"},
+            }
+
+        res = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=_runner,
+            secret_path=self.secret_path,
+        )
+        self.assertFalse(res.get("notified"))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self._to(calls[0]), "bot:33")
+
+    def test_session_id_binding_survives_next_keeper_round(self) -> None:
+        req_b = "33333333-4444-5555-6666-777777777777"
+        job = self._job("job_r3_session_id_kept")
+        payload_b = json.dumps(
+            {
+                "ok": False,
+                "error": {
+                    "code": "delivery_in_progress",
+                    "message": "still delivering",
+                    "data": {"orchestrationRequestId": req_b},
+                },
+            }
+        )
+
+        def _runner(cmd: list[str], **kw: Any) -> Any:
+            if self._to(cmd) == "bot:33":
+                return {
+                    "ok": False,
+                    "error": {"code": "not_found", "message": "Item does not exist"},
+                }
+            raise subprocess.TimeoutExpired(cmd, 15, output=payload_b)
+
+        bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=_runner,
+            secret_path=self.secret_path,
+        )
+        event = self._events()[0]
+        self._save_event(event, next_attempt_at=0.0)
+        calls: list[list[str]] = []
+        service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: calls.append(list(cmd))
+            or {"ok": True, "message_id": "msg_session_joined"},
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self._to(calls[0]), "orca_session_id:sess_fallback")
+        self.assertEqual(calls[0][calls[0].index("--retry-request") + 1], req_b)
+
+    def test_session_no_id_failure_keeps_session_without_old_id(self) -> None:
+        job = self._job("job_r3_session_no_id")
+        calls: list[list[str]] = []
+
+        def _runner(cmd: list[str], **kw: Any) -> Any:
+            calls.append(list(cmd))
+            if self._to(cmd) == "bot:33":
+                return {
+                    "ok": False,
+                    "error": {"code": "not_found", "message": "Item does not exist"},
+                }
+            return {
+                "ok": False,
+                "error": {"code": "runtime_error", "message": "session busy"},
+            }
+
+        bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=_runner,
+            secret_path=self.secret_path,
+        )
+        event = self._events()[0]
+        self.assertEqual(event["active_target"]["session_id"], "sess_fallback")
+        self.assertIsNone(event["retry_request_id"])
+        self._save_event(event, next_attempt_at=0.0)
+        calls.clear()
+        service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: calls.append(list(cmd))
+            or {"ok": True, "message_id": "msg_session_eventually"},
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self._to(calls[0]), "orca_session_id:sess_fallback")
+        self.assertNotIn("--retry-request", calls[0])
+
+    def test_batch_fallback_retry_goes_straight_to_session_with_its_id(self) -> None:
+        cells: list[dict[str, Any]] = []
+        for jid in ("batch_r3_a", "batch_r3_b"):
+            job = web_worker.prepare_job_record(
+                {
+                    "job_id": jid,
+                    "mode": "coding",
+                    "worktree": str(self.work_dir),
+                    "output_dir": str(self.out_root / jid),
+                    "task": "batch r3",
+                    "account": 1,
+                },
+                self.cfg,
+                notify_batch_id="batch_r3_fallback",
+            )
+            job["status"] = "done"
+            job["attempt"] = 1
+            job["active_attempt"] = 1
+            job["dispatched_at"] = round(time.time() - 5.0, 3)
+            web_worker.save_job_record(self.state_dir, job)
+        bridge_server.atomic_write_json(
+            bridge_server.batch_file_path(self.state_dir, "batch_r3_fallback"),
+            {
+                "batch_id": "batch_r3_fallback",
+                "notification_version": 2,
+                "session_id": "sess_fallback",
+                "orca_cli": "/mock/orca",
+                "bot": "33",
+                "item": 42,
+                "job_ids": ["batch_r3_a", "batch_r3_b"],
+            },
+        )
+        req_c = "44444444-5555-6666-7777-888888888888"
+        payload_c = json.dumps(
+            {
+                "ok": False,
+                "error": {
+                    "code": "delivery_in_progress",
+                    "message": "still delivering",
+                    "data": {"orchestrationRequestId": req_c},
+                },
+            }
+        )
+        calls: list[list[str]] = []
+
+        def _runner(cmd: list[str], **kw: Any) -> Any:
+            calls.append(list(cmd))
+            if self._to(cmd) == "bot:33":
+                return {
+                    "ok": False,
+                    "error": {"code": "not_found", "message": "Item does not exist"},
+                }
+            raise subprocess.TimeoutExpired(cmd, 15, output=payload_c)
+
+        bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            "batch_r3_a",
+            runner=_runner,
+            secret_path=self.secret_path,
+        )
+        event = self._events()[0]
+        self.assertEqual(event["active_target"]["session_id"], "sess_fallback")
+        self._save_event(event, next_attempt_at=0.0)
+        calls.clear()
+        service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: calls.append(list(cmd))
+            or {"ok": True, "message_id": "msg_batch_session"},
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self._to(calls[0]), "orca_session_id:sess_fallback")
+        self.assertEqual(calls[0][calls[0].index("--retry-request") + 1], req_c)
+
+    def test_old_card_request_id_never_flows_into_session_retry(self) -> None:
+        req_old = "55555555-6666-7777-8888-999999999999"
+        req_new = "66666666-7777-8888-9999-aaaaaaaaaaaa"
+        job = self._job("job_r3_old_id_not_reflow")
+        old_payload = json.dumps(
+            {
+                "ok": False,
+                "error": {
+                    "code": "delivery_in_progress",
+                    "message": "still delivering",
+                    "data": {"orchestrationRequestId": req_old},
+                },
+            }
+        )
+
+        def _timeout(cmd: list[str], **kw: Any) -> Any:
+            raise subprocess.TimeoutExpired(cmd, 15, output=old_payload)
+
+        bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            job["job_id"],
+            runner=_timeout,
+            secret_path=self.secret_path,
+        )
+        event = self._events()[0]
+        self.assertEqual(event["retry_request_id"], req_old)
+        self.assertEqual(event["request_target"]["bot"], "33")
+        self._save_event(event, next_attempt_at=0.0)
+
+        new_payload = json.dumps(
+            {
+                "ok": False,
+                "error": {
+                    "code": "delivery_in_progress",
+                    "message": "still delivering",
+                    "data": {"orchestrationRequestId": req_new},
+                },
+            }
+        )
+        calls: list[list[str]] = []
+
+        def _card_gone_session_timeout(cmd: list[str], **kw: Any) -> Any:
+            calls.append(list(cmd))
+            if self._to(cmd) == "bot:33":
+                return {
+                    "ok": False,
+                    "error": {"code": "not_found", "message": "Item does not exist"},
+                }
+            raise subprocess.TimeoutExpired(cmd, 15, output=new_payload)
+
+        service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=_card_gone_session_timeout,
+        )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self._to(calls[0]), "bot:33")
+        self.assertEqual(calls[0][calls[0].index("--retry-request") + 1], req_old)
+        self.assertEqual(self._to(calls[1]), "orca_session_id:sess_fallback")
+        self.assertNotIn("--retry-request", calls[1])
+        moved = self._events()[0]
+        self.assertEqual(moved["retry_request_id"], req_new)
+        self.assertEqual(moved["request_target"]["session_id"], "sess_fallback")
+        self.assertNotEqual(moved["request_id"], req_old)
+
+        self._save_event(moved, next_attempt_at=0.0)
+        calls.clear()
+        service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: calls.append(list(cmd))
+            or {"ok": True, "message_id": "msg_session_final"},
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self._to(calls[0]), "orca_session_id:sess_fallback")
+        self.assertEqual(calls[0][calls[0].index("--retry-request") + 1], req_new)
+
+    def test_batch_member_status_reads_batch_manifest_notify_state(self) -> None:
+        job = web_worker.prepare_job_record(
+            {
+                "job_id": "job_r3_batch_member",
+                "mode": "coding",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / "job_r3_batch_member"),
+                "task": "batch member status",
+                "account": 1,
+            },
+            self.cfg,
+            notify_batch_id="batch_r3_status",
+        )
+        job["status"] = "done"
+        job["attempt"] = 1
+        job["active_attempt"] = 1
+        web_worker.save_job_record(self.state_dir, job)
+        bridge_server.atomic_write_json(
+            bridge_server.batch_file_path(self.state_dir, "batch_r3_status"),
+            {
+                "batch_id": "batch_r3_status",
+                "notification_version": 2,
+                "delivery_unknown": True,
+                "last_error": "orca_notify_timeout",
+                "sent_at": None,
+            },
+        )
+        summary = web_worker._summarize_job(
+            web_worker.load_job_record(self.state_dir, "job_r3_batch_member"),
+            self.state_dir,
+        )
+        self.assertTrue(summary["notify"]["configured"])
+        self.assertTrue(summary["notify"]["delivery_unknown"])
+        self.assertEqual(summary["notify"]["last_error"], "orca_notify_timeout")
+        self.assertEqual(summary["notify"]["batch_id"], "batch_r3_status")
 
 
 if __name__ == "__main__":

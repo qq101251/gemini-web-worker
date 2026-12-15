@@ -35,6 +35,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Mapping
 from urllib.parse import urlparse
 
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+import orca_notifications  # noqa: E402
+
 if os.name == "nt":
     import msvcrt
 else:
@@ -68,8 +74,8 @@ SAFE_ORCA_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$")
 SAFE_SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SKILL_URI_PREFIX = "skill://"
 MAX_SKILL_DESCRIPTION_CHARS = 260
-ORCA_NOTIFY_TIMEOUT_SEC = 15
-ORCA_NOTIFY_TERMINAL_STATUSES = frozenset({"done", "failed", "timeout"})
+ORCA_NOTIFY_TIMEOUT_SEC = orca_notifications.ORCA_NOTIFY_TIMEOUT_SEC
+ORCA_NOTIFY_TERMINAL_STATUSES = orca_notifications.ORCA_NOTIFY_TERMINAL_STATUSES
 ORCA_NOTIFY_FOOTER = (
     "[web-worker 自动交卷通知 · 非跨岗对话，无需 orchestration reply，请直接读取上述输出目录验收下一步]"
 )
@@ -743,30 +749,15 @@ def batch_lock(
 def _resolve_orca_notify_executable(
     saved_cli: Any = None, *, allow_unresolved: bool = False
 ) -> str | None:
-    """Resolve Orca CLI executable: saved orca_cli -> ORCA_CLI_COMMAND -> PATH orca."""
-    candidates: list[str] = []
-    if isinstance(saved_cli, str) and saved_cli.strip():
-        candidates.append(saved_cli.strip())
-    env_cmd = os.environ.get("ORCA_CLI_COMMAND", "").strip()
-    if env_cmd:
-        candidates.append(env_cmd)
-    for cand in candidates:
-        found = shutil.which(cand)
-        if found:
-            return found
-        if os.path.isfile(cand):
-            return cand
-        if allow_unresolved:
-            return cand
-    which_orca = shutil.which("orca")
-    if which_orca:
-        return which_orca
-    return None
+    """Resolve Orca CLI executable via the shared notification adapter."""
+    return orca_notifications.resolve_orca_executable(
+        saved_cli, allow_unresolved=allow_unresolved
+    )
 
 
 def _build_orca_notify_env() -> dict[str, str]:
     """Copy os.environ and strip all ORCA_* variables (case-insensitive)."""
-    return {k: v for k, v in os.environ.items() if not k.upper().startswith("ORCA_")}
+    return orca_notifications.build_notify_env()
 
 
 def _format_single_job_notify_message(
@@ -868,6 +859,8 @@ def _record_notify_error(
     job_id: str | None = None,
     batch_id: str | None = None,
     error_msg: str,
+    retry_count: int | None = None,
+    next_attempt_at: float | None = None,
 ) -> None:
     """Best-effort persist non-sensitive notify_error onto job or batch manifest."""
     try:
@@ -878,6 +871,11 @@ def _record_notify_error(
                     brec = json.loads(bpath.read_text(encoding="utf-8"))
                     if isinstance(brec, dict):
                         brec["error"] = error_msg
+                        brec["last_error"] = error_msg
+                        if retry_count is not None:
+                            brec["retry_count"] = int(retry_count)
+                        if next_attempt_at is not None:
+                            brec["next_attempt_at"] = float(next_attempt_at)
                         atomic_write_json(bpath, brec)
         elif job_id:
             with job_lock(state_dir, job_id, timeout_sec=5.0):
@@ -888,9 +886,352 @@ def _record_notify_error(
                         no = jrec.get("notify_orca")
                         if isinstance(no, dict):
                             no["error"] = error_msg
+                            no["last_error"] = error_msg
+                            if retry_count is not None:
+                                no["retry_count"] = int(retry_count)
+                            if next_attempt_at is not None:
+                                no["next_attempt_at"] = float(next_attempt_at)
                             jrec["notify_orca"] = no
                         jrec["notify_error"] = error_msg
                         atomic_write_json(jpath, jrec)
+    except Exception:
+        pass
+
+
+def _record_pending_enqueue(
+    state_dir: Path | str,
+    *,
+    job_id: str | None = None,
+    batch_id: str | None = None,
+    error_msg: str,
+) -> None:
+    """Persist a recoverable pending-enqueue marker when the outbox write itself failed."""
+    try:
+        if batch_id:
+            with batch_lock(state_dir, batch_id, timeout_sec=5.0):
+                bpath = batch_file_path(state_dir, batch_id)
+                if bpath.is_file():
+                    brec = json.loads(bpath.read_text(encoding="utf-8"))
+                    if isinstance(brec, dict):
+                        brec["notification_version"] = 2
+                        brec["notify_pending_enqueue"] = True
+                        brec["notify_pending_error"] = error_msg
+                        atomic_write_json(bpath, brec)
+            _write_pending_enqueue_marker(state_dir, job_id=batch_id, kind="batch")
+        elif job_id:
+            with job_lock(state_dir, job_id, timeout_sec=5.0):
+                jpath = job_file_path(state_dir, job_id)
+                if jpath.is_file():
+                    jrec = json.loads(jpath.read_text(encoding="utf-8"))
+                    if isinstance(jrec, dict):
+                        no = jrec.get("notify_orca")
+                        if isinstance(no, dict):
+                            no["notification_version"] = 2
+                            no["pending_enqueue"] = True
+                            no["pending_enqueue_error"] = error_msg
+                            jrec["notify_orca"] = no
+                        jrec["notify_pending_enqueue"] = True
+                        jrec["notify_pending_error"] = error_msg
+                        atomic_write_json(jpath, jrec)
+            _write_pending_enqueue_marker(state_dir, job_id=job_id, kind="single")
+    except Exception:
+        pass
+
+
+def _pending_enqueue_dir(state_dir: Path | str) -> Path:
+    return Path(state_dir) / "notifications" / "pending_enqueue"
+
+
+def _pending_enqueue_marker_path(
+    state_dir: Path | str, job_id: str, kind: str
+) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", f"{kind}_{job_id}")
+    return _pending_enqueue_dir(state_dir) / f"{safe}.json"
+
+
+def _write_pending_enqueue_marker(
+    state_dir: Path | str, *, job_id: str, kind: str
+) -> None:
+    try:
+        path = _pending_enqueue_marker_path(state_dir, job_id, kind)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(
+            path,
+            {
+                "job_id": job_id,
+                "kind": kind,
+                "created_at": round(time.time(), 3),
+            },
+        )
+    except Exception:
+        pass
+
+
+def _clear_pending_enqueue_marker(
+    state_dir: Path | str, *, job_id: str, kind: str
+) -> None:
+    try:
+        _pending_enqueue_marker_path(state_dir, job_id, kind).unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def recover_pending_orca_enqueues(
+    state_dir: Path | str,
+    *,
+    runner: Callable[..., Any] | None = None,
+    secret_path: str | None = None,
+    now_fn: Callable[[], float] = time.time,
+) -> dict[str, Any]:
+    """Re-enqueue v2 notifications whose first outbox write never landed.
+
+    The job/batch record is the source of truth: the notifications directory may itself be
+    the thing that was unwritable, so no second marker file is required. Records without
+    ``notification_version == 2`` are historical and are never replayed.
+    """
+    scanned = recovered = failed = skipped = 0
+
+    def _recover(job_id: str, kind: str) -> None:
+        nonlocal recovered, failed, skipped
+        try:
+            res = notify_orca_job_terminal(
+                state_dir,
+                job_id,
+                async_dispatch=False,
+                runner=runner,
+                secret_path=secret_path,
+                now_fn=now_fn,
+            )
+        except Exception:
+            failed += 1
+            return
+        reason = res.get("reason")
+        if res.get("notified") is True or reason == "already_sent":
+            recovered += 1
+            if kind == "batch":
+                _clear_pending_enqueue(state_dir, batch_id=job_id)
+            else:
+                _clear_pending_enqueue(state_dir, job_id=job_id)
+        elif reason in ("batch_incomplete", "not_configured", "not_terminal"):
+            skipped += 1
+        else:
+            failed += 1
+
+    jobs_dir = jobs_dir_path(state_dir)
+    if jobs_dir.is_dir():
+        for path in sorted(jobs_dir.glob("*.json")):
+            try:
+                rec = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            if not isinstance(rec, dict) or not rec.get("notify_pending_enqueue"):
+                continue
+            no = rec.get("notify_orca")
+            if not isinstance(no, dict) or no.get("notification_version") != 2:
+                continue
+            scanned += 1
+            _recover(str(rec.get("job_id") or path.stem), "single")
+
+    batches_dir = Path(state_dir) / "batches"
+    if batches_dir.is_dir():
+        for path in sorted(batches_dir.glob("*.json")):
+            try:
+                brec = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            if (
+                not isinstance(brec, dict)
+                or not brec.get("notify_pending_enqueue")
+                or brec.get("notification_version") != 2
+            ):
+                continue
+            raw_ids = brec.get("job_ids")
+            if not isinstance(raw_ids, list) or not raw_ids:
+                skipped += 1
+                continue
+            scanned += 1
+            _recover(str(raw_ids[0]), "batch")
+
+    return {
+        "scanned": scanned,
+        "recovered": recovered,
+        "failed": failed,
+        "skipped": skipped,
+    }
+
+
+def _clear_pending_enqueue(
+    state_dir: Path | str, *, job_id: str | None = None, batch_id: str | None = None
+) -> None:
+    try:
+        if batch_id:
+            with batch_lock(state_dir, batch_id, timeout_sec=5.0):
+                bpath = batch_file_path(state_dir, batch_id)
+                if bpath.is_file():
+                    brec = json.loads(bpath.read_text(encoding="utf-8"))
+                    if isinstance(brec, dict) and brec.pop("notify_pending_enqueue", None) is not None:
+                        brec.pop("notify_pending_error", None)
+                        atomic_write_json(bpath, brec)
+            _clear_pending_enqueue_marker(state_dir, job_id=batch_id, kind="batch")
+        elif job_id:
+            with job_lock(state_dir, job_id, timeout_sec=5.0):
+                jpath = job_file_path(state_dir, job_id)
+                if jpath.is_file():
+                    jrec = json.loads(jpath.read_text(encoding="utf-8"))
+                    if isinstance(jrec, dict):
+                        changed = jrec.pop("notify_pending_enqueue", None) is not None
+                        jrec.pop("notify_pending_error", None)
+                        no = jrec.get("notify_orca")
+                        if isinstance(no, dict) and no.pop("pending_enqueue", None) is not None:
+                            no.pop("pending_enqueue_error", None)
+                            jrec["notify_orca"] = no
+                            changed = True
+                        if changed:
+                            atomic_write_json(jpath, jrec)
+            _clear_pending_enqueue_marker(state_dir, job_id=job_id, kind="single")
+    except Exception:
+        pass
+
+
+def _mirror_orca_notification_result(
+    state_dir: Path | str,
+    event: Mapping[str, Any],
+    result: Mapping[str, Any],
+    *,
+    current_event_key_fn: Callable[[Mapping[str, Any]], str | None] | None = None,
+) -> None:
+    """Best-effort mirror outbox delivery state onto legacy job/batch fields."""
+    try:
+        kind = str(event.get("kind") or "")
+        success = result.get("notified") is True and bool(event.get("sent_at"))
+        err_text = str(result.get("notify_error") or result.get("last_error") or "")[:300]
+        event_key = str(event.get("event_key") or "")
+        if event.get("superseded"):
+            # Older timeout event must not overwrite a newer done event's receipt.
+            return
+        current_key: str | None = None
+        if current_event_key_fn is not None:
+            try:
+                current_key = current_event_key_fn(event)
+            except Exception:
+                current_key = None
+        if kind == "batch":
+            batch_id = str(event.get("batch_id") or "")
+            if not batch_id:
+                return
+            with batch_lock(state_dir, batch_id, timeout_sec=5.0):
+                bpath = batch_file_path(state_dir, batch_id)
+                if not bpath.is_file():
+                    return
+                brec = json.loads(bpath.read_text(encoding="utf-8"))
+                if not isinstance(brec, dict):
+                    return
+                brec["notification_version"] = 2
+                if success:
+                    new_sent = event.get("sent_at")
+                    old_sent = brec.get("sent_at")
+                    old_key = str(brec.get("last_sent_event_key") or "")
+                    if (
+                        old_key
+                        and event_key
+                        and old_key != event_key
+                        and event_key != current_key
+                    ):
+                        # Causal monotonicity: an older event must never overwrite a newer receipt,
+                        # even if its local finish timestamp happens to be later.
+                        brec["sent_stale_event_keys"] = sorted(
+                            set(list(brec.get("sent_stale_event_keys") or []) + [event_key])
+                        )[-20:]
+                        atomic_write_json(bpath, brec)
+                        return
+                    if not old_sent or (
+                        isinstance(new_sent, (int, float))
+                        and float(new_sent) >= float(old_sent or 0.0)
+                    ):
+                        brec["sent_at"] = new_sent
+                        brec["message_id"] = event.get("message_id")
+                        brec["receipt"] = event.get("receipt")
+                        brec["last_event_key"] = event.get("event_key")
+                        brec["last_sent_event_key"] = event.get("event_key")
+                    brec.pop("notify_pending_enqueue", None)
+                    brec.pop("notify_pending_error", None)
+                    brec["error"] = None
+                    brec["last_error"] = None
+                    brec["next_attempt_at"] = None
+                else:
+                    brec["error"] = err_text
+                    brec["last_error"] = err_text
+                    if result.get("delivery_unknown"):
+                        brec["delivery_unknown"] = True
+                    if result.get("retry_count") is not None:
+                        brec["retry_count"] = int(result.get("retry_count") or 0)
+                    if result.get("next_attempt_at") is not None:
+                        brec["next_attempt_at"] = result.get("next_attempt_at")
+                atomic_write_json(bpath, brec)
+            return
+
+        if kind == "single":
+            job_id = str(event.get("job_id") or "")
+            if not job_id:
+                return
+            with job_lock(state_dir, job_id, timeout_sec=5.0):
+                jpath = job_file_path(state_dir, job_id)
+                if not jpath.is_file():
+                    return
+                jrec = json.loads(jpath.read_text(encoding="utf-8"))
+                if not isinstance(jrec, dict):
+                    return
+                no = jrec.get("notify_orca")
+                if not isinstance(no, dict):
+                    return
+                no["notification_version"] = 2
+                if success:
+                    new_sent = event.get("sent_at")
+                    old_sent = no.get("sent_at")
+                    old_key = str(no.get("last_sent_event_key") or "")
+                    if (
+                        old_key
+                        and event_key
+                        and old_key != event_key
+                        and event_key != current_key
+                    ):
+                        # A different event already won: record this one as stale, never overwrite.
+                        no["sent_stale_event_keys"] = sorted(
+                            set(list(no.get("sent_stale_event_keys") or []) + [event_key])
+                        )[-20:]
+                        jrec["notify_orca"] = no
+                        atomic_write_json(jpath, jrec)
+                        return
+                    if not old_sent or (
+                        isinstance(new_sent, (int, float))
+                        and float(new_sent) >= float(old_sent or 0.0)
+                    ):
+                        no["sent_at"] = new_sent
+                        no["message_id"] = event.get("message_id")
+                        no["receipt"] = event.get("receipt")
+                        no["last_event_key"] = event.get("event_key")
+                        no["last_sent_event_key"] = event.get("event_key")
+                    no.pop("pending_enqueue", None)
+                    no.pop("pending_enqueue_error", None)
+                    jrec.pop("notify_pending_enqueue", None)
+                    jrec.pop("notify_pending_error", None)
+                    no["error"] = None
+                    no["last_error"] = None
+                    no["next_attempt_at"] = None
+                    jrec["notify_orca"] = no
+                    jrec.pop("notify_error", None)
+                else:
+                    no["error"] = err_text
+                    no["last_error"] = err_text
+                    if result.get("delivery_unknown"):
+                        no["delivery_unknown"] = True
+                    if result.get("retry_count") is not None:
+                        no["retry_count"] = int(result.get("retry_count") or 0)
+                    if result.get("next_attempt_at") is not None:
+                        no["next_attempt_at"] = result.get("next_attempt_at")
+                    jrec["notify_orca"] = no
+                    jrec["notify_error"] = err_text
+                atomic_write_json(jpath, jrec)
     except Exception:
         pass
 
@@ -907,66 +1248,99 @@ def _execute_orca_notify_command(
     batch_id: str | None = None,
     runner: Callable[..., Any] | None = None,
     secret_path: str = "",
+    payload: Mapping[str, Any] | None = None,
+    bot: str | None = None,
+    item: Any = None,
 ) -> dict[str, Any]:
-    cmd = [
+    redact_fn = lambda text: redact_output_secrets(text, secret_path=secret_path)
+    payload_data = (
+        dict(payload)
+        if isinstance(payload, Mapping)
+        else {"job_id": job_id, "batch_id": batch_id}
+    )
+    res = orca_notifications.execute_notify_command(
         orca_exe,
-        "orchestration",
-        "send",
-        "--to",
-        f"orca_session_id:{session_id}",
-        "--from",
-        f"orca:gemini-web-worker:{sender_tag}",
-        "--type",
-        "handoff",
-        "--subject",
-        subject,
-        "--body",
-        body,
-        "--json",
-    ]
-    notify_env = _build_orca_notify_env()
-    try:
-        if runner is not None:
-            proc = runner(cmd, env=notify_env, timeout=ORCA_NOTIFY_TIMEOUT_SEC)
-        else:
-            kwargs: dict[str, Any] = {
-                "capture_output": True,
-                "text": True,
-                "encoding": "utf-8",
-                "errors": "replace",
-                "timeout": ORCA_NOTIFY_TIMEOUT_SEC,
-                "env": notify_env,
-            }
-            if os.name == "nt":
-                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            proc = subprocess.run(cmd, **kwargs)
+        sender_tag=sender_tag,
+        subject=subject,
+        body=body,
+        payload=payload_data,
+        target={"session_id": session_id, "bot": bot, "item": item},
+        runner=runner,
+        redact_fn=redact_fn,
+    )
+    if not res.get("notified"):
+        _record_notify_error(
+            state_dir,
+            job_id=job_id,
+            batch_id=batch_id,
+            error_msg=str(res.get("notify_error") or res.get("reason") or "send_failed"),
+        )
+    else:
+        res.setdefault("session_id", session_id)
+        res["sender"] = sender_tag
+    return res
 
-        if isinstance(proc, dict):
-            if proc.get("ok", True) is False:
-                err = redact_output_secrets(
-                    str(proc.get("error") or proc), secret_path=secret_path
-                )[:300]
-                _record_notify_error(state_dir, job_id=job_id, batch_id=batch_id, error_msg=err)
-                return {"notified": False, "reason": "send_failed", "notify_error": err}
-            return {"notified": True, "session_id": session_id, "sender": sender_tag}
 
-        rc = getattr(proc, "returncode", 0)
-        if rc != 0:
-            raw_out = f"{getattr(proc, 'stderr', '') or ''} {getattr(proc, 'stdout', '') or ''}".strip()
-            err = redact_output_secrets(
-                f"orca orchestration send exited rc={rc}: {raw_out}", secret_path=secret_path
-            )[:300]
-            _record_notify_error(state_dir, job_id=job_id, batch_id=batch_id, error_msg=err)
-            return {"notified": False, "reason": "send_failed", "notify_error": err}
-        return {"notified": True, "session_id": session_id, "sender": sender_tag}
-    except FileNotFoundError:
-        err = "orca_cli_not_found"
-        _record_notify_error(state_dir, job_id=job_id, batch_id=batch_id, error_msg=err)
-        return {"notified": False, "reason": "orca_cli_not_found", "notify_error": err}
-    except Exception as exc:
-        err = redact_output_secrets(str(exc), secret_path=secret_path)[:300]
-        _record_notify_error(state_dir, job_id=job_id, batch_id=batch_id, error_msg=err)
-        return {"notified": False, "reason": "send_error", "notify_error": err}
+def _make_current_event_key_fn(
+    state_dir: Path | str,
+) -> Callable[[Mapping[str, Any]], str | None]:
+    """Build a resolver that reports the event_key a job/batch currently implies.
+
+    Used to supersede stale (e.g. old timeout) events once a newer terminal event exists.
+    Never raises: unknown/partial state returns None so delivery proceeds as before.
+    """
+
+    def _resolve(event: Mapping[str, Any]) -> str | None:
+        try:
+            kind = str(event.get("kind") or "")
+            if kind == "single":
+                job_id = str(event.get("job_id") or "")
+                if not job_id:
+                    return None
+                jpath = job_file_path(state_dir, job_id)
+                if not jpath.is_file():
+                    return None
+                jrec = json.loads(jpath.read_text(encoding="utf-8"))
+                if not isinstance(jrec, dict):
+                    return None
+                st = str(jrec.get("status") or "").strip().lower()
+                if st not in ORCA_NOTIFY_TERMINAL_STATUSES:
+                    return None
+                attempt = int(jrec.get("active_attempt", jrec.get("attempt", 0)) or 0)
+                return orca_notifications.single_event_key(job_id, attempt, st)
+            if kind == "batch":
+                batch_id = str(event.get("batch_id") or "")
+                if not batch_id:
+                    return None
+                bpath = batch_file_path(state_dir, batch_id)
+                if not bpath.is_file():
+                    return None
+                brec = json.loads(bpath.read_text(encoding="utf-8"))
+                if not isinstance(brec, dict):
+                    return None
+                raw_ids = brec.get("job_ids")
+                if not isinstance(raw_ids, list) or not raw_ids:
+                    return None
+                records: list[dict[str, Any]] = []
+                for item_jid in raw_ids:
+                    ipath = job_file_path(state_dir, str(item_jid))
+                    if not ipath.is_file():
+                        return None
+                    irec = json.loads(ipath.read_text(encoding="utf-8"))
+                    if not isinstance(irec, dict):
+                        return None
+                    if str(irec.get("status") or "").lower() not in ORCA_NOTIFY_TERMINAL_STATUSES:
+                        return None
+                    records.append(irec)
+                raw_pf = brec.get("prep_failed")
+                if isinstance(raw_pf, list):
+                    records.extend(dict(r) for r in raw_pf if isinstance(r, dict))
+                return orca_notifications.batch_event_key(batch_id, records)
+        except Exception:
+            return None
+        return None
+
+    return _resolve
 
 
 def notify_orca_job_terminal(
@@ -976,6 +1350,7 @@ def notify_orca_job_terminal(
     async_dispatch: bool = False,
     runner: Callable[..., Any] | None = None,
     secret_path: str | None = None,
+    now_fn: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
     """SSOT terminal notification helper shared by bridge_server and web_worker.
 
@@ -983,6 +1358,18 @@ def notify_orca_job_terminal(
     is configured. Never raises exceptions to callers.
     """
     sec = str(secret_path or "")
+
+    def _redact(text: str) -> str:
+        return redact_output_secrets(text, secret_path=sec)
+
+    def _on_result(event: dict[str, Any], result: dict[str, Any]) -> None:
+        _mirror_orca_notification_result(
+            state_dir,
+            event,
+            result,
+            current_event_key_fn=_make_current_event_key_fn(state_dir),
+        )
+
     try:
         jpath = job_file_path(state_dir, job_id)
         if not jpath.is_file():
@@ -994,9 +1381,7 @@ def notify_orca_job_terminal(
         raw_batch_id = job_data.get("notify_batch_id")
         notify_orca = job_data.get("notify_orca")
         has_batch = isinstance(raw_batch_id, str) and bool(raw_batch_id.strip())
-        has_single = isinstance(notify_orca, dict) and bool(
-            str(notify_orca.get("session_id") or "").strip()
-        )
+        has_single = orca_notifications.has_notify_target(notify_orca)
         if not has_batch and not has_single:
             return {"notified": False, "reason": "not_configured"}
 
@@ -1004,8 +1389,6 @@ def notify_orca_job_terminal(
             bid = validate_batch_id(str(raw_batch_id))
             batch_records: list[dict[str, Any]] = []
             prep_failed_records: list[dict[str, Any]] = []
-            session_id = ""
-            orca_exe: str | None = None
             with batch_lock(state_dir, bid):
                 bpath = batch_file_path(state_dir, bid)
                 if not bpath.is_file():
@@ -1013,7 +1396,7 @@ def notify_orca_job_terminal(
                 brec = json.loads(bpath.read_text(encoding="utf-8"))
                 if not isinstance(brec, dict):
                     return {"notified": False, "reason": "invalid_batch_record", "batch_id": bid}
-                if brec.get("sent_at"):
+                if orca_notifications.is_legacy_sent(brec):
                     return {"notified": False, "reason": "already_sent", "batch_id": bid}
 
                 raw_ids = brec.get("job_ids")
@@ -1053,68 +1436,74 @@ def notify_orca_job_terminal(
                         "pending_count": pending_count,
                     }
 
-                session_id = normalize_orca_session_id(brec.get("session_id"))
-                orca_exe = _resolve_orca_notify_executable(
-                    brec.get("orca_cli"), allow_unresolved=(runner is not None)
-                )
-                if not orca_exe:
-                    brec["error"] = "orca_cli_not_found"
-                    atomic_write_json(bpath, brec)
-                    return {
-                        "notified": False,
-                        "reason": "orca_cli_not_found",
-                        "batch_id": bid,
-                    }
-
-                brec["sent_at"] = round(time.time(), 3)
-                brec["error"] = None
                 raw_pf = brec.get("prep_failed")
                 if isinstance(raw_pf, list):
                     prep_failed_records = [dict(r) for r in raw_pf if isinstance(r, dict)]
-                atomic_write_json(bpath, brec)
+                target = orca_notifications.parse_target(
+                    brec, session_normalizer=normalize_orca_session_id
+                )
+                terminal_records = batch_records + prep_failed_records
+                event_key = orca_notifications.batch_event_key(bid, terminal_records)
 
             subject, body = _format_batch_notify_message(
                 bid, batch_records, prep_failed=prep_failed_records, secret_path=sec
             )
-            if async_dispatch:
-                t = threading.Thread(
-                    target=_execute_orca_notify_command,
-                    args=(orca_exe, session_id, bid, subject, body),
-                    kwargs={
-                        "state_dir": state_dir,
-                        "batch_id": bid,
-                        "runner": runner,
-                        "secret_path": sec,
-                    },
-                    daemon=True,
-                )
-                t.start()
-                return {
-                    "notified": True,
-                    "async": True,
-                    "mode": "batch",
-                    "batch_id": bid,
-                    "session_id": session_id,
-                }
-            res = _execute_orca_notify_command(
-                orca_exe,
-                session_id,
+            item = target.get("item") if target.get("item") is not None else None
+            payload = orca_notifications.build_batch_payload(
                 bid,
-                subject,
-                body,
-                state_dir=state_dir,
-                batch_id=bid,
-                runner=runner,
-                secret_path=sec,
+                batch_records,
+                prep_failed=prep_failed_records,
+                item=item,
+                redact_fn=_redact,
             )
+            created_at = round(float(now_fn()), 3)
+            event_data = orca_notifications.create_event_data(
+                event_key,
+                kind="batch",
+                target=target,
+                sender_tag=bid,
+                subject=subject,
+                body=body,
+                payload=payload,
+                status=str(payload.get("status") or "done"),
+                attempt=int(payload.get("attempt") or 0),
+                batch_id=bid,
+                output_dir=str(payload.get("output_dir") or ""),
+                created_at=created_at,
+            )
+            resolved_exe = orca_notifications.resolve_orca_executable(
+                target.get("orca_cli"), allow_unresolved=(runner is not None)
+            )
+            res = orca_notifications.submit_event(
+                state_dir,
+                event_key,
+                event_data,
+                runner=runner,
+                redact_fn=_redact,
+                async_dispatch=async_dispatch,
+                now_fn=now_fn,
+                on_result=_on_result,
+                resolved_exe=resolved_exe,
+                respect_backoff=False,
+                current_event_key_fn=_make_current_event_key_fn(state_dir),
+            )
+            if res.get("reason") in ("error", "lock_busy", "invalid_event") and res.get(
+                "notified"
+            ) is not True:
+                _record_pending_enqueue(
+                    state_dir,
+                    batch_id=bid,
+                    error_msg=str(res.get("notify_error") or res.get("reason"))[:300],
+                )
+            else:
+                _clear_pending_enqueue(state_dir, batch_id=bid)
             res.setdefault("mode", "batch")
             res.setdefault("batch_id", bid)
+            if target.get("session_id"):
+                res.setdefault("session_id", target["session_id"])
             return res
 
         # Single-job notification mode
-        job_snapshot: dict[str, Any] = {}
-        session_id = ""
-        orca_exe = None
         with job_lock(state_dir, job_id):
             fresh_path = job_file_path(state_dir, job_id)
             if not fresh_path.is_file():
@@ -1126,66 +1515,69 @@ def notify_orca_job_terminal(
             if st not in ORCA_NOTIFY_TERMINAL_STATUSES:
                 return {"notified": False, "reason": "not_terminal", "status": st}
             no = fresh.get("notify_orca")
-            if not isinstance(no, dict) or not str(no.get("session_id") or "").strip():
+            if not orca_notifications.has_notify_target(no):
                 return {"notified": False, "reason": "not_configured"}
-            if no.get("sent_at"):
+            if orca_notifications.is_legacy_sent(no):
                 return {"notified": False, "reason": "already_sent", "job_id": job_id}
-
-            session_id = normalize_orca_session_id(no.get("session_id"))
-            orca_exe = _resolve_orca_notify_executable(
-                no.get("orca_cli"), allow_unresolved=(runner is not None)
+            target = orca_notifications.parse_target(
+                no, session_normalizer=normalize_orca_session_id
             )
-            if not orca_exe:
-                no["error"] = "orca_cli_not_found"
-                fresh["notify_orca"] = no
-                fresh["notify_error"] = "orca_cli_not_found"
-                atomic_write_json(fresh_path, fresh)
-                return {"notified": False, "reason": "orca_cli_not_found", "job_id": job_id}
+            attempt = int(fresh.get("active_attempt", fresh.get("attempt", 0)) or 0)
+            event_key = orca_notifications.single_event_key(job_id, attempt, st)
 
-            no["sent_at"] = round(time.time(), 3)
-            no["error"] = None
-            fresh["notify_orca"] = no
-            fresh.pop("notify_error", None)
-            atomic_write_json(fresh_path, fresh)
-            job_snapshot = dict(fresh)
-
-        subject, body = _format_single_job_notify_message(job_snapshot, secret_path=sec)
-        if async_dispatch:
-            t = threading.Thread(
-                target=_execute_orca_notify_command,
-                args=(orca_exe, session_id, job_id, subject, body),
-                kwargs={
-                    "state_dir": state_dir,
-                    "job_id": job_id,
-                    "runner": runner,
-                    "secret_path": sec,
-                },
-                daemon=True,
-            )
-            t.start()
-            return {
-                "notified": True,
-                "async": True,
-                "mode": "single",
-                "job_id": job_id,
-                "session_id": session_id,
-            }
-        res = _execute_orca_notify_command(
-            orca_exe,
-            session_id,
-            job_id,
-            subject,
-            body,
-            state_dir=state_dir,
-            job_id=job_id,
-            runner=runner,
-            secret_path=sec,
+        subject, body = _format_single_job_notify_message(fresh, secret_path=sec)
+        item = target.get("item") if target.get("item") is not None else None
+        payload = orca_notifications.build_single_payload(
+            fresh, item=item, redact_fn=_redact
         )
+        created_at = round(float(now_fn()), 3)
+        event_data = orca_notifications.create_event_data(
+            event_key,
+            kind="single",
+            target=target,
+            sender_tag=job_id,
+            subject=subject,
+            body=body,
+            payload=payload,
+            status=st,
+            attempt=attempt,
+            job_id=job_id,
+            output_dir=str(payload.get("output_dir") or ""),
+            created_at=created_at,
+        )
+        resolved_exe = orca_notifications.resolve_orca_executable(
+            target.get("orca_cli"), allow_unresolved=(runner is not None)
+        )
+        res = orca_notifications.submit_event(
+            state_dir,
+            event_key,
+            event_data,
+            runner=runner,
+            redact_fn=_redact,
+            async_dispatch=async_dispatch,
+            now_fn=now_fn,
+            on_result=_on_result,
+            resolved_exe=resolved_exe,
+            respect_backoff=False,
+            current_event_key_fn=_make_current_event_key_fn(state_dir),
+        )
+        if res.get("reason") in ("error", "lock_busy", "invalid_event") and res.get(
+            "notified"
+        ) is not True:
+            _record_pending_enqueue(
+                state_dir,
+                job_id=job_id,
+                error_msg=str(res.get("notify_error") or res.get("reason"))[:300],
+            )
+        else:
+            _clear_pending_enqueue(state_dir, job_id=job_id)
         res.setdefault("mode", "single")
         res.setdefault("job_id", job_id)
+        if target.get("session_id"):
+            res.setdefault("session_id", target["session_id"])
         return res
     except Exception as exc:
-        err = redact_output_secrets(str(exc), secret_path=sec)[:300]
+        err = _redact(str(exc))[:300]
         return {"notified": False, "reason": "error", "notify_error": err}
 
 def _get_file_write_lock(path: Path) -> threading.Lock:
