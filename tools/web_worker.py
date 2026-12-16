@@ -2632,9 +2632,19 @@ APPROVAL_CARD_DOM_EXPR = (
     " return tagAndReturn(btn, card, 'tool_permission', {tool: qNorm});"
     "})()"
 )
+_JS_IS_VISIBLE_HELPER = (
+    " const isVis = (el) => {"
+    "   if (!el) return false;"
+    "   const st = (typeof window !== 'undefined' && window.getComputedStyle) ? window.getComputedStyle(el) : null;"
+    "   if (st && (st.display === 'none' || st.visibility === 'hidden' || (st.opacity !== '' && st.opacity != null && Number(st.opacity) === 0))) return false;"
+    "   const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};"
+    "   return r.width > 0 && r.height > 0;"
+    " };"
+)
 LAST_ASSISTANT_TURN_DOM_EXPR = (
     "(() => {"
-    " const sels = ["
+    + _JS_IS_VISIBLE_HELPER
+    + " const sels = ["
     "   'model-response', '.model-response', '[data-message-author-role=\"model\"]',"
     "   '[data-message-author-role=\"assistant\"]', '.response-container', 'message-content'"
     " ];"
@@ -2648,8 +2658,8 @@ LAST_ASSISTANT_TURN_DOM_EXPR = (
     "   if (nodes.length > 0) {"
     "     const last = nodes[nodes.length - 1];"
     "     const busy = Boolean("
-    "       last.getAttribute('aria-busy') === 'true' ||"
-    "       last.querySelector('[aria-busy=\"true\"], [role=\"progressbar\"], mat-progress-bar, .response-streaming, .thinking-spinner')"
+    "       (isVis(last) && last.getAttribute('aria-busy') === 'true') ||"
+    "       [...last.querySelectorAll('[aria-busy=\"true\"], [role=\"progressbar\"], mat-progress-bar, .response-streaming, .thinking-spinner')].some(isVis)"
     "     );"
     "     return JSON.stringify({"
     "       found: true,"
@@ -2683,14 +2693,8 @@ PLATFORM_ERROR_DOM_EXPR = (
     "})()"
 )
 _DOM_GENERATING_CHECK_JS_BODY = (
-    " const isVis = (el) => {"
-    "   if (!el) return false;"
-    "   const st = (typeof window !== 'undefined' && window.getComputedStyle) ? window.getComputedStyle(el) : null;"
-    "   if (st && (st.display === 'none' || st.visibility === 'hidden' || (st.opacity !== '' && st.opacity != null && Number(st.opacity) === 0))) return false;"
-    "   const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};"
-    "   return r.width > 0 && r.height > 0;"
-    " };"
-    " const isSidebarNode = (node) => {"
+    _JS_IS_VISIBLE_HELPER
+    + " const isSidebarNode = (node) => {"
     "   if (!node) return false;"
     "   const tag = (node.tagName || '').toLowerCase();"
     "   if (tag === 'bard-sidenav' || tag === 'mat-sidenav' || tag === 'side-navigation' || tag === 'side-navigation-content' || tag === 'nav') return true;"
