@@ -5348,6 +5348,7 @@ class El {
     this.attrs = Object.assign({}, spec.attrs || {});
     this.disabled = Boolean(spec.disabled);
     this.rect = spec.rect || { width: 100, height: 32 };
+    this.style = Object.assign({ display: 'block', visibility: 'visible', opacity: '1' }, spec.style || {});
     this.parentElement = parent;
     this._ownText = spec.text || '';
     this.children = (spec.children || []).map(c => new El(c, this));
@@ -5444,7 +5445,7 @@ global.document = {
   querySelector: (s) => bodyEl.querySelector(s),
 };
 global.window = {
-  getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+  getComputedStyle: (el) => (el && el.style) ? el.style : { display: 'block', visibility: 'visible', opacity: '1' },
 };
 
 const result = eval(payload.expr);
@@ -5656,6 +5657,99 @@ process.stdout.write(JSON.stringify({ result }));
         self.assertEqual(r_multi["blocked"], 1)
         self.assertEqual(r_multi["actions"][0]["action"], "approval_blocked")
         self.assertEqual(clicks, [])
+
+    def test_last_assistant_turn_busy_ignores_hidden_and_zero_size_markers(self) -> None:
+        """Regression: hidden/zero-size progress markers must not make the last turn look busy."""
+        hidden_markers = [
+            {"tag": "mat-progress-bar", "rect": {"width": 0, "height": 0}},
+            {"tag": "div", "className": "thinking-spinner", "rect": {"width": 0, "height": 0}},
+            {
+                "tag": "div",
+                "attrs": {"aria-busy": "true"},
+                "style": {"display": "none"},
+            },
+            {
+                "tag": "div",
+                "className": "response-streaming",
+                "style": {"visibility": "hidden"},
+            },
+            {
+                "tag": "mat-progress-bar",
+                "style": {"opacity": "0"},
+            },
+            {
+                "tag": "div",
+                "attrs": {"role": "progressbar"},
+                "rect": {"width": 0, "height": 12},
+            },
+        ]
+        for idx, marker in enumerate(hidden_markers):
+            with self.subTest(hidden_marker=idx):
+                dom_hidden = {
+                    "bodyChildren": [
+                        {
+                            "tag": "model-response",
+                            "children": [
+                                {"tag": "div", "text": "上一轮已完成"},
+                                {"tag": "mat-progress-bar", "rect": {"width": 100, "height": 4}},
+                            ],
+                        },
+                        {
+                            "tag": "model-response",
+                            "children": [{"tag": "div", "text": "本轮最终答案"}, marker],
+                        },
+                    ]
+                }
+                turn = self._eval_js_in_node_dom(
+                    dom_hidden, web_worker.LAST_ASSISTANT_TURN_DOM_EXPR
+                )
+                self.assertTrue(turn["found"])
+                self.assertEqual(turn["turn_count"], 2)
+                self.assertEqual(turn["text"], "本轮最终答案")
+                self.assertFalse(turn["busy"], msg=(idx, turn))
+
+        visible_markers = [
+            {"tag": "mat-progress-bar", "rect": {"width": 100, "height": 4}},
+            {"tag": "div", "className": "thinking-spinner"},
+            {"tag": "div", "attrs": {"aria-busy": "true"}},
+            {"tag": "div", "className": "response-streaming"},
+            {"tag": "div", "attrs": {"role": "progressbar"}},
+        ]
+        for idx, marker in enumerate(visible_markers):
+            with self.subTest(visible_marker=idx):
+                dom_visible = {
+                    "bodyChildren": [
+                        {"tag": "model-response", "text": "上一轮已完成"},
+                        {
+                            "tag": "model-response",
+                            "children": [{"tag": "div", "text": "本轮生成中"}, marker],
+                        },
+                    ]
+                }
+                turn = self._eval_js_in_node_dom(
+                    dom_visible, web_worker.LAST_ASSISTANT_TURN_DOM_EXPR
+                )
+                self.assertTrue(turn["found"])
+                self.assertEqual(turn["turn_count"], 2)
+                self.assertEqual(turn["text"], "本轮生成中")
+                self.assertTrue(turn["busy"], msg=(idx, turn))
+
+        dom_last_attr_busy = {
+            "bodyChildren": [
+                {"tag": "model-response", "text": "上一轮已完成"},
+                {
+                    "tag": "model-response",
+                    "attrs": {"aria-busy": "true"},
+                    "text": "本轮生成中",
+                },
+            ]
+        }
+        turn_last_attr = self._eval_js_in_node_dom(
+            dom_last_attr_busy, web_worker.LAST_ASSISTANT_TURN_DOM_EXPR
+        )
+        self.assertTrue(turn_last_attr["busy"], msg=turn_last_attr)
+        self.assertEqual(turn_last_attr["turn_count"], 2)
+        self.assertEqual(turn_last_attr["text"], "本轮生成中")
 
     # --- R2 B2: Last-turn completion boundary + exact R2 counterexamples return noop & 0 sends ---
     def test_r2_b2_rescue_last_turn_state_blocks_pending_confirm_and_waiting_thinking(self) -> None:
@@ -20713,6 +20807,76 @@ class CardANudgeAndDeadlineReapTests(unittest.TestCase):
             self.assertEqual(disk_live["status"], "running", msg=case_name)
             self.assertEqual(disk_live["last_rescue_reason"], "still_generating", msg=case_name)
             self.assertEqual(notified_live, [], msg=case_name)
+
+    def test_hidden_busy_marker_in_last_turn_does_not_block_deadline_reap(self) -> None:
+        base_now = 52000.0
+        jid = "deadline_reap_hidden_last_turn_busy"
+        job = self._seed_job(
+            jid, base_now=base_now, idle_age=240.0, deadline_at=base_now - 200.0
+        )
+        dom_hidden_busy = {
+            "bodyChildren": [
+                {"tag": "model-response", "text": "上一轮已完成"},
+                {
+                    "tag": "model-response",
+                    "children": [
+                        {"tag": "div", "text": "本轮最终答案"},
+                        {"tag": "mat-progress-bar", "rect": {"width": 0, "height": 0}},
+                        {
+                            "tag": "div",
+                            "className": "thinking-spinner",
+                            "style": {"display": "none"},
+                        },
+                        {
+                            "tag": "div",
+                            "attrs": {"aria-busy": "true"},
+                            "style": {"opacity": "0"},
+                        },
+                    ],
+                },
+            ]
+        }
+        ui_actions: list[str] = []
+
+        def hidden_busy_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] in ("fill", "click"):
+                ui_actions.append(args[0])
+                return {"ok": True, "result": {}}
+            if args[0] == "tab" and args[1] == "create":
+                return {"ok": True, "result": {"browserPageId": "p_hidden_busy_reap"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {"ok": True, "text": 'textbox "为 Gemini 输入提示" [ref=e40]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": job["chat_url"]}}
+                return {"ok": True, "result": {"result": self._eval_dom(dom_hidden_busy, expr)}}
+            return {"ok": True, "result": {}}
+
+        notified: list[str] = []
+        with unittest.mock.patch.object(
+            web_worker,
+            "_notify_orca_terminal_safe",
+            side_effect=lambda _sd, jid_n, _c: notified.append(jid_n),
+        ):
+            result = web_worker.rescue_jobs(
+                self.cfg,
+                job_ids=[jid],
+                idle_sec=120.0,
+                deadline_reap_grace_sec=180.0,
+                runner=hidden_busy_runner,
+                sleep_fn=lambda _s: None,
+                now_fn=lambda: base_now,
+            )
+        self.assertEqual(result["actions"][0]["action"], "reaped_timeout", msg=result)
+        self.assertTrue(
+            result["actions"][0]["reason"].startswith("deadline_reaped_idle_"), msg=result
+        )
+        self.assertEqual(ui_actions, [])
+        self.assertEqual(web_worker.load_job_record(self.state_dir, jid)["status"], "timeout")
+        self.assertEqual(notified, [jid])
 
 
 class KeeperChromeGuardAndUncertainReapTests(unittest.TestCase):
