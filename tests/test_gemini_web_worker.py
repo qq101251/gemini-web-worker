@@ -21993,6 +21993,185 @@ class KeeperChromeGuardAndUncertainReapTests(unittest.TestCase):
         self.assertIsNone(mb_indep.proc)
         self.assertFalse(pid_file.exists())
 
+    def test_managed_cdp_probe_refreshes_after_wait_ready_false_and_throttles(self) -> None:
+        mgr = cdp_driver.ChromeAccountManager(self.cfg)
+        now_box = {"t": 1000.0}
+
+        class _ManagedProc:
+            pid = 73001
+
+            def poll(self) -> int | None:
+                return None
+
+        proc = _ManagedProc()
+        probe_state: dict[str, Any] = {"ok": False, "error": "startup not ready"}
+        probe_calls: list[tuple[int, float]] = []
+        launch_calls: list[tuple[int, dict[str, Any]]] = []
+
+        def _probe(acc: int) -> dict[str, Any]:
+            probe_calls.append((acc, now_box["t"]))
+            return dict(probe_state)
+
+        def _launch(acc: int, **kw: Any) -> dict[str, Any]:
+            launch_calls.append((acc, dict(kw)))
+            return {"ok": True, "proc": proc, "job_obj": None, "pid": proc.pid}
+
+        mb = service_keeper.ManagedAccountBrowser(
+            1,
+            mgr,
+            probe_fn=_probe,
+            listener_check_fn=lambda _a: ("none", None, "no_listener"),
+            now_fn=lambda: now_box["t"],
+            probe_refresh_interval_sec=10.0,
+        )
+
+        with patch.object(mgr, "launch_account", side_effect=_launch):
+            mb.tick()
+
+        self.assertEqual(len(launch_calls), 1)
+        self.assertFalse(launch_calls[0][1].get("wait_ready", True))
+        self.assertFalse(launch_calls[0][1].get("bind_job_object", True))
+        self.assertTrue(mb.is_managed_running())
+
+        initial = mb.status_dict(refresh_probe=True)
+        self.assertEqual(len(probe_calls), 1)
+        self.assertEqual(initial["mode"], "managed")
+        self.assertTrue(initial["running"])
+        self.assertFalse(initial["cdp_ok"])
+        self.assertEqual(initial["browser_version"], "")
+        self.assertEqual(initial["open_tabs"], 0)
+
+        probe_state.clear()
+        probe_state.update(
+            {
+                "ok": True,
+                "browser_version": "Chrome/158.0.8127.108",
+                "open_tabs": 1,
+            }
+        )
+        with patch.object(mgr, "push_account_to_bottom", return_value=1):
+            now_box["t"] += 9.0
+            mb.tick()
+            throttled = mb.status_dict(refresh_probe=True)
+            self.assertEqual(len(probe_calls), 1)
+            self.assertFalse(throttled["cdp_ok"])
+
+            now_box["t"] += 1.0
+            ready = mb.status_dict(refresh_probe=True)
+            self.assertEqual([t for _acc, t in probe_calls], [1000.0, 1010.0])
+            self.assertEqual(ready["mode"], "managed")
+            self.assertTrue(ready["cdp_ok"])
+            self.assertEqual(ready["browser_version"], "Chrome/158.0.8127.108")
+            self.assertEqual(ready["open_tabs"], 1)
+
+            mb.tick()
+            self.assertEqual(len(probe_calls), 2)
+
+    def test_managed_cdp_probe_reports_outage_and_recovery_without_lifecycle_actions(self) -> None:
+        mgr = cdp_driver.ChromeAccountManager(self.cfg)
+        now_box = {"t": 2000.0}
+
+        class _ManagedProc:
+            pid = 73002
+
+            def poll(self) -> int | None:
+                return None
+
+        proc = _ManagedProc()
+        probe_state: dict[str, Any] = {"ok": False, "error": "startup not ready"}
+        probe_calls: list[tuple[int, float]] = []
+        launch_calls: list[int] = []
+
+        def _probe(acc: int) -> dict[str, Any]:
+            probe_calls.append((acc, now_box["t"]))
+            return dict(probe_state)
+
+        def _launch(acc: int, **_kw: Any) -> dict[str, Any]:
+            launch_calls.append(acc)
+            return {"ok": True, "proc": proc, "job_obj": None, "pid": proc.pid}
+
+        mb = service_keeper.ManagedAccountBrowser(
+            1,
+            mgr,
+            probe_fn=_probe,
+            listener_check_fn=lambda _a: ("none", None, "no_listener"),
+            now_fn=lambda: now_box["t"],
+            probe_refresh_interval_sec=10.0,
+        )
+
+        with (
+            patch.object(mgr, "push_account_to_bottom", return_value=1),
+            patch.object(mgr, "launch_account", side_effect=_launch),
+            patch.object(
+                mgr,
+                "terminate_verified_managed_pid",
+                side_effect=AssertionError("managed CDP probe must not kill process"),
+            ),
+            patch.object(
+                mgr,
+                "stop_account",
+                side_effect=AssertionError("managed CDP probe must not stop process"),
+            ),
+            patch.object(
+                bridge_server,
+                "terminate_process_tree",
+                side_effect=AssertionError("managed CDP probe must not terminate process tree"),
+            ),
+        ):
+            mb.tick()
+            self.assertEqual(launch_calls, [1])
+
+            probe_state.clear()
+            probe_state.update(
+                {
+                    "ok": True,
+                    "browser_version": "Chrome/158.0.8127.108",
+                    "open_tabs": 1,
+                }
+            )
+            now_box["t"] += 10.0
+            mb.tick()
+            healthy = mb.status_dict(refresh_probe=True)
+            self.assertTrue(healthy["cdp_ok"])
+            self.assertEqual(healthy["browser_version"], "Chrome/158.0.8127.108")
+            self.assertEqual(healthy["open_tabs"], 1)
+
+            probe_state.clear()
+            probe_state.update({"ok": False, "error": "cdp endpoint unreachable"})
+            now_box["t"] += 10.0
+            mb.tick()
+            down = mb.status_dict(refresh_probe=True)
+            self.assertEqual(down["mode"], "managed")
+            self.assertTrue(down["running"])
+            self.assertTrue(down["managed"])
+            self.assertFalse(down["adopted"])
+            self.assertFalse(down["cdp_ok"])
+            self.assertEqual(down["browser_version"], "")
+            self.assertEqual(down["open_tabs"], 0)
+            self.assertEqual(down["pid"], proc.pid)
+            self.assertEqual(mb.consecutive_failures, 0)
+            self.assertEqual(mb._managed_busy_misses, 0)
+            self.assertIs(mb.proc, proc)
+
+            probe_state.clear()
+            probe_state.update(
+                {
+                    "ok": True,
+                    "browser_version": "Chrome/159.0.0.0",
+                    "open_tabs": 2,
+                }
+            )
+            now_box["t"] += 10.0
+            mb.tick()
+            recovered = mb.status_dict(refresh_probe=True)
+            self.assertEqual(recovered["mode"], "managed")
+            self.assertTrue(recovered["cdp_ok"])
+            self.assertEqual(recovered["browser_version"], "Chrome/159.0.0.0")
+            self.assertEqual(recovered["open_tabs"], 2)
+            self.assertEqual(launch_calls, [1])
+            self.assertEqual(len(probe_calls), 4)
+            self.assertIs(mb.proc, proc)
+
 
 class OrcaNotificationOutboxTests(unittest.TestCase):
     def setUp(self) -> None:
