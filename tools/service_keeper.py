@@ -54,6 +54,7 @@ DEFAULT_ADOPTED_PROBE_MISS_THRESHOLD = 3
 DEFAULT_MANAGED_WEDGED_THRESHOLD = 10
 DEFAULT_WS_REVERIFY_INTERVAL_SEC = 60.0
 DEFAULT_SPAWN_PORT_VERIFY_GRACE_SEC = 30.0
+DEFAULT_PROBE_REFRESH_INTERVAL_SEC = 10.0
 
 
 def compute_backoff(
@@ -327,6 +328,7 @@ class ManagedAccountBrowser:
         managed_wedged_threshold: int = DEFAULT_MANAGED_WEDGED_THRESHOLD,
         ws_reverify_interval_sec: float = DEFAULT_WS_REVERIFY_INTERVAL_SEC,
         spawn_port_verify_grace_sec: float = DEFAULT_SPAWN_PORT_VERIFY_GRACE_SEC,
+        probe_refresh_interval_sec: float = DEFAULT_PROBE_REFRESH_INTERVAL_SEC,
     ) -> None:
         self.account = int(account)
         self.name = f"chrome-acct-{self.account}"
@@ -345,6 +347,7 @@ class ManagedAccountBrowser:
         self.managed_wedged_threshold = max(1, int(managed_wedged_threshold))
         self.ws_reverify_interval_sec = max(0.0, float(ws_reverify_interval_sec))
         self.spawn_port_verify_grace_sec = max(0.0, float(spawn_port_verify_grace_sec))
+        self.probe_refresh_interval_sec = max(0.0, float(probe_refresh_interval_sec))
 
         self.proc: Any = None
         self._proc_creation_time: int | None = None
@@ -362,6 +365,7 @@ class ManagedAccountBrowser:
         self._adopted_ws_url: str | None = None
         self._last_ws_verified_at: float | None = None
         self._last_spawn_port_check_at: float = 0.0
+        self._last_probe_at: float | None = None
         self.last_probe: dict[str, Any] = {}
         self._zorder_pending: bool = False
 
@@ -409,7 +413,15 @@ class ManagedAccountBrowser:
         else:
             res = self.manager.probe_account(self.account, timeout=self.probe_timeout_sec)
         self.last_probe = dict(res) if isinstance(res, dict) else {"ok": False}
+        self._last_probe_at = self._now()
         return self.last_probe
+
+    def _probe_if_due(self, now: float) -> dict[str, Any] | None:
+        if self._last_probe_at is not None:
+            elapsed = now - self._last_probe_at
+            if 0.0 <= elapsed < self.probe_refresh_interval_sec:
+                return None
+        return self._probe()
 
     def _maybe_reap_duplicate_shell_proc(self, now: float) -> bool:
         """Clean up a self-spawned duplicate shell if another verified managed Chrome owns the port."""
@@ -584,6 +596,7 @@ class ManagedAccountBrowser:
                     pid = getattr(self.proc, "pid", None)
                     if self.manager.push_account_to_bottom(acc, pid=pid) > 0:
                         self._zorder_pending = False
+                self._probe_if_due(now)
                 return
             uptime = (now - self.started_at) if self.started_at else 0.0
             self.last_exit_code = int(rc)
@@ -924,7 +937,7 @@ class ManagedAccountBrowser:
         external = self.manager.is_external(acc)
         login_active = cdp_driver.is_login_active(self.manager.state_dir, acc)
         if refresh_probe:
-            self._probe()
+            self._probe_if_due(now)
         managed_running = self.is_managed_running()
         probe_ok = bool(self.last_probe.get("ok"))
         if external:
@@ -1309,9 +1322,7 @@ def run_keeper(
                 notification_snap = dict(notification_state)
                 browsers_snap = (
                     {
-                        str(bp.account): bp.status_dict(
-                            refresh_probe=(not bp.last_probe)
-                        )
+                        str(bp.account): bp.status_dict(refresh_probe=True)
                         for bp in browser_procs
                     }
                     if browser_driver == "cdp"
