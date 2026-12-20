@@ -1212,6 +1212,20 @@ def _find_model_option(text: str, want_label: str) -> str | None:
     return None
 
 
+def _raise_if_model_unlock_required(snap: str, want_label: str, job_id: str) -> None:
+    """Report the account's model unlock dialog without clicking its paid action."""
+    label = re.escape(want_label)
+    if re.search(
+        rf'''^\s*(?:-\s*)?dialog ["'](?:解锁\s*|Unlock\s+){label}["'](?:\s|$)''',
+        snap or "",
+        re.IGNORECASE | re.MULTILINE,
+    ):
+        raise RuntimeError(
+            f"[{job_id}] model_unavailable: {want_label} is blocked by the account's paid unlock dialog; "
+            "check model access for this account; no upgrade clicked; aborting before send"
+        )
+
+
 def _ensure_model_selected(
     runner: OrcaRunner,
     page_id: str,
@@ -1225,6 +1239,7 @@ def _ensure_model_selected(
 ) -> str:
     """Confirm target model (4 Neon / 4 Carbon) is active, polling until selector renders."""
     want_label = "Carbon" if str(model).lower() == "carbon" else "Neon"
+    _raise_if_model_unlock_required(snap, want_label, job_id)
     if _is_model_selected(snap, want_label):
         return snap
 
@@ -1241,6 +1256,7 @@ def _ensure_model_selected(
         for _ in range(max_polls):
             sleep_fn(eff_poll)
             snap = take_snapshot(runner, page_id)
+            _raise_if_model_unlock_required(snap, want_label, job_id)
             if _dismiss_known_popups(runner, page_id, snap, sleep_fn):
                 snap = take_snapshot(runner, page_id)
             if _is_model_selected(snap, want_label):
@@ -1276,6 +1292,7 @@ def _ensure_model_selected(
     snap_after = take_snapshot(runner, page_id)
     confirm_attempts = max(1, DEFAULT_MODEL_CONFIRM_ATTEMPTS)
     for attempt in range(confirm_attempts):
+        _raise_if_model_unlock_required(snap_after, want_label, job_id)
         if _is_model_selected(snap_after, want_label):
             return snap_after
         if _dismiss_known_popups(runner, page_id, snap_after, sleep_fn):
