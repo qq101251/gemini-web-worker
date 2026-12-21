@@ -1995,6 +1995,73 @@ class WebWorkerDispatchAndWatchdogTests(unittest.TestCase):
         self.assertEqual(drop_state["closed"], 1)
         self.assertEqual(web_worker.load_job_record(self.state_dir, "dom_presend_false")["status"], "failed")
 
+    def test_model_unlock_dialog_reports_account_block_without_filling_or_sending(self) -> None:
+        cfg = bridge_server.load_config(self.cfg_path)
+        job = web_worker.prepare_job_record(
+            {
+                "job_id": "model_unlock_block", "mode": "content",
+                "model": "neon", "task": "synthetic probe", "account": 1,
+            },
+            cfg,
+        )
+        calls: list[list[str]] = []
+        clicked_option = False
+        after_click = 0
+
+        def runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            nonlocal clicked_option, after_click
+            calls.append(args)
+            if args[:2] == ["tab", "create"]:
+                return {"result": {"browserPageId": "unlock_probe"}}
+            if args[0] == "eval":
+                return {"result": {"result": True}}
+            if args[0] == "snapshot":
+                # Captured live control names only; no account or conversation data.
+                snap = 'button "打开模式选择器，当前模式为“氦”" [ref=e3]\n'
+                if clicked_option:
+                    after_click += 1
+                    if after_click >= 2:
+                        snap += (
+                            'dialog "解锁Neon"\n'
+                            'heading "解锁Neon"\n'
+                            'StaticText "US$19.99/月"\n'
+                            'button "升级" [ref=e5]\n'
+                            'button "以后再说" [ref=e6]\n'
+                        )
+                else:
+                    snap += 'menuitemradio "更深入的分析 Neon" [ref=e4] [checked=false]'
+                return {"text": snap}
+            if args[0] == "click":
+                clicked_option = args[args.index("--element") + 1] == "@e4"
+            return {"ok": True}
+
+        with self.assertRaisesRegex(RuntimeError, r"model_unavailable: Neon.*paid unlock.*aborting before send"):
+            web_worker.fire_account_batch(1, [job], cfg, runner=runner, sleep_fn=lambda _s: None)
+        self.assertEqual([c[c.index("--element") + 1] for c in calls if c[0] == "click"], ["@e3", "@e4"])
+        self.assertFalse(any(c[0] == "fill" for c in calls))
+        self.assertEqual(sum(c[:2] == ["tab", "close"] for c in calls), 1)
+        rec = web_worker.load_job_record(self.state_dir, job["job_id"])
+        self.assertEqual(rec["status"], "failed")
+        self.assertIn("model_unavailable", rec["error"])
+
+    def test_model_unlock_detection_requires_target_named_dialog(self) -> None:
+        for snap in (
+            'dialog "解锁Neon"',
+            '- dialog "解锁 Neon" [ref=e1]',
+            'dialog "Unlock Neon"',
+        ):
+            with self.subTest(snap=snap), self.assertRaisesRegex(RuntimeError, "model_unavailable"):
+                web_worker._raise_if_model_unlock_required(snap, "Neon", "test")
+        for snap in (
+            'StaticText \'dialog "解锁Neon"\'',
+            'heading "解锁Neon"',
+            'dialog "解锁Carbon"',
+            'dialog "解锁NeonPro"',
+            'menuitemradio "更深入的分析 Neon" [checked=false]',
+        ):
+            with self.subTest(snap=snap):
+                web_worker._raise_if_model_unlock_required(snap, "Neon", "test")
+
     def test_delayed_model_selector_render_polls_and_switches_to_target(self) -> None:
         cfg = bridge_server.load_config(self.cfg_path)
         self.assertEqual(
