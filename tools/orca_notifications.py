@@ -722,6 +722,22 @@ def _is_target_missing(code: str | None, text: str) -> bool:
     return any(token in haystack for token in _TARGET_MISSING_HINTS)
 
 
+_PERMANENT_CLOSED_SESSION_HINTS = (
+    "has ended: its chat was closed",
+    "its chat was closed",
+)
+
+
+def _is_permanent_undeliverable_error(code: str | None, text: str) -> bool:
+    """True only when Orca explicitly rejects a closed/ended session and sent nothing."""
+    _ = code
+    haystack = (text or "").lower()
+    return (
+        "no message was sent" in haystack
+        and any(token in haystack for token in _PERMANENT_CLOSED_SESSION_HINTS)
+    )
+
+
 def _target_key(target: Mapping[str, Any]) -> str | None:
     """Stable identity of the delivery target a request id belongs to."""
     bot = target.get("bot")
@@ -975,6 +991,7 @@ def _load_event(path: Path) -> dict[str, Any] | None:
             }
     data.setdefault("delivery_unknown", False)
     data.setdefault("superseded", False)
+    data.setdefault("undeliverable", False)
     data.setdefault("state", "pending")
     if corrupt_fields:
         data["corrupt_fields"] = corrupt_fields
@@ -1019,6 +1036,13 @@ def _claim_delivery(
                     "reason": "superseded",
                     "event_key": event_key,
                     "superseded_by": event.get("superseded_by"),
+                }
+            if event.get("undeliverable") or event.get("state") == "undeliverable":
+                return event, None, {
+                    "notified": False,
+                    "reason": "undeliverable",
+                    "event_key": event_key,
+                    "last_error": event.get("last_error"),
                 }
             if event.get("state") == "corrupt":
                 event["lease_owner"] = None
@@ -1275,11 +1299,35 @@ def _finalize_delivery(
                     }
                 )
                 return event, res
-            retry_count = int(event.get("retry_count") or 0) + 1
-            event["retry_count"] = retry_count
-            event["last_error"] = str(
+            error_text = str(
                 cli_res.get("notify_error") or cli_res.get("reason") or "send_failed"
             )[:300]
+            if _is_permanent_undeliverable_error(
+                str(cli_res.get("error_code") or ""), error_text
+            ):
+                event["undeliverable"] = True
+                event["state"] = "undeliverable"
+                event["last_error"] = error_text
+                _bind_request(cli_res)
+                event["next_attempt_at"] = None
+                event["lease_owner"] = None
+                event["lease_expires_at"] = None
+                _atomic_write_json(path, event)
+                res = dict(cli_res)
+                res.update(
+                    {
+                        "event_key": event_key,
+                        "sent_at": None,
+                        "attempts": int(event.get("attempts") or 0),
+                        "retry_count": int(event.get("retry_count") or 0),
+                        "undeliverable": True,
+                        "last_error": event["last_error"],
+                    }
+                )
+                return event, res
+            retry_count = int(event.get("retry_count") or 0) + 1
+            event["retry_count"] = retry_count
+            event["last_error"] = error_text
             _bind_request(cli_res)
             event["next_attempt_at"] = round(finished + _retry_backoff(retry_count), 3)
             event["lease_owner"] = None
@@ -1649,7 +1697,7 @@ def flush_pending_orca_notifications(
             skipped += 1
             continue
         event_key = str(raw["event_key"])
-        if raw.get("sent_at"):
+        if raw.get("sent_at") or raw.get("undeliverable") or raw.get("state") == "undeliverable":
             skipped += 1
             continue
         try:
@@ -1690,6 +1738,7 @@ def flush_pending_orca_notifications(
             continue
         if event is None or reason in (
             "already_sent",
+            "undeliverable",
             "retry_scheduled",
             "lease_active",
             "lock_busy",

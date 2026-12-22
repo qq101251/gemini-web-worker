@@ -69,8 +69,12 @@ DEFAULT_WATCHDOG_SEC = 35
 DEFAULT_POLL_SEC = 3.0
 DEFAULT_LOCK_TIMEOUT_SEC = 120.0
 DEFAULT_BROWSER_UI_LOCK_TIMEOUT_SEC = 600.0
-DEFAULT_MODEL_SELECTOR_WAIT_SEC = 8.0
+DEFAULT_MODEL_SELECTOR_WAIT_SEC = 20.0
 DEFAULT_MODEL_SELECTOR_POLL_SEC = 0.5
+DEFAULT_TASK_BUTTON_WAIT_SEC = 20.0
+DEFAULT_TASK_BUTTON_POLL_SEC = 0.5
+DEFAULT_POST_SEND_CHAT_URL_WAIT_SEC = 36.0
+DEFAULT_POST_SEND_CHAT_URL_POLL_SEC = 0.4
 DEFAULT_MODEL_CONFIRM_ATTEMPTS = 5
 DEFAULT_MODEL_CONFIRM_POLL_SEC = 0.4
 DEFAULT_PRESEND_VERIFY_ATTEMPTS = 4
@@ -1144,7 +1148,9 @@ def _activate_task_mode(
     """Wait for `任务` / `Tasks` button, click it, and strictly confirm Task mode activation."""
     task_ref = None
     snap = ""
-    for _ in range(25):
+    eff_poll = max(0.05, float(DEFAULT_TASK_BUTTON_POLL_SEC))
+    max_polls = max(1, int(round(max(0.0, float(DEFAULT_TASK_BUTTON_WAIT_SEC)) / eff_poll)))
+    for _ in range(max_polls):
         snap = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
         if _dismiss_known_popups(runner, page_id, snap, sleep_fn):
             continue
@@ -1153,7 +1159,7 @@ def _activate_task_mode(
         task_ref = find_ref(snap, TASK_BUTTON_RE)
         if task_ref:
             break
-        sleep_fn(0.5)
+        sleep_fn(eff_poll)
 
     if not task_ref:
         raise RuntimeError(f"[{job_id}] missing 任务/Tasks button on page {page_id}")
@@ -2141,7 +2147,12 @@ def fire_account_batch(
                         active_runner(["click", "--page", page_id, "--element", send_ref, "--json"])
 
                         chat_url: str | None = None
-                        for _ in range(30):
+                        url_poll = max(0.05, float(DEFAULT_POST_SEND_CHAT_URL_POLL_SEC))
+                        url_max_polls = max(
+                            1,
+                            int(round(max(0.0, float(DEFAULT_POST_SEND_CHAT_URL_WAIT_SEC)) / url_poll)),
+                        )
+                        for _ in range(url_max_polls):
                             cur = str(
                                 active_runner(
                                     ["eval", "--page", page_id, "--expression", "location.href", "--json"]
@@ -2163,7 +2174,7 @@ def fire_account_batch(
                                 if norm_cur != prev_chat_url and cur != prev_chat_url:
                                     chat_url = norm_cur
                                     break
-                            sleep_fn(0.4)
+                            sleep_fn(url_poll)
 
                         now_sent = now_fn()
                         fire_sec = round(max(0.0, now_sent - t0), 2)

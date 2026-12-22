@@ -1478,6 +1478,63 @@ class WebWorkerDispatchAndWatchdogTests(unittest.TestCase):
             )
         )
 
+        # Regression: slow redirect (>12s / >30 polls) still captures chat_url without false send_uncertain.
+        j_slow = web_worker.prepare_job_record(
+            {"job_id": "slow_redirect_01", "mode": "content", "task": "x", "account": 1}, cfg
+        )
+        slow_eval = {"n": 0}
+
+        def slow_redirect_orca(args: list[str], stdin_text: str | None = None, timeout: int = 45) -> dict:
+            if args[0] == "tab" and args[1] == "create":
+                return {"ok": True, "result": {"browserPageId": "p_slow"}}
+            if args[0] == "tab" and args[1] == "close":
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {
+                    "ok": True,
+                    "text": 'button "取消选择 任务" [ref=e20]\nbutton "Open mode picker, currently Neon" [ref=e30]\ntextbox "Enter a prompt for Gemini" [ref=e40]',
+                }
+            if args[0] == "fill":
+                return {
+                    "ok": True,
+                    "result": {"effects": {"page": {"lines": ['button "Send message" [ref=e50]']}}},
+                }
+            if args[0] == "eval":
+                slow_eval["n"] += 1
+                if slow_eval["n"] >= 40:
+                    return {"ok": True, "result": {"result": "https://gemini.google.com/app/slowchat1234?pli=1"}}
+                return {"ok": True, "result": {"result": "https://gemini.google.com/app?pli=1"}}
+            return {"ok": True, "result": {}}
+
+        slow_out = web_worker.fire_account_batch(
+            1, [j_slow], cfg, runner=slow_redirect_orca, sleep_fn=lambda _s: None
+        )
+        self.assertEqual(slow_out[0]["status"], "dispatched")
+        self.assertFalse(slow_out[0]["send_uncertain"])
+        self.assertIn("/app/slowchat1234", slow_out[0]["chat_url"])
+
+        # Regression: slow cold-tab Task button (>25 polls) and model selector (>8s) wait within new defaults.
+        self.assertGreaterEqual(web_worker.DEFAULT_MODEL_SELECTOR_WAIT_SEC, 20.0)
+        self.assertGreaterEqual(web_worker.DEFAULT_TASK_BUTTON_WAIT_SEC, 20.0)
+        self.assertGreaterEqual(web_worker.DEFAULT_POST_SEND_CHAT_URL_WAIT_SEC, 36.0)
+        task_polls = {"n": 0, "clicked": False}
+
+        def slow_task_runner(args: list[str], stdin_text: str | None = None, timeout: int = 45) -> dict:
+            if args[0] == "snapshot":
+                task_polls["n"] += 1
+                if task_polls["n"] >= 30:
+                    return {"ok": True, "text": 'button "Task" [ref=e10]'}
+                return {"ok": True, "text": 'button "Chat" [ref=e1]'}
+            if args[0] == "click":
+                task_polls["clicked"] = True
+                return {"ok": True, "result": {}}
+            if args[0] == "eval":
+                return {"ok": True, "result": {"result": task_polls["clicked"]}}
+            return {"ok": True, "result": {}}
+
+        web_worker._activate_task_mode(slow_task_runner, "p_task_slow", "slow_task_01", lambda _s: None)
+        self.assertGreaterEqual(task_polls["n"], 30)
+
         # Negative test D: timeout <= 0 or expired deadline inside lock MUST NOT open browser or dispatch!
         j_exp = web_worker.prepare_job_record(
             {"job_id": "expired_before_fire", "mode": "content", "task": "x", "account": 1}, cfg
@@ -2231,8 +2288,8 @@ class WebWorkerDispatchAndWatchdogTests(unittest.TestCase):
         self.assertEqual(state["fills"], 0)
         self.assertEqual(state["sends"], 0)
         self.assertEqual(state["closed"], 1)
-        # 1 sleep in _activate_task_mode + 16 bounded 0.5s polls (8.0s) in _ensure_model_selected
-        self.assertEqual(sleeps.count(0.5), 17)
+        # 1 sleep in _activate_task_mode + 40 bounded 0.5s polls (20.0s) in _ensure_model_selected
+        self.assertEqual(sleeps.count(0.5), 41)
         rec = web_worker.load_job_record(self.state_dir, "missing_selector_fail")
         self.assertEqual(rec["status"], "failed")
         self.assertIn("missing model selector", rec["error"])
@@ -24386,6 +24443,53 @@ class NotificationDeliveryHardeningTests(unittest.TestCase):
         fresh2 = web_worker.load_job_record(self.state_dir, job["job_id"])
         self.assertEqual(fresh2["notify_orca"]["sent_at"], sent_at)
         self.assertEqual(fresh2["notify_orca"]["last_sent_event_key"], last_key)
+
+    def test_closed_session_notification_stops_retrying_without_affecting_transient_errors(self) -> None:
+        closed_job = self._make_job("job_closed_session")
+        closed_calls: list[list[str]] = []
+        closed_err = (
+            "orca orchestration send exited rc=1: Agent session 51bbb6b3-a8ad-48ce-9982-6f04acce659a "
+            "has ended: its chat was closed. No message was sent."
+        )
+
+        res_closed = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            closed_job["job_id"],
+            runner=lambda cmd, **kw: closed_calls.append(cmd) or {"ok": False, "error": closed_err},
+            secret_path=self.secret_path,
+        )
+        self.assertFalse(res_closed.get("notified"))
+        self.assertTrue(res_closed.get("undeliverable"))
+        ev_closed = next(e for e in self._events() if e.get("job_id") == closed_job["job_id"])
+        self.assertEqual(ev_closed["state"], "undeliverable")
+        self.assertTrue(ev_closed["undeliverable"])
+        self.assertIsNone(ev_closed["next_attempt_at"])
+        before = len(closed_calls)
+
+        flushed = service_keeper.flush_pending_orca_notifications(
+            self.state_dir,
+            cfg=self.cfg,
+            runner=lambda cmd, **kw: closed_calls.append(cmd) or {"ok": False, "error": closed_err},
+        )
+        self.assertEqual(len(closed_calls), before)
+        self.assertEqual(flushed["failed"], 0)
+        self.assertEqual(flushed.get("corrupt", 0), 0)
+        self.assertGreaterEqual(flushed["skipped"], 1)
+
+        # Transient error (even mentioning "chat was closed" without "No message was sent") keeps retrying.
+        transient_job = self._make_job("job_transient_retry")
+        res_tr = bridge_server.notify_orca_job_terminal(
+            self.state_dir,
+            transient_job["job_id"],
+            runner=lambda cmd, **kw: {"ok": False, "error": "its chat was closed? temporary proxy error"},
+            secret_path=self.secret_path,
+        )
+        self.assertFalse(res_tr.get("notified"))
+        self.assertFalse(res_tr.get("undeliverable"))
+        ev_tr = next(e for e in self._events() if e.get("job_id") == transient_job["job_id"])
+        self.assertEqual(ev_tr["state"], "pending")
+        self.assertFalse(ev_tr.get("undeliverable"))
+        self.assertIsNotNone(ev_tr["next_attempt_at"])
 
     def test_card_target_missing_falls_back_to_session(self) -> None:
         job = self._make_job("job_fallback")
