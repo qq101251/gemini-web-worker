@@ -8336,6 +8336,27 @@ process.stdout.write(JSON.stringify({ result }));
         self.assertFalse(web_worker._is_model_selected(en_snap, "Neon"))
         self.assertTrue(web_worker._is_model_selected(en_snap, "Carbon"))
 
+        # Gemini's English picker labels its active option as "currently <model>".
+        for model in ("Neon", "Gemini Neon", "4 Neon"):
+            snap = f'- button "Open mode picker, currently {model}" [ref=e30]'
+            with self.subTest(model=model):
+                self.assertTrue(web_worker._is_model_selected(snap, "Neon"))
+        for model in ("Carbon", "Gemini Carbon", "4 Carbon"):
+            snap = f'- button "Open mode picker, currently {model}" [ref=e30]'
+            with self.subTest(model=model):
+                self.assertTrue(web_worker._is_model_selected(snap, "Carbon"))
+
+        for model in ("Helium", "Auto", "Gemini Helium", "Carbon"):
+            snap = f'- button "Open mode picker, currently {model}" [ref=e30]'
+            with self.subTest(model=model):
+                self.assertFalse(web_worker._is_model_selected(snap, "Neon"))
+        for snap in (
+            '- text "Open mode picker, currently Neon" [ref=e30]',
+            '- button "More choices include Neon" [ref=e30]',
+        ):
+            with self.subTest(snap=snap):
+                self.assertFalse(web_worker._is_model_selected(snap, "Neon"))
+
         # Even trailing noise after [ref=e30] on the same line must not spoof selection (both double & single quotes)
         same_line_noise = (
             '- button "打开模式选择器，当前模式为“Gemini Carbon”" [ref=e30] link "当前模式为“Gemini Neon”" [ref=e31]'
