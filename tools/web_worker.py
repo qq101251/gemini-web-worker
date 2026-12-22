@@ -1017,7 +1017,8 @@ def _is_model_selected(snap: str, want_label: str) -> bool:
         re.IGNORECASE,
     )
     en_pat = re.compile(
-        rf'\bcurrent mode\b(?:\s+is\b|\s*:)\s*(?:["\'“]?\s*(?:gemini\s+)?(?:4\s+)?)?{escaped}\b',
+        rf'(?:\bcurrent mode\b(?:\s+is\b|\s*:)\s*|\bcurrently\s+)'
+        rf'(?:["\'“]?\s*(?:gemini\s+)?(?:4\s+)?)?{escaped}\b',
         re.IGNORECASE,
     )
     for line in (snap or "").splitlines():
