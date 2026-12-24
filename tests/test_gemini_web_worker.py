@@ -8429,6 +8429,64 @@ process.stdout.write(JSON.stringify({ result }));
         self.assertFalse(web_worker._is_model_selected(single_quote_snap, "Neon"))
         self.assertTrue(web_worker._is_model_selected(single_quote_snap, "Carbon"))
 
+    def test_en_currently_live_acct1_snapshot_and_legacy_selectors(self) -> None:
+        # Live English UI snapshot from acct-1 (2026-12-25): the mode picker button uses
+        # "currently <model>" wording; pre-send labels (Task/textbox/New chat/Send message) are covered too.
+        live_en = (
+            'link "Agent" [ref=e9]\n'
+            'link "New chat" [ref=e10]\n'
+            'button "Chat" [ref=e84] [pressed=true]\n'
+            'button "Task" [ref=e85] [pressed=false]\n'
+            'button "Open mode picker, currently Neon" [ref=e86] [expanded=false]\n'
+            'textbox "Enter a prompt for Gemini" [ref=e90]\n'
+        )
+        self.assertEqual(web_worker.find_model_selector(live_en), "@e86")
+        self.assertTrue(web_worker._is_model_selected(live_en, "Neon"))
+        self.assertFalse(web_worker._is_model_selected(live_en, "Carbon"))
+        self.assertEqual(web_worker.find_ref(live_en, web_worker.TASK_BUTTON_RE), "@e85")
+        self.assertEqual(web_worker.find_ref(live_en, web_worker.PROMPT_TEXTBOX_RE), "@e90")
+        self.assertEqual(web_worker.find_ref(live_en, web_worker.NEW_CHAT_RE), "@e10")
+        self.assertFalse(web_worker.is_task_mode_active(live_en))
+
+        task_active = live_en.replace(
+            'button "Task" [ref=e85] [pressed=false]',
+            'button "Task" [ref=e91] [pressed=true]',
+        )
+        self.assertTrue(web_worker.is_task_mode_active(task_active))
+
+        filled_en = live_en + 'button "Send message" [ref=e98]\n'
+        self.assertEqual(web_worker.find_ref(filled_en, web_worker.SEND_BUTTON_RE), "@e98")
+
+        expanded = (
+            'button "Open mode picker, currently Neon" [ref=e106] [expanded=true]\n'
+            'menuitemradio "Everyday help Helium New" [ref=e112] [checked=false]\n'
+            'menuitemradio "Selected Deeper analysis Neon" [ref=e113] [checked=true]\n'
+            'menuitemradio "Code & complex work Carbon" [ref=e114] [checked=false]\n'
+        )
+        self.assertTrue(web_worker._is_model_selected(expanded, "Neon"))
+        self.assertFalse(web_worker._is_model_selected(expanded, "Carbon"))
+        self.assertEqual(web_worker._find_model_option(expanded, "Neon"), "@e113")
+        self.assertEqual(web_worker._find_model_option(expanded, "Carbon"), "@e114")
+
+        # Legacy English copy ("current mode is ..." / "current mode: ...") stays supported.
+        for legacy in (
+            'button "Open mode selector, current mode is Gemini Neon" [ref=e77]',
+            'button "Open mode selector, current mode is Neon" [ref=e77]',
+            'button "Open mode selector, current mode: Neon" [ref=e77]',
+        ):
+            with self.subTest(legacy=legacy):
+                self.assertTrue(web_worker._is_model_selected(legacy, "Neon"))
+                self.assertFalse(web_worker._is_model_selected(legacy, "Carbon"))
+
+        # Chinese copy stays supported.
+        for zh in (
+            'button "打开模式选择器，当前模式为“Gemini Neon”" [ref=e3]',
+            'button "打开模式选择器，当前模式为“Gemini 4 Neon”" [ref=e3]',
+        ):
+            with self.subTest(zh=zh):
+                self.assertTrue(web_worker._is_model_selected(zh, "Neon"))
+                self.assertFalse(web_worker._is_model_selected(zh, "Carbon"))
+
     # --- R1 A1: _find_model_option matches option title prefix only, rejects prose mentions ---
     def test_r1_a1_find_model_option_rejects_description_mention(self) -> None:
         self.assertIsNone(
