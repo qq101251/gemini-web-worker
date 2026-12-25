@@ -25054,6 +25054,316 @@ class NotificationR2HardeningTests(unittest.TestCase):
         self.assertEqual(summary["notify"]["last_error"], "orca_notify_timeout")
 
 
+class CodingIdleStallProseNudgeRegressionTests(unittest.TestCase):
+    """Regression: timeout/connection-error prose stops must be nudged, not left nudges=0 until reap."""
+
+    JOB1_28059C_TEXT = (
+        "任务领取与文件读取因网络超时失败。\n"
+        "领取编程工作任务以开始执行\n"
+        "Orca Local Worktree Bridge\n"
+        "遇到了网络超时故障\n"
+        "Orca Local Worktree Bridge\n"
+        "Complete\n"
+        "Gemini said\n\n"
+        "目前无法连接到 Orca Local Worktree Bridge，尝试领取任务"
+        "（gww_coding_20261225_041357_28059c，第 1 次尝试）以及读取工作区文件列表均发生请求超时。\n\n"
+        "请检查本地 Orca Local Worktree Bridge 服务或对应的内网穿透隧道是否正常运行并处于在线状态；"
+        "恢复后告诉我，我再继续领取任务并执行。"
+    )
+    JOB2_5697F0_TEXT = (
+        "调用 Orca Local Worktree Bridge 时连续超时，目前无法认领任务 "
+        "gww_coding_20261225_045323_5697f0（attempt=1）：\n\n"
+        "claim_job 尝试了 2 次，均返回 MCP 请求超时。\n\n"
+        "list_files 探测同样返回 MCP 请求超时。\n\n"
+        "大概率是本地 Bridge 服务未响应或内网穿透/隧道连接中断。你可以先检查一下本地 Orca Worktree Bridge "
+        "进程与隧道状态，恢复后直接让我重试认领并继续执行即可。"
+    )
+    HIST_REVIEW_SOFT_CONFIRM_TEXT = (
+        "调用 Orca Local Worktree Bridge 连续超时，未能认领任务 "
+        "gww_review_20261224_195514_36a029（attempt=1）：\n\n"
+        "claim_job 尝试 2 次均返回超时（MCP request timed out）\n\n"
+        "额外探测 list_files 同样超时，判断是本地桥接服务或隧道当前无响应，而非单个接口问题\n\n"
+        "请确认本地 Orca Worktree Bridge 进程与连接隧道正常运行后告知我，我再重新认领并执行只读审计。"
+    )
+    GENERIC_CONFIRM_TEXT = (
+        "操作超时，请确认是否继续执行接下来的修改？\n"
+        "如确认请回复继续。"
+    )
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.base = Path(self._tmp.name)
+        self.state_dir = self.base / "state"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.work_dir = self.base / "work"
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.cfg: dict[str, Any] = {
+            "state_dir": str(self.state_dir),
+            "local_host": "127.0.0.1",
+            "local_port": 18765,
+            "secret_path": VALID_TEST_SECRET,
+            "bridge_app_name": bridge_server.DEFAULT_BRIDGE_APP_NAME,
+            "accounts": [1, 2],
+            "browser_driver": "cdp",
+        }
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _seed_running_job(
+        self,
+        jid: str,
+        *,
+        now: float,
+        idle_age: float = 300.0,
+        timeout_sec: int = 1800,
+    ) -> dict[str, Any]:
+        j = web_worker.prepare_job_record(
+            {
+                "job_id": jid,
+                "mode": "coding",
+                "model": "neon",
+                "worktree": str(self.work_dir),
+                "task": "coding idle nudge regression",
+                "account": 1,
+                "timeout_sec": timeout_sec,
+            },
+            self.cfg,
+        )
+        dispatched = now - max(idle_age + 20.0, 120.0)
+        j["status"] = "running"
+        j["attempt"] = 1
+        j["active_attempt"] = 1
+        j["attempts"] = 1
+        j["created_at"] = dispatched - 2.0
+        j["dispatched_at"] = dispatched
+        j["deadline_at"] = dispatched + float(timeout_sec)
+        j["chat_url"] = f"https://gemini.google.com/app/{jid.replace('_', '')[-12:]}?pli=1"
+        web_worker.save_job_record(self.state_dir, j)
+        cpath = bridge_server.call_log_path(self.state_dir, jid)
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        calls = [
+            {"job_id": jid, "attempt": 1, "tool": "claim_job", "ms": 94298, "ok": True, "epoch": now - idle_age - 121.0},
+            {"job_id": jid, "attempt": 1, "tool": "claim_job", "ms": 97826, "ok": True, "epoch": now - idle_age - 69.0},
+            {"job_id": jid, "attempt": 1, "tool": "list_files", "ms": 101613, "ok": True, "epoch": now - idle_age},
+        ]
+        cpath.write_text("\n".join(json.dumps(c) for c in calls) + "\n", encoding="utf-8")
+        return j
+
+    def _make_runner(
+        self,
+        chat_url: str,
+        turn_text: str,
+        *,
+        busy: bool = False,
+        dom_generating: bool = False,
+    ) -> tuple[Any, dict[str, Any]]:
+        state: dict[str, Any] = {"fills": [], "clicks": [], "tabs": 0, "closed": 0}
+
+        def _runner(args: list[str], stdin_text: str | None = None, **_kw: Any) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "create":
+                state["tabs"] += 1
+                return {"ok": True, "result": {"browserPageId": "p_stall"}}
+            if args[0] == "tab" and args[1] == "close":
+                state["closed"] += 1
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {"ok": True, "text": 'textbox "为 Gemini 输入提示" [ref=e40]\nbutton "发送" [ref=e41]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if expr == "location.href":
+                    return {"ok": True, "result": {"result": chat_url}}
+                if "data-gww-approve-target" in expr:
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {"button_count": 0, "ambiguous": False, "card_found": False}
+                            )
+                        },
+                    }
+                if "rate-limit-banner" in expr:
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "page_text": turn_text,
+                                    "platform_err_text": "",
+                                    "dom_generating": dom_generating,
+                                }
+                            )
+                        },
+                    }
+                if "turn_count" in expr:
+                    return {
+                        "ok": True,
+                        "result": {
+                            "result": json.dumps(
+                                {
+                                    "found": True,
+                                    "turn_count": 1,
+                                    "busy": busy,
+                                    "text": turn_text,
+                                }
+                            )
+                        },
+                    }
+                if "response-streaming" in expr:
+                    return {"ok": True, "result": {"result": dom_generating}}
+                return {"ok": True, "result": {"result": ""}}
+            if args[0] == "fill":
+                state["fills"].append(stdin_text or "")
+                return {"ok": True, "result": {"effects": ['button "发送" [ref=e41]']}}
+            if args[0] == "click":
+                state["clicks"].append(args)
+                return {"ok": True, "result": {}}
+            return {"ok": True, "result": {}}
+
+        return _runner, state
+
+    def test_1_real_timeout_transcripts_nudge_once_then_cooldown_dedup(self) -> None:
+        now = 100000.0
+        cases = (
+            ("gww_coding_20261225_041357_28059c", self.JOB1_28059C_TEXT),
+            ("gww_coding_20261225_045323_5697f0", self.JOB2_5697F0_TEXT),
+            ("gww_review_20261224_195514_36a029", self.HIST_REVIEW_SOFT_CONFIRM_TEXT),
+        )
+        for jid, text in cases:
+            j = self._seed_running_job(jid, now=now, idle_age=300.0)
+            runner, st = self._make_runner(j["chat_url"], text)
+            res = web_worker.rescue_jobs(
+                self.cfg,
+                job_ids=[jid],
+                idle_sec=180.0,
+                max_nudges=3,
+                deadline_reap_grace_sec=180.0,
+                runner=runner,
+                sleep_fn=lambda _s: None,
+                now_fn=lambda: now,
+            )
+            self.assertEqual(res["nudged"], 1, msg=f"{jid}: {res}")
+            self.assertEqual(len(st["fills"]), 1, msg=jid)
+            self.assertEqual(len(st["clicks"]), 1, msg=jid)
+            self.assertIn("@Orca Local Worktree Bridge", st["fills"][0])
+            self.assertIn(f"job_id={jid}, attempt=1", st["fills"][0])
+            self.assertIn("submit_done", st["fills"][0])
+            self.assertEqual(st["closed"], 1, msg=jid)
+            disk = web_worker.load_job_record(self.state_dir, jid)
+            self.assertEqual(disk["status"], "running")
+            self.assertEqual(int(disk.get("rescue_nudges", 0) or 0), 1)
+            self.assertEqual(disk.get("last_rescue_reason"), "nudged_1_of_3")
+            self.assertEqual(disk.get("last_nudge_at"), now)
+            self.assertEqual(disk.get("last_rescue_at"), now)
+
+            # Same-job immediate re-run must honor nudge cooldown and not spam a second fill/click.
+            res2 = web_worker.rescue_jobs(
+                self.cfg,
+                job_ids=[jid],
+                idle_sec=180.0,
+                max_nudges=3,
+                deadline_reap_grace_sec=180.0,
+                runner=runner,
+                sleep_fn=lambda _s: None,
+                now_fn=lambda: now,
+            )
+            self.assertEqual(res2["nudged"], 0, msg=f"{jid}: {res2}")
+            self.assertEqual(res2["actions"][0]["action"], "nudge_cooldown", msg=jid)
+            self.assertEqual(len(st["fills"]), 1, msg=jid)
+            self.assertEqual(len(st["clicks"]), 1, msg=jid)
+            self.assertEqual(int(web_worker.load_job_record(self.state_dir, jid)["rescue_nudges"]), 1)
+
+    def test_2_real_human_confirm_and_busy_generating_still_block_nudge(self) -> None:
+        now = 100000.0
+        j_confirm = self._seed_running_job("generic_confirm_job", now=now, idle_age=300.0)
+        runner_c, st_c = self._make_runner(j_confirm["chat_url"], self.GENERIC_CONFIRM_TEXT)
+        r_c = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["generic_confirm_job"],
+            idle_sec=180.0,
+            max_nudges=3,
+            runner=runner_c,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: now,
+        )
+        self.assertEqual(r_c["nudged"], 0, msg=r_c)
+        self.assertEqual(r_c["actions"][0]["action"], "noop")
+        self.assertEqual(r_c["actions"][0]["reason"], "awaiting_human_input_or_confirmation")
+        self.assertEqual(st_c["fills"], [])
+
+        j_busy = self._seed_running_job("busy_stall_job", now=now, idle_age=300.0)
+        runner_b, st_b = self._make_runner(
+            j_busy["chat_url"], self.JOB1_28059C_TEXT, busy=True
+        )
+        r_b = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["busy_stall_job"],
+            idle_sec=180.0,
+            max_nudges=3,
+            runner=runner_b,
+            sleep_fn=lambda _s: None,
+            now_fn=lambda: now,
+        )
+        self.assertEqual(r_b["nudged"], 0, msg=r_b)
+        self.assertEqual(r_b["actions"][0]["action"], "still_generating", msg=r_b)
+        self.assertEqual(st_b["fills"], [])
+
+    def test_3_wait_for_jobs_watchdog_sec_300_nudges_stalled_timeout_turn(self) -> None:
+        clk = {"t": 1400.0}
+        jid = "wait_watchdog_300_nudge"
+        j = self._seed_running_job(jid, now=clk["t"], idle_age=200.0, timeout_sec=900)
+        # Re-anchor to a deterministic timeline: dispatch=1000, last call=1200, deadline=1900.
+        j["dispatched_at"] = 1000.0
+        j["created_at"] = 998.0
+        j["deadline_at"] = 1900.0
+        web_worker.save_job_record(self.state_dir, j)
+        cpath = bridge_server.call_log_path(self.state_dir, jid)
+        calls = [
+            {"job_id": jid, "attempt": 1, "tool": "claim_job", "ms": 94298, "ok": True, "epoch": 1080.0},
+            {"job_id": jid, "attempt": 1, "tool": "claim_job", "ms": 97826, "ok": True, "epoch": 1150.0},
+            {"job_id": jid, "attempt": 1, "tool": "list_files", "ms": 101613, "ok": True, "epoch": 1200.0},
+        ]
+        cpath.write_text("\n".join(json.dumps(c) for c in calls) + "\n", encoding="utf-8")
+
+        runner, st = self._make_runner(j["chat_url"], self.JOB1_28059C_TEXT)
+        rescue_results: list[dict[str, Any]] = []
+
+        def recording_rescue(cfg_arg: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            kw.setdefault("runner", runner)
+            kw.setdefault("sleep_fn", lambda _s: None)
+            kw.setdefault("now_fn", lambda: clk["t"])
+            res = web_worker.rescue_jobs(cfg_arg, **kw)
+            rescue_results.append(res)
+            return res
+
+        result = web_worker.wait_for_jobs(
+            [jid],
+            self.cfg,
+            timeout_sec=None,
+            retries=1,
+            watchdog_sec=300,
+            poll_sec=30.0,
+            auto_rescue=True,
+            rescue_idle_sec=120.0,
+            rescue_max_nudges=1,
+            runner=runner,
+            rescue_fn=recording_rescue,
+            now_fn=lambda: clk["t"],
+            sleep_fn=lambda s: clk.__setitem__("t", clk["t"] + float(s)),
+        )
+        nudge_actions = [
+            a
+            for res in rescue_results
+            for a in (res.get("actions") or [])
+            if isinstance(a, dict) and a.get("action") == "nudged"
+        ]
+        self.assertEqual(len(nudge_actions), 1, msg=rescue_results)
+        self.assertEqual(len(st["fills"]), 1)
+        self.assertEqual(len(st["clicks"]), 1)
+        self.assertIn(f"job_id={jid}, attempt=1", st["fills"][0])
+        self.assertEqual(result["timeout_count"], 1)
+
+
 class NotificationR3TargetBindingTests(unittest.TestCase):
     """Final blocker: strict target-missing fallback and per-target retry request ids."""
 

@@ -2811,6 +2811,25 @@ STOPPED_TURN_CLOSING_LINE_RE = re.compile(
     r"|^\s*(?:状态|Status)\s*[：:]\s*(?:完成|已完成|Completed|Done|Stopped)\s*[。！!]?\s*$"
     r"|^\s*[【\[](?:完成|已完成|Completed|Done|Stopped)[】\]]\s*$"
 )
+STOPPED_TURN_STALL_PROSE_RE = re.compile(
+    r"(?:请求超时|网络超时|连接超时|读取超时|响应超时|MCP\s*请求超时"
+    r"|无法连接(?:到)?|连接(?:中断|失败|被重置|超时)|网络(?:故障|错误|异常|中断)"
+    r"|桥接(?:服务)?(?:未响应|无响应|不可用|失败|中断|异常)"
+    r"|(?:请求|调用|操作|执行).{0,12}(?:超时|失败)"
+    r"|(?:502|503|504)\b|bad\s+gateway|gateway\s+timeout"
+    r"|timed?\s*out|timeout|request\s+failed"
+    r"|connection\s+(?:failed|refused|reset|lost|timed\s+out)"
+    r"|unable\s+to\s+connect|network\s+(?:error|failure|unreachable)"
+    r"|bridge.{0,24}(?:unreachable|unavailable|not\s+responding|no\s+response|timed?\s*out|down))",
+    re.IGNORECASE,
+)
+BRIDGE_TROUBLE_PROSE_RE = re.compile(
+    r"(?:Orca\s+Local\s+Worktree\s+Bridge|Worktree\s+Bridge|MCP\s*请求|桥接|隧道|tunnel"
+    r"|本地\s*(?:桥|Bridge)|内网穿透|请求超时|网络超时|连接超时|无法连接(?:到)?"
+    r"|request\s+timeout|timed?\s*out|unreachable|unavailable)",
+    re.IGNORECASE,
+)
+AWAITING_HUMAN_SOFT_CONFIRM_RE = re.compile(r"(?:请确认|please\s+confirm)", re.IGNORECASE)
 
 
 def _find_all_whitelisted_tools_in_text(text: str) -> set[str]:
@@ -2879,6 +2898,24 @@ def _has_last_turn_completion_stop(turn_text: str) -> bool:
     if not lines:
         return False
     return bool(STOPPED_TURN_CLOSING_LINE_RE.match(lines[-1]))
+
+
+def _has_last_turn_stalled_prose_stop(
+    turn_dom: dict[str, Any] | None, turn_text: str
+) -> bool:
+    """Return True when a non-busy assistant turn stopped on a timeout/connection-error report.
+
+    A clean stop does not always end with a literal "完成" line: bridge/network timeouts often
+    close with a prose explanation such as "请求超时...恢复后告诉我，我再继续". Without this,
+    rescue classified the turn as `no_stopped_turn_evidence` and never nudged (nudges=0 until
+    deadline reap). Requires a real last-turn DOM element that is not busy.
+    """
+    if not isinstance(turn_dom, dict) or not turn_dom.get("found") or turn_dom.get("busy"):
+        return False
+    text = (turn_text or "").strip()
+    if len(text) < 10:
+        return False
+    return bool(STOPPED_TURN_STALL_PROSE_RE.search(text))
 
 
 def _has_trailing_thinking_status_line(turn_text: str) -> bool:
@@ -4452,6 +4489,9 @@ def _inspect_and_rescue_one_locked(
             last_turn_tail = last_turn_text[-1500:]
 
             has_thinking_text = _has_trailing_thinking_status_line(last_turn_text)
+            has_stalled_prose_stop = _has_last_turn_stalled_prose_stop(
+                last_turn_dom, last_turn_text
+            )
 
             # Dispatched (0-call) jobs unlock Card A/B permission dialogs or confirm live
             # generating state; only reap after deadline_at + grace when not generating!
@@ -4497,13 +4537,21 @@ def _inspect_and_rescue_one_locked(
                 }
 
             # Guard: pending human input / confirmation in page or last turn -> NEVER nudge!
+            has_deny_button = bool(find_ref(interactive_snap, DENY_BUTTON_SNAP_RE))
+            human_confirm_tail = last_turn_tail
+            if (
+                has_stalled_prose_stop
+                and not has_deny_button
+                and BRIDGE_TROUBLE_PROSE_RE.search(last_turn_text)
+            ):
+                # Timeout prose like "请确认本地桥接/隧道恢复后告知我" reports bridge trouble; it is
+                # not a pending approval dialog, so the soft "请确认" must not block nudges.
+                human_confirm_tail = AWAITING_HUMAN_SOFT_CONFIRM_RE.sub("", last_turn_tail)
             has_human_confirm_signal = bool(
-                find_ref(interactive_snap, DENY_BUTTON_SNAP_RE)
-                or AWAITING_HUMAN_INPUT_RE.search(last_turn_tail)
+                has_deny_button or AWAITING_HUMAN_INPUT_RE.search(human_confirm_tail)
             )
             has_thinking_blocking_confirm = bool(
-                find_ref(interactive_snap, DENY_BUTTON_SNAP_RE)
-                or AWAITING_HUMAN_INPUT_CORE_RE.search(last_turn_tail)
+                has_deny_button or AWAITING_HUMAN_INPUT_CORE_RE.search(human_confirm_tail)
             )
             if dom_active_generating:
                 if not _save_check_reason_if_same_attempt("still_generating"):
@@ -4600,15 +4648,19 @@ def _inspect_and_rescue_one_locked(
                     "status": "timeout",
                 }
 
-            # Branch 2: Stopped early ONLY when last assistant turn itself cleanly closed at completion
-            # AND there is zero pending human input/confirmation/thinking signal.
+            # Branch 2: Stopped turn without verified DONE.json: either an explicit completion
+            # closing line or a non-busy timeout/connection-error prose stop, with zero pending
+            # human input/confirmation/thinking signal.
             nudges = int(fresh.get("rescue_nudges", 0) or 0)
             last_nudge_at = float(fresh.get("last_nudge_at") or 0.0)
             box_ref = find_ref(interactive_snap, PROMPT_TEXTBOX_RE)
             has_stopped_evidence = (
                 not has_human_confirm_signal
                 and not has_thinking_text
-                and _has_last_turn_completion_stop(last_turn_text)
+                and (
+                    _has_last_turn_completion_stop(last_turn_text)
+                    or has_stalled_prose_stop
+                )
             )
             deadline_expired = _is_job_deadline_expired(after_render, now=now)
             if (
@@ -7863,7 +7915,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Per-job timeout in seconds (default: neon=900, carbon/review|verify|content=1800, carbon/coding=3600).",
     )
     p_run.add_argument("--retries", type=int, default=DEFAULT_RETRIES)
-    p_run.add_argument("--watchdog-sec", type=int, default=DEFAULT_WATCHDOG_SEC)
+    p_run.add_argument(
+        "--watchdog-sec",
+        type=int,
+        default=DEFAULT_WATCHDOG_SEC,
+        help=(
+            "Seconds after dispatch with zero bridge calls before re-dispatching during wait "
+            "(zero-call retry only; idle-stall nudges use rescue --idle-sec / keeper --rescue-idle-sec)."
+        ),
+    )
     p_run.add_argument("--no-rescue", action="store_true", help="Disable automatic hang/dialog rescue during wait.")
     p_run.add_argument("--job-id", default=None, help="Optional custom job_id.")
     push_group = p_run.add_mutually_exclusive_group()
@@ -7916,7 +7976,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Batch default per-job timeout in seconds (applies to items without timeout_sec; overrides model/mode default).",
     )
     p_batch.add_argument("--retries", type=int, default=DEFAULT_RETRIES)
-    p_batch.add_argument("--watchdog-sec", type=int, default=DEFAULT_WATCHDOG_SEC)
+    p_batch.add_argument(
+        "--watchdog-sec",
+        type=int,
+        default=DEFAULT_WATCHDOG_SEC,
+        help=(
+            "Seconds after dispatch with zero bridge calls before re-dispatching during wait "
+            "(zero-call retry only; idle-stall nudges use rescue --idle-sec / keeper --rescue-idle-sec)."
+        ),
+    )
     p_batch.add_argument("--no-rescue", action="store_true", help="Disable automatic hang/dialog rescue during wait.")
     p_batch.add_argument(
         "--notify-orca",
@@ -7963,7 +8031,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Explicitly seal still-active jobs as 'timeout' on disk when --timeout elapses (legacy destructive behavior).",
     )
     p_wait.add_argument("--retries", type=int, default=DEFAULT_RETRIES)
-    p_wait.add_argument("--watchdog-sec", type=int, default=DEFAULT_WATCHDOG_SEC)
+    p_wait.add_argument(
+        "--watchdog-sec",
+        type=int,
+        default=DEFAULT_WATCHDOG_SEC,
+        help=(
+            "Seconds after dispatch with zero bridge calls before re-dispatching during wait "
+            "(zero-call retry only; idle-stall nudges use rescue --idle-sec / keeper --rescue-idle-sec)."
+        ),
+    )
     p_wait.add_argument("--poll-sec", type=float, default=DEFAULT_POLL_SEC)
     p_wait.add_argument("--no-rescue", action="store_true", help="Disable automatic hang/dialog rescue during wait.")
     p_wait.add_argument("--json", action="store_true", help="Emit JSON output.")
