@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime
 from typing import Any, Callable, Iterator, Mapping
 import urllib.error
 from urllib.parse import urlparse
@@ -73,10 +74,14 @@ DEFAULT_MODEL_SELECTOR_WAIT_SEC = 20.0
 DEFAULT_MODEL_SELECTOR_POLL_SEC = 0.5
 DEFAULT_TASK_BUTTON_WAIT_SEC = 20.0
 DEFAULT_TASK_BUTTON_POLL_SEC = 0.5
+DEFAULT_TASK_CLICK_LAYOUT_WAIT_SEC = 10.0
 DEFAULT_POST_SEND_CHAT_URL_WAIT_SEC = 36.0
 DEFAULT_POST_SEND_CHAT_URL_POLL_SEC = 0.4
 DEFAULT_MODEL_CONFIRM_ATTEMPTS = 5
 DEFAULT_MODEL_CONFIRM_POLL_SEC = 0.4
+MODEL_COOLDOWN_FILE = "model-cooldowns.json"
+DEFAULT_MODEL_COOLDOWN_SEC = 1800.0
+MODEL_COOLDOWN_RESET_MARGIN_SEC = 60.0
 DEFAULT_PRESEND_VERIFY_ATTEMPTS = 4
 DEFAULT_PRESEND_VERIFY_POLL_SEC = 0.4
 DEFAULT_RESCUE_IDLE_SEC = 120.0
@@ -89,7 +94,11 @@ DEFAULT_CDP_RESCUE_FAST_PROBE_SEC = 0.15
 DEFAULT_WAIT_RESCUE_MAX_JOBS = 2
 DEFAULT_WAIT_RESCUE_LOCK_TIMEOUT_SEC = 3.0
 DEFAULT_ACTIVE_CMDS_MAX_AGE_SEC = 300.0
-DEFAULT_UPLOAD_READY_MAX_POLLS = 20
+UPLOAD_READY_POLL_INTERVAL_SEC = 0.5
+DEFAULT_UPLOAD_READY_MAX_POLLS = 180
+DEFAULT_ORPHAN_TAB_SWEEP_LOCK_TIMEOUT_SEC = 0.2
+DEFAULT_ORPHAN_TAB_SWEEP_HTTP_TIMEOUT_SEC = 4.0
+GEMINI_APP_TAB_PATH_RE = re.compile(r"^/(?:u/\d+/)?(?:app|chat)(?:/|$)")
 
 MODEL_SELECTOR_PATTERN = (
     r'button ["\'](?:打开模式选择器|[Oo]pen [Mm]ode (?:[Ss]elector|[Pp]icker)'
@@ -881,15 +890,407 @@ def count_active_jobs_by_account(
     return dict(counts)
 
 
+_EN_MONTH_NUMBERS = {
+    "jan": 1,
+    "feb": 2,
+    "mar": 3,
+    "apr": 4,
+    "may": 5,
+    "jun": 6,
+    "jul": 7,
+    "aug": 8,
+    "sep": 9,
+    "oct": 10,
+    "nov": 11,
+    "dec": 12,
+}
+_QUOTA_MENU_ITEM_RE = re.compile(
+    r'(?:menuitemradio|menuitem|option)\s+(?:"([^"]+)"|\'([^\']+)\')',
+    re.IGNORECASE,
+)
+_QUOTA_DISABLED_RE = re.compile(
+    r'aria-disabled\s*=\s*["\']?true\b'
+    r'|\[[^\]]*\bdisabled\b[^\]]*\]'
+    r'|\(\s*disabled\s*\)'
+    r'|\bdisabled\s*=\s*["\']?true\b'
+    r'|(?:^|\s)disabled(?:\s|$)',
+    re.IGNORECASE,
+)
+_QUOTA_MODEL_ALIASES: dict[str, tuple[str, ...]] = {
+    "neon": (
+        "neon",
+        "deeper analysis",
+        "更深入的分析",
+        "更深入分析",
+        "深度分析",
+        "深入分析",
+    ),
+    "carbon": (
+        "carbon",
+        "code & complex work",
+        "code and complex work",
+        "coding & complex work",
+        "编程与复杂任务",
+        "编程和复杂任务",
+        "代码与复杂任务",
+        "代码和复杂任务",
+    ),
+}
+
+
+def _normalize_model_key(model: str | None) -> str:
+    return "carbon" if str(model or "").strip().lower() == "carbon" else "neon"
+
+
+def _model_cooldowns_path(state_dir: Path | str) -> Path:
+    return Path(state_dir) / MODEL_COOLDOWN_FILE
+
+
+def _model_cooldown_key(account: int, model: str | None) -> str:
+    return f"{int(account)}:{_normalize_model_key(model)}"
+
+
+def _read_model_cooldowns(state_dir: Path | str) -> dict[str, dict[str, Any]]:
+    try:
+        raw = json.loads(_model_cooldowns_path(state_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    entries = raw.get("cooldowns") if isinstance(raw, dict) else None
+    if not isinstance(entries, dict):
+        return {}
+    cooldowns: dict[str, dict[str, Any]] = {}
+    for key, entry in entries.items():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            until = float(entry.get("until"))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(until) or until <= 0:
+            continue
+        clean = dict(entry)
+        clean["until"] = until
+        cooldowns[str(key)] = clean
+    return cooldowns
+
+
+def _update_model_cooldowns(
+    state_dir: Path | str,
+    mutate: Callable[[dict[str, dict[str, Any]]], None],
+    *,
+    now: float,
+) -> None:
+    state_path = Path(state_dir)
+    lock_path = state_path / "locks" / "model-cooldowns.lock"
+    with bridge_server.PersistentFileLock(lock_path, timeout_sec=5.0, poll_sec=0.02):
+        cooldowns = _read_model_cooldowns(state_path)
+        mutate(cooldowns)
+        payload = {
+            "version": 1,
+            "updated_at": round(float(now), 3),
+            "cooldowns": cooldowns,
+        }
+        bridge_server.atomic_write_json(_model_cooldowns_path(state_path), payload)
+
+
+def _prune_expired_model_cooldowns(state_dir: Path | str, *, now: float) -> bool:
+    existing = _read_model_cooldowns(state_dir)
+    if not any(float(entry.get("until", 0.0)) <= now for entry in existing.values()):
+        return False
+
+    def _mutate(cooldowns: dict[str, dict[str, Any]]) -> None:
+        for key in [k for k, v in cooldowns.items() if float(v.get("until", 0.0)) <= now]:
+            cooldowns.pop(key, None)
+
+    _update_model_cooldowns(state_dir, _mutate, now=now)
+    return True
+
+
+def _resolve_local_epoch(
+    year: int | None,
+    month: int,
+    day: int,
+    hour: int,
+    minute: int,
+    *,
+    now: float,
+) -> float | None:
+    try:
+        if year is None:
+            base_year = datetime.fromtimestamp(now).year
+            candidate = datetime(base_year, month, day, hour, minute).timestamp()
+            if candidate < now - 180 * 86400:
+                base_year += 1
+            elif candidate > now + 180 * 86400:
+                base_year -= 1
+            year = base_year
+        return datetime(int(year), int(month), int(day), int(hour), int(minute)).timestamp()
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+def _parse_quota_reset_epoch(label: str, now: float) -> float | None:
+    """Best-effort local-time parse of a quota reset hint; None when unparseable."""
+    text = _collapse_single_line(label)
+    if not text:
+        return None
+
+    m = re.search(
+        r"(\d{4})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})\s*[日号]?"
+        r"(?:[ T,，]+(\d{1,2})\s*[:：时点]\s*(\d{1,2}))?",
+        text,
+    )
+    if m:
+        hour = int(m.group(4)) if m.group(4) is not None else 0
+        minute = int(m.group(5)) if m.group(5) is not None else 0
+        return _resolve_local_epoch(
+            int(m.group(1)), int(m.group(2)), int(m.group(3)), hour, minute, now=now
+        )
+
+    m = re.search(
+        r"\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+        r"Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+"
+        r"(\d{1,2})(?:st|nd|rd|th)?"
+        r"(?:\s*,?\s*(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([AaPp]\.?[Mm]\.?)?)?",
+        text,
+        re.IGNORECASE,
+    )
+    if m:
+        month = _EN_MONTH_NUMBERS[m.group(1)[:3].lower()]
+        day = int(m.group(2))
+        hour = 0
+        minute = 0
+        ampm = (m.group(5) or "").replace(".", "").lower()
+        if m.group(3) is not None:
+            hour = int(m.group(3))
+            minute = int(m.group(4) or 0)
+            if ampm:
+                if hour < 1 or hour > 12:
+                    return None
+                if ampm == "am":
+                    hour = 0 if hour == 12 else hour
+                else:
+                    hour = 12 if hour == 12 else hour + 12
+        return _resolve_local_epoch(None, month, day, hour, minute, now=now)
+
+    m = re.search(
+        r"(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?"
+        r"\s*(?:(上午|下午|凌晨|早上|早晨|晚上|傍晚|中午)\s*)?"
+        r"(?:(\d{1,2})\s*[:：时点]\s*(\d{1,2})?\s*分?)?",
+        text,
+    )
+    if m:
+        year = int(m.group(1)) if m.group(1) else None
+        month = int(m.group(2))
+        day = int(m.group(3))
+        period = m.group(4) or ""
+        hour = int(m.group(5)) if m.group(5) is not None else 0
+        minute = int(m.group(6)) if m.group(6) is not None else 0
+        if period in ("下午", "晚上", "傍晚") and hour < 12:
+            hour += 12
+        elif period == "中午" and hour < 11:
+            hour += 12
+        elif period in ("凌晨", "上午", "早上", "早晨") and hour == 12:
+            hour = 0
+        return _resolve_local_epoch(year, month, day, hour, minute, now=now)
+
+    m = re.search(
+        r"\b(?:in|after)\s+(\d+(?:\.\d+)?)\s*(sec(?:ond)?s?|min(?:ute)?s?|hours?|hrs?|days?)\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m:
+        amount = float(m.group(1))
+        unit = m.group(2).lower()
+        if unit.startswith("sec"):
+            return now + amount
+        if unit.startswith("min"):
+            return now + amount * 60.0
+        if unit.startswith("h"):
+            return now + amount * 3600.0
+        return now + amount * 86400.0
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(秒|分钟|分|小时|钟头|天)\s*(?:后|之后)", text)
+    if m:
+        amount = float(m.group(1))
+        unit = m.group(2)
+        if unit == "秒":
+            return now + amount
+        if unit in ("分钟", "分"):
+            return now + amount * 60.0
+        if unit in ("小时", "钟头"):
+            return now + amount * 3600.0
+        return now + amount * 86400.0
+
+    m = re.search(
+        r"(?:resets?|重置|恢复)\D{0,8}(\d{1,2})\s*[:：]\s*(\d{2})(?:\s*([AaPp]\.?[Mm]\.?))?",
+        text,
+        re.IGNORECASE,
+    )
+    if not m:
+        m = re.search(
+            r"(\d{1,2})\s*[:：]\s*(\d{2})(?:\s*([AaPp]\.?[Mm]\.?))?\s*(?:重置|恢复)",
+            text,
+            re.IGNORECASE,
+        )
+    if m:
+        hour = int(m.group(1))
+        minute = int(m.group(2))
+        ampm = (m.group(3) or "").replace(".", "").lower()
+        if ampm:
+            if hour < 1 or hour > 12:
+                return None
+            if ampm == "am":
+                hour = 0 if hour == 12 else hour
+            else:
+                hour = 12 if hour == 12 else hour + 12
+        if hour > 23 or minute > 59:
+            return None
+        now_dt = datetime.fromtimestamp(now)
+        candidate = datetime(now_dt.year, now_dt.month, now_dt.day, hour, minute).timestamp()
+        if candidate <= now:
+            next_dt = datetime.fromtimestamp(now + 86400)
+            candidate = datetime(
+                next_dt.year, next_dt.month, next_dt.day, hour, minute
+            ).timestamp()
+        return candidate
+    return None
+
+
+def _model_quota_cooldown_until(label: str, now: float) -> tuple[float, float | None]:
+    reset_epoch = _parse_quota_reset_epoch(label, now)
+    if reset_epoch is not None and reset_epoch > now:
+        return reset_epoch + MODEL_COOLDOWN_RESET_MARGIN_SEC, reset_epoch
+    return now + DEFAULT_MODEL_COOLDOWN_SEC, reset_epoch
+
+
+def _record_model_quota_cooldown(
+    state_dir: Path | str,
+    account: int,
+    model: str | None,
+    *,
+    label: str,
+    now: float,
+) -> dict[str, Any]:
+    model_key = _normalize_model_key(model)
+    key = _model_cooldown_key(account, model_key)
+    until, reset_epoch = _model_quota_cooldown_until(label, now)
+    entry: dict[str, Any] = {
+        "until": round(until, 3),
+        "reset_at": round(reset_epoch, 3) if reset_epoch is not None else None,
+        "detected_at": round(now, 3),
+        "reason": "quota_exhausted",
+        "label": label,
+    }
+    result: dict[str, Any] = dict(entry)
+
+    def _mutate(cooldowns: dict[str, dict[str, Any]]) -> None:
+        for stale in [k for k, v in cooldowns.items() if float(v.get("until", 0.0)) <= now]:
+            cooldowns.pop(stale, None)
+        existing = cooldowns.get(key)
+        if isinstance(existing, dict) and float(existing.get("until", 0.0)) >= entry["until"]:
+            result.update(existing)
+            return
+        cooldowns[key] = entry
+
+    _update_model_cooldowns(state_dir, _mutate, now=now)
+    return result
+
+
+def _clear_model_quota_cooldown(
+    state_dir: Path | str,
+    account: int,
+    model: str | None,
+    *,
+    now: float,
+) -> bool:
+    key = _model_cooldown_key(account, model)
+    existing = _read_model_cooldowns(state_dir)
+    has_expired = any(float(v.get("until", 0.0)) <= now for v in existing.values())
+    if key not in existing and not has_expired:
+        return False
+    removed = False
+
+    def _mutate(cooldowns: dict[str, dict[str, Any]]) -> None:
+        nonlocal removed
+        if cooldowns.pop(key, None) is not None:
+            removed = True
+        for stale in [k for k, v in cooldowns.items() if float(v.get("until", 0.0)) <= now]:
+            cooldowns.pop(stale, None)
+
+    _update_model_cooldowns(state_dir, _mutate, now=now)
+    return removed
+
+
+def _label_matches_model(label: str, model_key: str) -> bool:
+    low = (label or "").lower()
+    for alias in _QUOTA_MODEL_ALIASES.get(model_key, ()):
+        if alias.isascii():
+            if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", low):
+                return True
+        elif alias in low:
+            return True
+    return False
+
+
+def _find_model_quota_block(text: str, want_label: str) -> dict[str, Any] | None:
+    """Return the disabled quota-exhausted menu item matching `want_label`, if any."""
+    model_key = _normalize_model_key(want_label)
+    for line in (text or "").splitlines():
+        m = _QUOTA_MENU_ITEM_RE.search(line)
+        if not m:
+            continue
+        label = (m.group(1) or m.group(2) or "").strip()
+        rest = line[m.end() :]
+        if not _QUOTA_DISABLED_RE.search(rest):
+            continue
+        if not _label_matches_model(label, model_key):
+            continue
+        return {"label": label, "model": model_key}
+    return None
+
+
 def select_account(
     state_dir: Path | str,
     accounts: list[int],
+    model: str | None = None,
+    now: float | None = None,
 ) -> int:
-    """Select the least-loaded account from single on-disk job state (no concurrency cap)."""
+    """Select the least-loaded account from single on-disk job state (no concurrency cap).
+
+    When `model` is given, accounts cooling down after a quota-exhausted model menu are
+    skipped; if every enabled account is cooling down, raise with the earliest recovery time.
+    """
     if not accounts:
         raise ValueError("No accounts configured")
     active = count_active_jobs_by_account(state_dir)
-    return min(accounts, key=lambda acc: (active.get(acc, 0), accounts.index(acc)))
+    now_ts = time.time() if now is None else float(now)
+    candidates = list(accounts)
+    if model is not None:
+        model_key = _normalize_model_key(model)
+        cooldowns = _read_model_cooldowns(state_dir)
+        if any(float(entry.get("until", 0.0)) <= now_ts for entry in cooldowns.values()):
+            _prune_expired_model_cooldowns(state_dir, now=now_ts)
+        available: list[int] = []
+        blocked: list[tuple[int, float]] = []
+        for acc in candidates:
+            entry = cooldowns.get(_model_cooldown_key(acc, model_key))
+            until = float(entry["until"]) if isinstance(entry, dict) else 0.0
+            if until > now_ts:
+                blocked.append((acc, until))
+            else:
+                available.append(acc)
+        if not available:
+            earliest = min(until for _, until in blocked)
+            earliest_txt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(earliest))
+            blocked_txt = ", ".join(str(acc) for acc, _ in blocked)
+            raise RuntimeError(
+                f"all enabled accounts are in quota cooldown for model {model_key} "
+                f"(accounts: {blocked_txt}); earliest recovery at {earliest_txt} "
+                f"(in {max(0, int(round(earliest - now_ts)))}s); "
+                "retry after reset or pass an explicit --account to override"
+            )
+        candidates = available
+    return min(candidates, key=lambda acc: (active.get(acc, 0), candidates.index(acc)))
 
 
 def _collapse_single_line(text: str) -> str:
@@ -1097,6 +1498,68 @@ TASK_MODE_DOM_EXPR = (
     'b.getAttribute("aria-pressed") === "true")'
 )
 
+TASK_BUTTON_RECT_DOM_EXPR = (
+    '(() => {'
+    '  const vw = typeof window.innerWidth === "number" && Number.isFinite(window.innerWidth)'
+    '    ? window.innerWidth : Number((document.documentElement && document.documentElement.clientWidth) || 0);'
+    '  const vh = typeof window.innerHeight === "number" && Number.isFinite(window.innerHeight)'
+    '    ? window.innerHeight : Number((document.documentElement && document.documentElement.clientHeight) || 0);'
+    '  const btns = [...document.querySelectorAll("button")].filter('
+    '    b => /^(?:任务|Tasks?)$/i.test((b.innerText || b.getAttribute("aria-label") || "").trim())'
+    '  );'
+    '  if (!btns.length) return {found: false, in_viewport: false, vw, vh};'
+    '  for (const b of btns) {'
+    '    const r = b.getBoundingClientRect ? b.getBoundingClientRect() : null;'
+    '    if (!r) continue;'
+    '    const cx = r.left + r.width / 2;'
+    '    const cy = r.top + r.height / 2;'
+    '    const inVp = Number.isFinite(vw) && Number.isFinite(vh) && vw > 0 && vh > 0 &&'
+    '      Number.isFinite(r.width) && Number.isFinite(r.height) && r.width > 0 && r.height > 0 &&'
+    '      Number.isFinite(cx) && Number.isFinite(cy) && cx >= 0 && cx < vw && cy >= 0 && cy < vh;'
+    '    if (inVp) return {found: true, in_viewport: true, x: cx, y: cy, width: r.width, height: r.height, vw, vh};'
+    '  }'
+    '  const r = btns[0].getBoundingClientRect ? btns[0].getBoundingClientRect() : null;'
+    '  return {'
+    '    found: true, in_viewport: false,'
+    '    x: r ? (r.left + r.width / 2) : null,'
+    '    y: r ? (r.top + r.height / 2) : null,'
+    '    width: r ? r.width : 0,'
+    '    height: r ? r.height : 0,'
+    '    vw, vh'
+    '  };'
+    '})()'
+)
+
+_RETRYABLE_CLICK_LAYOUT_ERROR_RE = re.compile(
+    r"(?:off_viewport|zero_rect|zero bounding rect|occluded_by_other_element|disconnected|stale accessibility ref)",
+    re.IGNORECASE,
+)
+
+
+def _query_dom_task_button_rect(runner: OrcaRunner, page_id: str) -> dict[str, Any] | None:
+    """Query viewport & bounding rect of Gemini 任务/Tasks button via eval.
+
+    Returns a structured dict when supported by the runner, or None if unsupported
+    (e.g. test fakes returning strings/booleans/None).
+    """
+    try:
+        res = runner(["eval", "--page", page_id, "--expression", TASK_BUTTON_RECT_DOM_EXPR, "--json"])
+    except Exception:
+        return None
+    if not isinstance(res, dict):
+        return None
+    inner = res.get("result")
+    if not isinstance(inner, dict) or "result" not in inner:
+        return None
+    val = inner["result"]
+    if not isinstance(val, dict) or "found" not in val or "in_viewport" not in val:
+        return None
+    return val
+
+
+def _is_retryable_click_layout_error(exc: Exception) -> bool:
+    return bool(_RETRYABLE_CLICK_LAYOUT_ERROR_RE.search(str(exc)))
+
 
 def _query_dom_task_mode_active(runner: OrcaRunner, page_id: str) -> bool | None:
     """Query real DOM aria-pressed state on the Gemini 任务/Tasks button via orca eval.
@@ -1145,27 +1608,102 @@ def _activate_task_mode(
     job_id: str,
     sleep_fn: Callable[[float], None],
 ) -> str:
-    """Wait for `任务` / `Tasks` button, click it, and strictly confirm Task mode activation."""
+    """Wait for `任务` / `Tasks` button to enter viewport and stabilize, click it, and strictly confirm Task mode."""
     task_ref = None
     snap = ""
     eff_poll = max(0.05, float(DEFAULT_TASK_BUTTON_POLL_SEC))
     max_polls = max(1, int(round(max(0.0, float(DEFAULT_TASK_BUTTON_WAIT_SEC)) / eff_poll)))
-    for _ in range(max_polls):
+    prev_in_vp_pos: tuple[float, float] | None = None
+    for poll_idx in range(max_polls):
         snap = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
         if _dismiss_known_popups(runner, page_id, snap, sleep_fn):
+            prev_in_vp_pos = None
             continue
         if _is_task_mode_confirmed(runner, page_id, snap, clicked_task=False):
             return snap
         task_ref = find_ref(snap, TASK_BUTTON_RE)
         if task_ref:
-            break
-        sleep_fn(eff_poll)
+            rect_info = _query_dom_task_button_rect(runner, page_id)
+            if rect_info is None:
+                break
+            try:
+                vw = float(rect_info.get("vw") or 0)
+                vh = float(rect_info.get("vh") or 0)
+            except (TypeError, ValueError):
+                vw, vh = 0.0, 0.0
+            if rect_info.get("in_viewport"):
+                try:
+                    pos = (float(rect_info["x"]), float(rect_info["y"]))
+                except (KeyError, TypeError, ValueError):
+                    break
+                if (
+                    prev_in_vp_pos is not None
+                    and abs(pos[0] - prev_in_vp_pos[0]) <= 2.0
+                    and abs(pos[1] - prev_in_vp_pos[1]) <= 2.0
+                ):
+                    break
+                prev_in_vp_pos = pos
+                if poll_idx + 1 < max_polls:
+                    sleep_fn(min(eff_poll, 0.25))
+                continue
+            prev_in_vp_pos = None
+            # Collapsed/zero viewport requires click-time CDP window recovery instead of spinning here.
+            if not math.isfinite(vw) or not math.isfinite(vh) or vw <= 0.0 or vh <= 0.0:
+                break
+            if poll_idx + 1 < max_polls:
+                sleep_fn(eff_poll)
+            continue
+        prev_in_vp_pos = None
+        if poll_idx + 1 < max_polls:
+            sleep_fn(eff_poll)
 
     if not task_ref:
         raise RuntimeError(f"[{job_id}] missing 任务/Tasks button on page {page_id}")
 
-    for attempt in range(3):
-        runner(["click", "--page", page_id, "--element", task_ref, "--json"])
+    max_layout_retries = max(
+        1,
+        int(round(max(0.0, float(DEFAULT_TASK_CLICK_LAYOUT_WAIT_SEC)) / eff_poll)),
+    )
+    click_attempts = 0
+    layout_retries = 0
+    last_click_err: str | None = None
+
+    while click_attempts < 3:
+        try:
+            runner(["click", "--page", page_id, "--element", task_ref, "--json"])
+        except RuntimeError as exc:
+            if not _is_retryable_click_layout_error(exc):
+                raise
+            last_click_err = str(exc)
+            if layout_retries >= max_layout_retries:
+                break
+            layout_retries += 1
+            sleep_fn(eff_poll)
+            snap = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
+            if _dismiss_known_popups(runner, page_id, snap, sleep_fn):
+                snap = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
+            if _is_task_mode_confirmed(runner, page_id, snap, clicked_task=False):
+                return snap
+            next_ref = find_ref(snap, TASK_BUTTON_RE)
+            if not next_ref:
+                while layout_retries < max_layout_retries:
+                    layout_retries += 1
+                    sleep_fn(eff_poll)
+                    snap = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
+                    if _dismiss_known_popups(runner, page_id, snap, sleep_fn):
+                        snap = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
+                    if _is_task_mode_confirmed(runner, page_id, snap, clicked_task=False):
+                        return snap
+                    next_ref = find_ref(snap, TASK_BUTTON_RE)
+                    if next_ref:
+                        break
+            if not next_ref:
+                break
+            task_ref = next_ref
+            continue
+
+        click_attempts += 1
+        last_click_err = None
         sleep_fn(0.5)
         snap = runner(["snapshot", "--page", page_id, "--interactive"])["text"]
         if _dismiss_known_popups(runner, page_id, snap, sleep_fn):
@@ -1176,11 +1714,12 @@ def _activate_task_mode(
         if not next_ref:
             break
         task_ref = next_ref
-        if attempt < 2:
+        if click_attempts < 3:
             sleep_fn(0.5)
 
+    detail = f" (last click error: {last_click_err})" if last_click_err else ""
     raise RuntimeError(
-        f"[{job_id}] failed to confirm 任务 mode activation on page {page_id}; aborting before send"
+        f"[{job_id}] failed to confirm 任务 mode activation on page {page_id}; aborting before send{detail}"
     )
 
 
@@ -1243,18 +1782,83 @@ def _ensure_model_selected(
     *,
     max_wait_sec: float = DEFAULT_MODEL_SELECTOR_WAIT_SEC,
     poll_sec: float = DEFAULT_MODEL_SELECTOR_POLL_SEC,
+    account: int | None = None,
+    state_dir: Path | str | None = None,
+    now: float | None = None,
 ) -> str:
-    """Confirm target model (4 Neon / 4 Carbon) is active, polling until selector renders."""
+    """Confirm target model (4 Neon / 4 Carbon) is active, polling until selector renders.
+
+    A disabled quota-exhausted menu item for the target model records a per-account/model
+    cooldown in `<state_dir>/model-cooldowns.json` and raises a `quota_exhausted` error.
+    """
     want_label = "Carbon" if str(model).lower() == "carbon" else "Neon"
+    now_ts = time.time() if now is None else float(now)
+    cooldown_account: int | None = None
+    if account is not None and not isinstance(account, bool):
+        try:
+            cooldown_account = int(account)
+        except (TypeError, ValueError):
+            cooldown_account = None
+    cooldown_state_dir = Path(state_dir) if state_dir is not None else None
+    can_track_cooldown = cooldown_account is not None and cooldown_state_dir is not None
+
+    def _clear_ok_cooldown() -> None:
+        if not can_track_cooldown:
+            return
+        try:
+            _clear_model_quota_cooldown(
+                cooldown_state_dir, cooldown_account, want_label, now=now_ts
+            )
+        except Exception as exc:
+            _log_worker_warning(f"failed to clear model quota cooldown: {exc}")
+
+    def _raise_if_quota_blocked(menu_text: str) -> None:
+        block = _find_model_quota_block(menu_text, want_label)
+        if not block:
+            return
+        label = str(block["label"])
+        until, reset_epoch = _model_quota_cooldown_until(label, now_ts)
+        if can_track_cooldown:
+            try:
+                entry = _record_model_quota_cooldown(
+                    cooldown_state_dir,
+                    cooldown_account,
+                    want_label,
+                    label=label,
+                    now=now_ts,
+                )
+                until = float(entry["until"])
+            except Exception as exc:
+                _log_worker_warning(f"failed to record model quota cooldown: {exc}")
+        until_txt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(until))
+        if reset_epoch is not None and reset_epoch > now_ts:
+            reset_txt = (
+                f"reset hint '{label}' (resets at "
+                f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(reset_epoch))})"
+            )
+        else:
+            reset_txt = (
+                f"reset hint '{label}' (reset time unparsed or elapsed; "
+                f"default {int(DEFAULT_MODEL_COOLDOWN_SEC // 60)}m cooldown)"
+            )
+        raise RuntimeError(
+            f"[{job_id}] quota_exhausted: target model 4 {want_label} is disabled in the model menu; "
+            f"{reset_txt}; cooling down until {until_txt}; no upgrade clicked; aborting before send"
+        )
+
     _raise_if_model_unlock_required(snap, want_label, job_id)
     if _is_model_selected(snap, want_label):
+        _clear_ok_cooldown()
         return snap
+    _raise_if_quota_blocked(snap)
 
     mode_ref = find_model_selector(snap)
     if not mode_ref and _dismiss_known_popups(runner, page_id, snap, sleep_fn):
         snap = take_snapshot(runner, page_id)
         if _is_model_selected(snap, want_label):
+            _clear_ok_cooldown()
             return snap
+        _raise_if_quota_blocked(snap)
         mode_ref = find_model_selector(snap)
 
     if not mode_ref:
@@ -1267,7 +1871,9 @@ def _ensure_model_selected(
             if _dismiss_known_popups(runner, page_id, snap, sleep_fn):
                 snap = take_snapshot(runner, page_id)
             if _is_model_selected(snap, want_label):
+                _clear_ok_cooldown()
                 return snap
+            _raise_if_quota_blocked(snap)
             mode_ref = find_model_selector(snap)
             if mode_ref:
                 break
@@ -1278,14 +1884,18 @@ def _ensure_model_selected(
         )
 
     res = runner(["click", "--page", page_id, "--element", mode_ref, "--json"])
-    mref = _find_model_option(_effects_lines(res), want_label)
+    menu_text = _effects_lines(res)
+    _raise_if_quota_blocked(menu_text)
+    mref = _find_model_option(menu_text, want_label)
     if not mref:
         snap2 = take_snapshot(runner, page_id)
+        _raise_if_quota_blocked(snap2)
         mref = _find_model_option(snap2, want_label)
     if not mref:
         for _ in range(3):
             sleep_fn(0.4)
             snap2 = take_snapshot(runner, page_id)
+            _raise_if_quota_blocked(snap2)
             mref = _find_model_option(snap2, want_label)
             if mref:
                 break
@@ -1301,10 +1911,12 @@ def _ensure_model_selected(
     for attempt in range(confirm_attempts):
         _raise_if_model_unlock_required(snap_after, want_label, job_id)
         if _is_model_selected(snap_after, want_label):
+            _clear_ok_cooldown()
             return snap_after
         if _dismiss_known_popups(runner, page_id, snap_after, sleep_fn):
             snap_after = take_snapshot(runner, page_id)
             if _is_model_selected(snap_after, want_label):
+                _clear_ok_cooldown()
                 return snap_after
         if attempt + 1 < confirm_attempts:
             sleep_fn(DEFAULT_MODEL_CONFIRM_POLL_SEC)
@@ -1673,11 +2285,12 @@ def _poll_upload_ready(
         except Exception as exc:
             last_err = str(exc)
         if idx + 1 < polls:
-            sleep_fn(0.5)
+            sleep_fn(UPLOAD_READY_POLL_INTERVAL_SEC)
 
+    window_sec = max(0.0, float(initial_sleep)) + max(0, polls - 1) * UPLOAD_READY_POLL_INTERVAL_SEC
     detail_msg = f"eval_error={last_err}" if last_err else last_detail
     raise RuntimeError(
-        f"[{job_id}] attachment upload did not become ready after {polls} polls ({detail_msg}); aborting before send"
+        f"[{job_id}] attachment upload did not become ready after {polls} polls (~{window_sec:g}s) ({detail_msg}); aborting before send"
     )
 
 
@@ -1834,6 +2447,7 @@ def _reserve_job_attempt(
     timeout_sec: float | None,
     expected_attempt: int | None = None,
     max_retries: int | None = None,
+    presend_retry: bool = False,
     cfg: dict[str, Any] | None = None,
 ) -> tuple[bool, dict[str, Any], int]:
     """Under shared per-job lock, verify state/deadline/activity and atomically bump attempt."""
@@ -1856,15 +2470,17 @@ def _reserve_job_attempt(
             if expected_attempt is not None:
                 if cur_attempt != int(expected_attempt):
                     return False, latest, 0
-                if str(latest.get("backend") or "bridge").lower() != "bridge":
+                is_bridge = str(latest.get("backend") or "bridge").lower() == "bridge"
+                if not presend_retry and not is_bridge:
                     return False, latest, 0
-                calls_now = count_bridge_calls(state_dir, job_id, attempt=cur_attempt)
-                active_cmds_now = read_active_commands_by_job(state_dir, now_fn=now_fn)
-                if calls_now > int(latest.get("baseline_calls", 0)) or active_cmds_now.get(job_id, 0) > 0:
-                    if cur_status != "running":
-                        latest["status"] = "running"
-                        save_job_record(state_dir, latest)
-                    return False, latest, 0
+                if is_bridge:
+                    calls_now = count_bridge_calls(state_dir, job_id, attempt=cur_attempt)
+                    active_cmds_now = read_active_commands_by_job(state_dir, now_fn=now_fn)
+                    if calls_now > int(latest.get("baseline_calls", 0)) or active_cmds_now.get(job_id, 0) > 0:
+                        if cur_status != "running":
+                            latest["status"] = "running"
+                            save_job_record(state_dir, latest)
+                        return False, latest, 0
                 if max_retries is not None and cur_attempt > max(0, int(max_retries)):
                     return False, latest, 0
 
@@ -1875,7 +2491,7 @@ def _reserve_job_attempt(
                 and not isinstance(eff_timeout_sec, bool)
                 and float(eff_timeout_sec) <= 0
             ) or (eff_deadline is not None and now_pre >= float(eff_deadline)):
-                if expected_attempt is not None:
+                if expected_attempt is not None and not presend_retry:
                     # Retry expired before firing: abort retry without bypassing wait_for_jobs's active-grace check.
                     return False, latest, 0
                 latest["status"] = "timeout"
@@ -1922,6 +2538,30 @@ def _reserve_job_attempt(
             _notify_orca_terminal_safe(state_dir, job_id, cfg)
 
 
+def _log_worker_warning(message: str) -> None:
+    try:
+        safe = bridge_server.redact_output_secrets(message, secret_path="")
+        sys.stderr.write(f"[worker] WARNING: {safe}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def _safe_close_tab(active_runner: OrcaRunner | None, pid: str | None) -> bool:
+    if not pid or active_runner is None:
+        return False
+    try:
+        res = active_runner(["tab", "close", "--page", pid, "--json"])
+    except Exception as exc:
+        safe = cdp_driver.redact_urls_in_text(str(exc))
+        _log_worker_warning(f"tab close failed for {pid}: {safe[:300]}")
+        return False
+    if isinstance(res, dict) and res.get("ok") is False:
+        _log_worker_warning(f"tab close returned ok=false for {pid}")
+        return False
+    return True
+
+
 def fire_account_batch(
     account: int,
     jobs: list[dict[str, Any]],
@@ -1936,6 +2576,7 @@ def fire_account_batch(
     deadline_at: float | None = None,
     timeout_sec: float | None = None,
     isolate_errors: bool | None = None,
+    retries: int | None = None,
 ) -> list[dict[str, Any]]:
     """Dispatch eligible jobs for one account using per-account AccountLock (cdp) or BrowserUILock (orca)."""
     if not jobs:
@@ -1961,14 +2602,6 @@ def fire_account_batch(
             return owned_cdp_runner
         return run_orca
 
-    def _safe_close_tab(active_runner: OrcaRunner | None, pid: str | None) -> None:
-        if not pid or active_runner is None:
-            return
-        try:
-            active_runner(["tab", "close", "--page", pid, "--json"])
-        except Exception:
-            pass
-
     try:
         for job in jobs:
             jid = job["job_id"]
@@ -1976,318 +2609,419 @@ def fire_account_batch(
             job_deadline_override = (
                 item_retry_deadline if item_retry_deadline is not None else deadline_at
             )
-            # Reserve attempt under job_<id>.lock BEFORE acquiring UI/AccountLock (never invert lock order).
-            should_fire, latest, baseline_calls = _reserve_job_attempt(
-                state_dir,
-                jid,
-                account,
-                now_fn=now_fn,
-                deadline_at=job_deadline_override,
-                timeout_sec=timeout_sec,
-                expected_attempt=job.get("_retry_expected_attempt"),
-                max_retries=job.get("_retry_max_retries"),
-                cfg=cfg,
+            raw_job_retries = (
+                job.get("_retry_max_retries")
+                if job.get("_retry_max_retries") is not None
+                else (retries if retries is not None else DEFAULT_RETRIES)
             )
-            if not should_fire:
-                results.append(latest)
-                continue
+            eff_max_retries = max(0, int(raw_job_retries))
+            reserve_expected_attempt = job.get("_retry_expected_attempt")
+            reserve_max_retries = job.get("_retry_max_retries")
+            is_presend_retry = False
 
-            job_driver = (
-                explicit_driver
-                if explicit_driver is not None
-                else resolve_browser_driver(
-                    cfg,
-                    driver_override=latest.get("browser_driver") or job.get("browser_driver"),
+            while True:
+                # Reserve attempt under job_<id>.lock BEFORE acquiring UI/AccountLock (never invert lock order).
+                should_fire, latest, baseline_calls = _reserve_job_attempt(
+                    state_dir,
+                    jid,
+                    account,
+                    now_fn=now_fn,
+                    deadline_at=job_deadline_override,
+                    timeout_sec=timeout_sec,
+                    expected_attempt=reserve_expected_attempt,
+                    max_retries=reserve_max_retries,
+                    presend_retry=is_presend_retry,
+                    cfg=cfg,
                 )
-            )
-            base_url = base_url_for_account(account, job_driver)
+                if not should_fire:
+                    results.append(latest)
+                    break
 
-            t0 = now_fn()
-            eff_deadline = (
-                job_deadline_override if job_deadline_override is not None else latest.get("deadline_at")
-            )
-            eff_lock_timeout = float(lock_timeout_sec)
-            if eff_deadline is not None:
-                rem_lock = float(eff_deadline) - t0
-                if rem_lock <= 0:
-                    became_timeout = False
-                    with bridge_server.job_lock(state_dir, jid):
-                        cur_rec = load_job_record(state_dir, jid)
-                        if str(cur_rec.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
-                            cur_rec["status"] = "timeout"
-                            cur_rec["finished_at"] = round(t0, 3)
-                            save_job_record(state_dir, cur_rec)
-                            became_timeout = True
-                        results.append(cur_rec)
-                    if became_timeout:
-                        _notify_orca_terminal_safe(state_dir, jid, cfg)
-                    continue
-                eff_lock_timeout = min(eff_lock_timeout, max(0.05, rem_lock))
+                cur_attempt_num = int(latest.get("active_attempt", latest.get("attempt", 1)) or 1)
+                job_driver = (
+                    explicit_driver
+                    if explicit_driver is not None
+                    else resolve_browser_driver(
+                        cfg,
+                        driver_override=latest.get("browser_driver") or job.get("browser_driver"),
+                    )
+                )
+                base_url = base_url_for_account(account, job_driver)
 
-            send_clicked = False
-            notify_after_ui_lock = False
-            try:
-                with acquire_ui_lock(state_dir, job_driver, account, timeout_sec=eff_lock_timeout) as ui_lock:
-                    ui_lock.touch()
-                    if job_driver == "cdp" and cdp_driver.is_login_active(state_dir, account):
-                        raise RuntimeError(
-                            f"[{jid}] Account {account} has active interactive login; refusing to dispatch"
-                        )
-                    # Re-verify terminal state & deadline after acquiring UI/AccountLock, before opening a tab.
-                    now_locked = now_fn()
-                    with bridge_server.job_lock(state_dir, jid):
-                        pre_rec = load_job_record(state_dir, jid)
-                        if str(pre_rec.get("status") or "").lower() in TERMINAL_JOB_STATUSES:
-                            results.append(pre_rec)
-                            continue
-                        pre_timeout_sec = (
-                            timeout_sec if timeout_sec is not None else pre_rec.get("timeout_sec")
-                        )
-                        if (
-                            pre_timeout_sec is not None
-                            and not isinstance(pre_timeout_sec, bool)
-                            and float(pre_timeout_sec) <= 0
-                        ) or (eff_deadline is not None and now_locked >= float(eff_deadline)):
-                            pre_rec["status"] = "timeout"
-                            pre_rec["finished_at"] = round(now_locked, 3)
-                            save_job_record(state_dir, pre_rec)
-                            notify_after_ui_lock = True
-                            results.append(pre_rec)
-                            continue
+                t0 = now_fn()
+                eff_deadline = (
+                    job_deadline_override if job_deadline_override is not None else latest.get("deadline_at")
+                )
+                eff_lock_timeout = float(lock_timeout_sec)
+                if eff_deadline is not None:
+                    rem_lock = float(eff_deadline) - t0
+                    if rem_lock <= 0:
+                        became_timeout = False
+                        with bridge_server.job_lock(state_dir, jid):
+                            cur_rec = load_job_record(state_dir, jid)
+                            if str(cur_rec.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
+                                cur_rec["status"] = "timeout"
+                                cur_rec["finished_at"] = round(t0, 3)
+                                save_job_record(state_dir, cur_rec)
+                                became_timeout = True
+                            results.append(cur_rec)
+                        if became_timeout:
+                            _notify_orca_terminal_safe(state_dir, jid, cfg)
+                        break
+                    eff_lock_timeout = min(eff_lock_timeout, max(0.05, rem_lock))
 
-                    active_runner: OrcaRunner | None = None
-                    page_id: str | None = None
-                    try:
-                        active_runner = _resolve_runner(job_driver)
-                        tab = active_runner(["tab", "create", "--url", base_url, "--json"])
-                        page_id = tab["result"]["browserPageId"]
+                send_clicked = False
+                notify_after_ui_lock = False
+                retry_presend_transient = False
+                active_runner: OrcaRunner | None = None
+                try:
+                    with acquire_ui_lock(state_dir, job_driver, account, timeout_sec=eff_lock_timeout) as ui_lock:
+                        ui_lock.touch()
+                        if job_driver == "cdp" and cdp_driver.is_login_active(state_dir, account):
+                            raise RuntimeError(
+                                f"[{jid}] Account {account} has active interactive login; refusing to dispatch"
+                            )
+                        # Re-verify terminal state & deadline after acquiring UI/AccountLock, before opening a tab.
+                        now_locked = now_fn()
+                        with bridge_server.job_lock(state_dir, jid):
+                            pre_rec = load_job_record(state_dir, jid)
+                            if str(pre_rec.get("status") or "").lower() in TERMINAL_JOB_STATUSES:
+                                results.append(pre_rec)
+                                break
+                            pre_timeout_sec = (
+                                timeout_sec if timeout_sec is not None else pre_rec.get("timeout_sec")
+                            )
+                            if (
+                                pre_timeout_sec is not None
+                                and not isinstance(pre_timeout_sec, bool)
+                                and float(pre_timeout_sec) <= 0
+                            ) or (eff_deadline is not None and now_locked >= float(eff_deadline)):
+                                pre_rec["status"] = "timeout"
+                                pre_rec["finished_at"] = round(now_locked, 3)
+                                save_job_record(state_dir, pre_rec)
+                                notify_after_ui_lock = True
+                                results.append(pre_rec)
+                                break
 
-                        target_model = str(latest.get("model") or cfg.get("default_model") or "neon")
+                        page_id: str | None = None
                         try:
-                            snap = _activate_task_mode(active_runner, page_id, jid, sleep_fn)
-                        except RuntimeError as task_exc:
-                            if "missing 任务/Tasks button" not in str(task_exc):
-                                raise
-                            _safe_close_tab(active_runner, page_id)
-                            page_id = None
-                            sleep_fn(1.0)
-                            ui_lock.touch()
+                            active_runner = _resolve_runner(job_driver)
                             tab = active_runner(["tab", "create", "--url", base_url, "--json"])
                             page_id = tab["result"]["browserPageId"]
-                            snap = _activate_task_mode(active_runner, page_id, jid, sleep_fn)
-                        _ensure_model_selected(active_runner, page_id, jid, snap, target_model, sleep_fn)
-                        # Single latest snapshot must simultaneously confirm Task mode + target model.
-                        _, box_ref = _verify_ready_before_send(
-                            active_runner, page_id, jid, target_model, sleep_fn=sleep_fn
-                        )
 
-                        attachments = list(latest.get("attachments") or [])
-                        if attachments:
-                            _upload_attachments(
+                            target_model = str(latest.get("model") or cfg.get("default_model") or "neon")
+                            try:
+                                snap = _activate_task_mode(active_runner, page_id, jid, sleep_fn)
+                            except RuntimeError as task_exc:
+                                if "missing 任务/Tasks button" not in str(task_exc):
+                                    raise
+                                _safe_close_tab(active_runner, page_id)
+                                page_id = None
+                                sleep_fn(1.0)
+                                ui_lock.touch()
+                                tab = active_runner(["tab", "create", "--url", base_url, "--json"])
+                                page_id = tab["result"]["browserPageId"]
+                                snap = _activate_task_mode(active_runner, page_id, jid, sleep_fn)
+                            _ensure_model_selected(
                                 active_runner,
                                 page_id,
                                 jid,
-                                attachments,
+                                snap,
+                                target_model,
                                 sleep_fn,
-                                driver=job_driver,
+                                account=account,
+                                state_dir=state_dir,
+                                now=now_fn(),
                             )
-                            # Re-verify Task mode + target model + fresh textbox after upload (guards UI reset).
+                            # Single latest snapshot must simultaneously confirm Task mode + target model.
                             _, box_ref = _verify_ready_before_send(
                                 active_runner, page_id, jid, target_model, sleep_fn=sleep_fn
                             )
 
-                        dc_spec_file: Path | None = None
-                        if str(latest.get("backend") or "bridge").lower() == "dc":
-                            out_dir = Path(latest["output_dir"])
-                            out_dir.mkdir(parents=True, exist_ok=True)
-                            dc_spec_file = out_dir / "TASK_PROMPT.md"
-                            bridge_server.atomic_write_text(
-                                dc_spec_file, str(latest.get("task_prompt") or "") + "\n"
+                            attachments = list(latest.get("attachments") or [])
+                            if attachments:
+                                _upload_attachments(
+                                    active_runner,
+                                    page_id,
+                                    jid,
+                                    attachments,
+                                    sleep_fn,
+                                    driver=job_driver,
+                                )
+                                # Re-verify Task mode + target model + fresh textbox after upload (guards UI reset).
+                                _, box_ref = _verify_ready_before_send(
+                                    active_runner, page_id, jid, target_model, sleep_fn=sleep_fn
+                                )
+
+                            dc_spec_file: Path | None = None
+                            if str(latest.get("backend") or "bridge").lower() == "dc":
+                                out_dir = Path(latest["output_dir"])
+                                out_dir.mkdir(parents=True, exist_ok=True)
+                                dc_spec_file = out_dir / "TASK_PROMPT.md"
+                                bridge_server.atomic_write_text(
+                                    dc_spec_file, str(latest.get("task_prompt") or "") + "\n"
+                                )
+
+                            prompt = build_dispatch_prompt(latest, cfg, dc_task_spec_file=dc_spec_file)
+
+                            fill_res = active_runner(
+                                ["fill", "--page", page_id, "--element", box_ref, "--value-stdin", "--json"],
+                                stdin_text=prompt,
                             )
+                            lines = _effects_lines(fill_res)
+                            send_ref = find_ref(lines, SEND_BUTTON_RE)
+                            if not send_ref:
+                                snap_send = active_runner(["snapshot", "--page", page_id, "--interactive"])["text"]
+                                send_ref = find_ref(snap_send, SEND_BUTTON_RE)
+                            if not send_ref:
+                                raise RuntimeError(f"[{jid}] missing 发送/Send button on page {page_id}")
 
-                        prompt = build_dispatch_prompt(latest, cfg, dc_task_spec_file=dc_spec_file)
+                            # Final pre-send deadline & terminal-state check right before clicking Send.
+                            now_before_send = now_fn()
+                            with bridge_server.job_lock(state_dir, jid):
+                                cur_rec = load_job_record(state_dir, jid)
+                                if str(cur_rec.get("status") or "").lower() in TERMINAL_JOB_STATUSES:
+                                    results.append(cur_rec)
+                                    break
+                                cur_timeout_sec = (
+                                    timeout_sec if timeout_sec is not None else cur_rec.get("timeout_sec")
+                                )
+                                if (
+                                    cur_timeout_sec is not None
+                                    and not isinstance(cur_timeout_sec, bool)
+                                    and float(cur_timeout_sec) <= 0
+                                ) or (
+                                    eff_deadline is not None and now_before_send >= float(eff_deadline)
+                                ):
+                                    cur_rec["status"] = "timeout"
+                                    cur_rec["finished_at"] = round(now_before_send, 3)
+                                    save_job_record(state_dir, cur_rec)
+                                    notify_after_ui_lock = True
+                                    results.append(cur_rec)
+                                    break
 
-                        fill_res = active_runner(
-                            ["fill", "--page", page_id, "--element", box_ref, "--value-stdin", "--json"],
-                            stdin_text=prompt,
-                        )
-                        lines = _effects_lines(fill_res)
-                        send_ref = find_ref(lines, SEND_BUTTON_RE)
-                        if not send_ref:
-                            snap_send = active_runner(["snapshot", "--page", page_id, "--interactive"])["text"]
-                            send_ref = find_ref(snap_send, SEND_BUTTON_RE)
-                        if not send_ref:
-                            raise RuntimeError(f"[{jid}] missing 发送/Send button on page {page_id}")
+                            send_clicked = True
+                            active_runner(["click", "--page", page_id, "--element", send_ref, "--json"])
 
-                        # Final pre-send deadline & terminal-state check right before clicking Send.
-                        now_before_send = now_fn()
+                            chat_url: str | None = None
+                            url_poll = max(0.05, float(DEFAULT_POST_SEND_CHAT_URL_POLL_SEC))
+                            url_max_polls = max(
+                                1,
+                                int(round(max(0.0, float(DEFAULT_POST_SEND_CHAT_URL_WAIT_SEC)) / url_poll)),
+                            )
+                            for _ in range(url_max_polls):
+                                cur = str(
+                                    active_runner(
+                                        ["eval", "--page", page_id, "--expression", "location.href", "--json"]
+                                    )
+                                    .get("result", {})
+                                    .get("result", "")
+                                )
+                                if cur and CHAT_URL_RE.search(cur):
+                                    norm_cur = (
+                                        normalize_chat_url_for_driver(
+                                            cur,
+                                            "cdp",
+                                            account=account,
+                                            source_driver="cdp",
+                                        )
+                                        if job_driver == "cdp"
+                                        else cur
+                                    )
+                                    if norm_cur != prev_chat_url and cur != prev_chat_url:
+                                        chat_url = norm_cur
+                                        break
+                                sleep_fn(url_poll)
+
+                            now_sent = now_fn()
+                            fire_sec = round(max(0.0, now_sent - t0), 2)
+                            with bridge_server.job_lock(state_dir, jid):
+                                updated = load_job_record(state_dir, jid)
+                                cur_after = str(updated.get("status") or "").lower()
+                                if cur_after not in TERMINAL_JOB_STATUSES:
+                                    if chat_url is not None:
+                                        updated["status"] = "dispatched"
+                                        updated["send_uncertain"] = False
+                                        updated.pop("error", None)
+                                    else:
+                                        updated["status"] = "uncertain"
+                                        updated["send_uncertain"] = True
+                                per_job_timeout = _resolve_job_timeout_sec(updated)
+                                updated.setdefault(
+                                    "timeout_sec",
+                                    int(per_job_timeout)
+                                    if float(per_job_timeout).is_integer()
+                                    else per_job_timeout,
+                                )
+                                preserve_deadline = job_deadline_override is not None and (
+                                    deadline_at is not None
+                                    or bool(job.get("_retry_preserve_deadline"))
+                                )
+                                final_deadline_at = (
+                                    round(float(job_deadline_override), 3)
+                                    if preserve_deadline
+                                    else round(now_sent + per_job_timeout, 3)
+                                )
+                                updated.update(
+                                    {
+                                        "account": account,
+                                        "browser_driver": job_driver,
+                                        "chat_url": chat_url,
+                                        "fire_sec": fire_sec,
+                                        "dispatched_at": round(now_sent, 3),
+                                        "deadline_at": final_deadline_at,
+                                        "baseline_calls": baseline_calls,
+                                    }
+                                )
+                                save_job_record(state_dir, updated)
+                            prev_chat_url = chat_url or prev_chat_url
+                            results.append(updated)
+                        finally:
+                            # Always close this job's tab BEFORE releasing UI/AccountLock.
+                            _safe_close_tab(active_runner, page_id)
+                except Exception as exc:
+                    now_err = now_fn()
+                    if isinstance(exc, TimeoutError) and eff_deadline is not None and now_err >= float(eff_deadline):
+                        became_timeout = False
                         with bridge_server.job_lock(state_dir, jid):
                             cur_rec = load_job_record(state_dir, jid)
-                            if str(cur_rec.get("status") or "").lower() in TERMINAL_JOB_STATUSES:
-                                results.append(cur_rec)
-                                continue
-                            cur_timeout_sec = (
-                                timeout_sec if timeout_sec is not None else cur_rec.get("timeout_sec")
+                            if str(cur_rec.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
+                                cur_rec["status"] = "timeout"
+                                cur_rec["finished_at"] = round(now_err, 3)
+                                save_job_record(state_dir, cur_rec)
+                                became_timeout = True
+                            results.append(cur_rec)
+                        if became_timeout:
+                            _notify_orca_terminal_safe(state_dir, jid, cfg)
+                        break
+                    extra_urls: list[str] = []
+                    try:
+                        ext_ep = cdp_driver.get_cdp_endpoints(cfg).get(int(account))
+                        if ext_ep:
+                            extra_urls.append(ext_ep)
+                    except Exception:
+                        pass
+                    safe_err = cdp_driver.redact_urls_in_text(
+                        bridge_server.redact_output_secrets(
+                            str(exc), secret_path=str(cfg.get("secret_path") or "")
+                        ),
+                        extra_urls=extra_urls,
+                    )
+                    retryable_transport = (
+                        job_driver == "cdp" and cdp_driver.is_retryable_cdp_transport_error(exc)
+                    )
+                    can_retry_transient = (
+                        (not send_clicked)
+                        and (
+                            cdp_driver.is_retryable_cdp_session_error(exc)
+                            or retryable_transport
+                        )
+                        and cur_attempt_num <= eff_max_retries
+                        and (eff_deadline is None or now_err < float(eff_deadline))
+                    )
+                    handled_by_retry_guard = False
+                    if can_retry_transient:
+                        with bridge_server.job_lock(state_dir, jid):
+                            cur_rec = load_job_record(state_dir, jid)
+                            cur_st = str(cur_rec.get("status") or "").lower()
+                            cur_att_disk = int(
+                                cur_rec.get("active_attempt", cur_rec.get("attempt", 0)) or 0
                             )
                             if (
-                                cur_timeout_sec is not None
-                                and not isinstance(cur_timeout_sec, bool)
-                                and float(cur_timeout_sec) <= 0
-                            ) or (
-                                eff_deadline is not None and now_before_send >= float(eff_deadline)
+                                cur_st not in TERMINAL_JOB_STATUSES
+                                and read_verified_done(cur_rec) is None
+                                and cur_att_disk == cur_attempt_num
+                                and cur_att_disk <= eff_max_retries
                             ):
-                                cur_rec["status"] = "timeout"
-                                cur_rec["finished_at"] = round(now_before_send, 3)
+                                history = list(cur_rec.get("history") or [])
+                                history.append(
+                                    {
+                                        "attempt": cur_att_disk,
+                                        "chat_url": None,
+                                        "dispatched_at": None,
+                                        "error": safe_err,
+                                        "failed_at": round(now_err, 3),
+                                    }
+                                )
+                                cur_rec["history"] = history
+                                cur_rec["status"] = "queued"
+                                cur_rec["chat_url"] = None
+                                cur_rec["dispatched_at"] = None
                                 save_job_record(state_dir, cur_rec)
-                                notify_after_ui_lock = True
+                                retry_presend_transient = True
+                                handled_by_retry_guard = True
+                            elif (
+                                cur_st in TERMINAL_JOB_STATUSES
+                                or read_verified_done(cur_rec) is not None
+                                or cur_att_disk != cur_attempt_num
+                            ):
                                 results.append(cur_rec)
-                                continue
-
-                        send_clicked = True
-                        active_runner(["click", "--page", page_id, "--element", send_ref, "--json"])
-
-                        chat_url: str | None = None
-                        url_poll = max(0.05, float(DEFAULT_POST_SEND_CHAT_URL_POLL_SEC))
-                        url_max_polls = max(
-                            1,
-                            int(round(max(0.0, float(DEFAULT_POST_SEND_CHAT_URL_WAIT_SEC)) / url_poll)),
-                        )
-                        for _ in range(url_max_polls):
-                            cur = str(
-                                active_runner(
-                                    ["eval", "--page", page_id, "--expression", "location.href", "--json"]
-                                )
-                                .get("result", {})
-                                .get("result", "")
-                            )
-                            if cur and CHAT_URL_RE.search(cur):
-                                norm_cur = (
-                                    normalize_chat_url_for_driver(
-                                        cur,
-                                        "cdp",
-                                        account=account,
-                                        source_driver="cdp",
-                                    )
-                                    if job_driver == "cdp"
-                                    else cur
-                                )
-                                if norm_cur != prev_chat_url and cur != prev_chat_url:
-                                    chat_url = norm_cur
-                                    break
-                            sleep_fn(url_poll)
-
-                        now_sent = now_fn()
-                        fire_sec = round(max(0.0, now_sent - t0), 2)
+                                handled_by_retry_guard = True
+                    if not handled_by_retry_guard:
+                        if first_exc is None:
+                            if safe_err != str(exc):
+                                try:
+                                    clean_exc = type(exc)(safe_err)
+                                except TypeError:
+                                    clean_exc = RuntimeError(safe_err)
+                                clean_exc.__cause__ = None
+                                clean_exc.__context__ = None
+                                first_exc = clean_exc
+                            else:
+                                first_exc = exc
+                        became_failed = False
                         with bridge_server.job_lock(state_dir, jid):
-                            updated = load_job_record(state_dir, jid)
-                            cur_after = str(updated.get("status") or "").lower()
-                            if cur_after not in TERMINAL_JOB_STATUSES:
-                                if chat_url is not None:
-                                    updated["status"] = "dispatched"
-                                    updated["send_uncertain"] = False
+                            cur_rec = load_job_record(state_dir, jid)
+                            if str(cur_rec.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
+                                if send_clicked:
+                                    cur_rec["status"] = "uncertain"
+                                    cur_rec["send_uncertain"] = True
+                                    cur_rec["error"] = safe_err
+                                    cur_rec["dispatched_at"] = round(now_err, 3)
+                                    per_job_timeout = _resolve_job_timeout_sec(cur_rec)
+                                    preserve_deadline = job_deadline_override is not None and (
+                                        deadline_at is not None
+                                        or bool(job.get("_retry_preserve_deadline"))
+                                    )
+                                    cur_rec["deadline_at"] = (
+                                        round(float(job_deadline_override), 3)
+                                        if preserve_deadline
+                                        else round(now_err + per_job_timeout, 3)
+                                    )
                                 else:
-                                    updated["status"] = "uncertain"
-                                    updated["send_uncertain"] = True
-                            per_job_timeout = _resolve_job_timeout_sec(updated)
-                            updated.setdefault(
-                                "timeout_sec",
-                                int(per_job_timeout)
-                                if float(per_job_timeout).is_integer()
-                                else per_job_timeout,
-                            )
-                            preserve_deadline = job_deadline_override is not None and (
-                                deadline_at is not None
-                                or bool(job.get("_retry_preserve_deadline"))
-                            )
-                            final_deadline_at = (
-                                round(float(job_deadline_override), 3)
-                                if preserve_deadline
-                                else round(now_sent + per_job_timeout, 3)
-                            )
-                            updated.update(
-                                {
-                                    "account": account,
-                                    "browser_driver": job_driver,
-                                    "chat_url": chat_url,
-                                    "fire_sec": fire_sec,
-                                    "dispatched_at": round(now_sent, 3),
-                                    "deadline_at": final_deadline_at,
-                                    "baseline_calls": baseline_calls,
-                                }
-                            )
-                            save_job_record(state_dir, updated)
-                        prev_chat_url = chat_url or prev_chat_url
-                        results.append(updated)
-                    finally:
-                        # Always close this job's tab BEFORE releasing UI/AccountLock.
-                        _safe_close_tab(active_runner, page_id)
-            except Exception as exc:
-                now_err = now_fn()
-                if isinstance(exc, TimeoutError) and eff_deadline is not None and now_err >= float(eff_deadline):
-                    became_timeout = False
-                    with bridge_server.job_lock(state_dir, jid):
-                        cur_rec = load_job_record(state_dir, jid)
-                        if str(cur_rec.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
-                            cur_rec["status"] = "timeout"
-                            cur_rec["finished_at"] = round(now_err, 3)
-                            save_job_record(state_dir, cur_rec)
-                            became_timeout = True
-                        results.append(cur_rec)
-                    if became_timeout:
+                                    cur_rec["status"] = "failed"
+                                    cur_rec["error"] = safe_err
+                                    cur_rec["finished_at"] = round(now_err, 3)
+                                    became_failed = True
+                                save_job_record(state_dir, cur_rec)
+                            results.append(cur_rec)
+                        if became_failed:
+                            _notify_orca_terminal_safe(state_dir, jid, cfg)
+                finally:
+                    if notify_after_ui_lock:
                         _notify_orca_terminal_safe(state_dir, jid, cfg)
-                    continue
-                extra_urls: list[str] = []
-                try:
-                    ext_ep = cdp_driver.get_cdp_endpoints(cfg).get(int(account))
-                    if ext_ep:
-                        extra_urls.append(ext_ep)
-                except Exception:
-                    pass
-                safe_err = cdp_driver.redact_urls_in_text(
-                    bridge_server.redact_output_secrets(
-                        str(exc), secret_path=str(cfg.get("secret_path") or "")
-                    ),
-                    extra_urls=extra_urls,
-                )
-                if first_exc is None:
-                    if safe_err != str(exc):
-                        clean_exc = type(exc)(safe_err)
-                        clean_exc.__cause__ = None
-                        clean_exc.__context__ = None
-                        first_exc = clean_exc
-                    else:
-                        first_exc = exc
-                became_failed = False
-                with bridge_server.job_lock(state_dir, jid):
-                    cur_rec = load_job_record(state_dir, jid)
-                    if str(cur_rec.get("status") or "").lower() not in TERMINAL_JOB_STATUSES:
-                        if send_clicked:
-                            cur_rec["status"] = "uncertain"
-                            cur_rec["send_uncertain"] = True
-                            cur_rec["error"] = safe_err
-                            cur_rec["dispatched_at"] = round(now_err, 3)
-                            per_job_timeout = _resolve_job_timeout_sec(cur_rec)
-                            preserve_deadline = job_deadline_override is not None and (
-                                deadline_at is not None
-                                or bool(job.get("_retry_preserve_deadline"))
-                            )
-                            cur_rec["deadline_at"] = (
-                                round(float(job_deadline_override), 3)
-                                if preserve_deadline
-                                else round(now_err + per_job_timeout, 3)
-                            )
+
+                if retry_presend_transient:
+                    if active_runner is not None and retryable_transport:
+                        reset_fn = getattr(active_runner, "reset_transport", None)
+                        if callable(reset_fn):
+                            try:
+                                reset_fn()
+                            except Exception:
+                                pass
                         else:
-                            cur_rec["status"] = "failed"
-                            cur_rec["error"] = safe_err
-                            cur_rec["finished_at"] = round(now_err, 3)
-                            became_failed = True
-                        save_job_record(state_dir, cur_rec)
-                    results.append(cur_rec)
-                if became_failed:
-                    _notify_orca_terminal_safe(state_dir, jid, cfg)
-            finally:
-                if notify_after_ui_lock:
-                    _notify_orca_terminal_safe(state_dir, jid, cfg)
+                            close_runner = getattr(active_runner, "close", None)
+                            if callable(close_runner):
+                                try:
+                                    close_runner()
+                                except Exception:
+                                    pass
+                    reserve_expected_attempt = cur_attempt_num
+                    reserve_max_retries = eff_max_retries
+                    is_presend_retry = True
+                    sleep_fn(1.0)
+                    continue
+                break
     finally:
         if owned_cdp_runner is not None and hasattr(owned_cdp_runner, "close"):
             try:
@@ -2312,6 +3046,7 @@ def dispatch_jobs(
     deadline_at: float | None = None,
     timeout_sec: float | None = None,
     isolate_errors: bool | None = None,
+    retries: int | None = None,
 ) -> list[dict[str, Any]]:
     """Dispatch jobs across accounts concurrently (honoring per-job `browser_driver` when `driver` is None)."""
     if not jobs:
@@ -2335,6 +3070,7 @@ def dispatch_jobs(
         "deadline_at": deadline_at,
         "timeout_sec": timeout_sec,
         "isolate_errors": eff_isolate,
+        "retries": retries,
     }
     if cdp_runner_factory is not None:
         base_fire_kwargs["cdp_runner_factory"] = cdp_runner_factory
@@ -4821,10 +5557,7 @@ def _inspect_and_rescue_one_locked(
             _save_check_reason_if_same_attempt(noop_reason)
             return {"job_id": jid, "action": "noop", "reason": noop_reason, "status": "running"}
         finally:
-            try:
-                active_runner(["tab", "close", "--page", page_id, "--json"])
-            except Exception:
-                pass
+            _safe_close_tab(active_runner, page_id)
     finally:
         ui_lock.release()
         if notify_terminal_after_unlock:
@@ -5132,6 +5865,150 @@ def rescue_jobs(
         "skipped_ui_busy": sum(1 for a in actions if a.get("action") == "skipped_ui_busy"),
         "actions": actions,
     }
+
+
+def is_orphan_closeable_gemini_tab(target: Mapping[str, Any]) -> bool:
+    """Return True only for Gemini app/chat page targets safe for orphan cleanup."""
+    if str(target.get("type") or "") != "page":
+        return False
+    url = str(target.get("url") or "").strip()
+    if not url:
+        return False
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if (parsed.hostname or "").lower() != "gemini.google.com":
+        return False
+    return bool(GEMINI_APP_TAB_PATH_RE.search(parsed.path or ""))
+
+
+def sweep_orphan_gemini_tabs(
+    cfg: dict[str, Any],
+    *,
+    accounts: list[int] | None = None,
+    lock_timeout_sec: float = DEFAULT_ORPHAN_TAB_SWEEP_LOCK_TIMEOUT_SEC,
+    http_timeout: float = DEFAULT_ORPHAN_TAB_SWEEP_HTTP_TIMEOUT_SEC,
+    manager: cdp_driver.ChromeAccountManager | None = None,
+    opener: urllib.request.OpenerDirector | None = None,
+    list_targets_fn: Callable[..., list[dict[str, Any]]] | None = None,
+    close_target_fn: Callable[..., bool] | None = None,
+) -> dict[str, Any]:
+    """Close provably ownerless Gemini tabs while holding each account's AccountLock.
+
+    Skips accounts with an active login marker or busy AccountLock (active dispatch/rescue/doctor),
+    never touches non-Gemini pages, and keeps one page target open when every remaining page is a
+    Gemini orphan so Chrome is never left with zero tabs.
+    """
+    state_dir = Path(cfg["state_dir"])
+    driver = resolve_browser_driver(cfg)
+    if driver != "cdp":
+        return {
+            "ok": True,
+            "skipped": "driver_not_cdp",
+            "closed": 0,
+            "failed": 0,
+            "kept_safeguard": 0,
+            "accounts": {},
+        }
+    mgr = manager or cdp_driver.ChromeAccountManager(cfg)
+    accts = list(accounts) if accounts is not None else list(bridge_server.account_indices(cfg))
+    lister = list_targets_fn or cdp_driver.cdp_http_list_targets
+    closer = close_target_fn or cdp_driver.cdp_http_close_target
+    summary: dict[str, Any] = {
+        "ok": True,
+        "closed": 0,
+        "failed": 0,
+        "kept_safeguard": 0,
+        "skipped_lock_busy": 0,
+        "skipped_login_active": 0,
+        "errors": [],
+        "accounts": {},
+    }
+    for raw_acc in accts:
+        acc = int(raw_acc)
+        acc_res: dict[str, Any] = {
+            "account": acc,
+            "closed": 0,
+            "failed": 0,
+            "kept_safeguard": 0,
+        }
+        summary["accounts"][str(acc)] = acc_res
+        if cdp_driver.is_login_active(state_dir, acc):
+            acc_res["skipped"] = "login_active"
+            summary["skipped_login_active"] += 1
+            continue
+        lock = AccountLock(
+            state_dir,
+            acc,
+            timeout_sec=max(0.01, float(lock_timeout_sec)),
+            poll_sec=0.05,
+        )
+        try:
+            lock.acquire()
+        except TimeoutError:
+            acc_res["skipped"] = "lock_busy"
+            summary["skipped_lock_busy"] += 1
+            continue
+        try:
+            if cdp_driver.is_login_active(state_dir, acc):
+                acc_res["skipped"] = "login_active"
+                summary["skipped_login_active"] += 1
+                continue
+            base = cdp_driver.cdp_endpoint_http_base(mgr.endpoint_url(acc))
+            if not base:
+                acc_res["skipped"] = "no_http_endpoint"
+                continue
+            try:
+                targets = _call_with_supported_kwargs(
+                    lister, base, timeout=float(http_timeout), opener=opener
+                )
+            except Exception as exc:
+                err_msg = cdp_driver.redact_urls_in_text(str(exc))[:200]
+                acc_res["error"] = err_msg
+                summary["errors"].append(f"account {acc}: {err_msg}")
+                continue
+            if not isinstance(targets, list):
+                continue
+            pages = [
+                item
+                for item in targets
+                if isinstance(item, dict) and str(item.get("type") or "") == "page"
+            ]
+            orphans = [item for item in pages if is_orphan_closeable_gemini_tab(item)]
+            if not orphans:
+                continue
+            has_non_orphan_page = any(not is_orphan_closeable_gemini_tab(item) for item in pages)
+            keep_first = not has_non_orphan_page
+            if keep_first:
+                acc_res["kept_safeguard"] = 1
+                summary["kept_safeguard"] += 1
+            for idx, target in enumerate(orphans):
+                if keep_first and idx == 0:
+                    continue
+                tid = str(target.get("id") or target.get("targetId") or "")
+                if not tid:
+                    continue
+                try:
+                    ok = bool(
+                        _call_with_supported_kwargs(
+                            closer, base, tid, timeout=float(http_timeout), opener=opener
+                        )
+                    )
+                except Exception as exc:
+                    ok = False
+                    err_msg = cdp_driver.redact_urls_in_text(str(exc))[:200]
+                    acc_res["error"] = err_msg
+                    summary["errors"].append(f"account {acc} target {tid}: {err_msg}")
+                if ok:
+                    acc_res["closed"] += 1
+                    summary["closed"] += 1
+                else:
+                    acc_res["failed"] += 1
+                    summary["failed"] += 1
+                    _log_worker_warning(f"orphan tab close failed for account {acc} target {tid}")
+        finally:
+            lock.release()
+    return summary
 
 
 def wait_for_jobs(
@@ -5512,6 +6389,7 @@ def wait_for_jobs(
                 "runner": runner,
                 "sleep_fn": sleep_fn,
                 "now_fn": now_fn,
+                "retries": retries,
             }
             if cdp_runner_factory is not None:
                 retry_kw["cdp_runner_factory"] = cdp_runner_factory
@@ -6153,7 +7031,7 @@ def prepare_job_record(
     acc_raw = spec.get("account", "auto")
     accounts = bridge_server.account_indices(cfg)
     if acc_raw is None or str(acc_raw).strip().lower() == "auto":
-        account = select_account(state_dir, accounts)
+        account = select_account(state_dir, accounts, model=model)
     else:
         if isinstance(acc_raw, bool):
             raise ValueError(f"Job {job_id}: invalid account {acc_raw!r}")
@@ -6978,10 +7856,7 @@ def _check_cdp_accounts(
             entry["hint"] = login_hint
         finally:
             if probe_page_id and probe_runner is not None:
-                try:
-                    probe_runner(["tab", "close", "--page", probe_page_id, "--json"], timeout=5)
-                except Exception:
-                    pass
+                _safe_close_tab(probe_runner, probe_page_id)
             if probe_runner is not None and hasattr(probe_runner, "close"):
                 try:
                     probe_runner.close()
@@ -7313,7 +8188,7 @@ def _cmd_run(
         raise
     timeout_opt = None if args.async_mode else float(job["timeout_sec"])
     try:
-        dispatched = dispatch_jobs([job], cfg, timeout_sec=timeout_opt)
+        dispatched = dispatch_jobs([job], cfg, timeout_sec=timeout_opt, retries=args.retries)
     except Exception:
         _cancel_auto_item_after_failure(
             bound,
@@ -7555,6 +8430,7 @@ def execute_batch_items(
             "deadline_at": None,
             "timeout_sec": None,
             "isolate_errors": True,
+            "retries": retries,
         }
         if cdp_runner_factory is not None:
             dispatch_kw["cdp_runner_factory"] = cdp_runner_factory

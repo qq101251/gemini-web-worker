@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import contextlib
+from datetime import datetime
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
@@ -17,6 +18,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -26,6 +28,7 @@ import time
 from typing import Any
 import unittest
 from unittest.mock import patch
+import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -86,6 +89,45 @@ def _encode_chunked(data: bytes, chunk_size: int = 19) -> bytes:
         out.extend(piece + b"\r\n")
     out.extend(b"0\r\n\r\n")
     return bytes(out)
+
+
+class _FakeHttpResponse:
+    def __init__(self, body: str = "Target is closing", status: int = 200) -> None:
+        self.status = int(status)
+        self._body = body.encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> "_FakeHttpResponse":
+        return self
+
+    def __exit__(self, *_exc: Any) -> bool:
+        return False
+
+
+class _FakeHttpOpener:
+    def __init__(
+        self,
+        *,
+        status: int = 200,
+        body: str = "Target is closing",
+        error: Exception | None = None,
+    ) -> None:
+        self.status = int(status)
+        self.body = body
+        self.error = error
+        self.calls: list[str] = []
+
+    def open(self, req: Any, timeout: float | None = None) -> _FakeHttpResponse:
+        del timeout
+        url = str(getattr(req, "full_url", req))
+        self.calls.append(url)
+        if self.error is not None:
+            raise self.error
+        if self.status >= 400:
+            raise urllib.error.HTTPError(url, self.status, "fake http error", {}, None)
+        return _FakeHttpResponse(self.body, self.status)
 
 
 class BridgeToolsTests(unittest.TestCase):
@@ -2992,6 +3034,279 @@ class BridgeV2ResilienceSpeedTests(unittest.TestCase):
         listed = json.loads(self.service.handle_tool("list_files", {"job_id": self.job_id}))
         self.assertEqual(len(listed["files"]), 215)
 
+    def test_walk_safe_files_avoids_redundant_stats_and_preserves_security(self) -> None:
+        # 1. Build a normal multi-dir layout plus skipped/sensitive entries.
+        # walk_safe_files emits DFS preorder: sorted files in current dir, then sorted subdirs.
+        expected_normal = [".env.example", "top.txt"]
+        (self.work_dir / ".env.example").write_text("PORT=3000\n", encoding="utf-8")
+        (self.work_dir / "top.txt").write_text("ok\n", encoding="utf-8")
+        (self.work_dir / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        (self.work_dir / ".ssh").mkdir()
+        (self.work_dir / ".ssh" / "id_rsa").write_text("PRIVATE\n", encoding="utf-8")
+        (self.work_dir / "node_modules").mkdir()
+        (self.work_dir / "node_modules" / "skip.js").write_text("skip\n", encoding="utf-8")
+        for d_idx in range(3):
+            sub = self.work_dir / f"pkg_{d_idx}" / "nested"
+            sub.mkdir(parents=True, exist_ok=True)
+            for f_idx in range(4):
+                rel = f"pkg_{d_idx}/nested/f_{f_idx}.py"
+                (self.work_dir / rel).write_text("x = 1\n", encoding="utf-8")
+                expected_normal.append(rel)
+
+        # Syscall count guard: zero Path.is_symlink, zero os.path.isjunction, no per-dir resolve,
+        # and at most one os.lstat per regular file (0 on POSIX when st_nlink is populated).
+        orig_is_symlink = Path.is_symlink
+        orig_resolve = Path.resolve
+        orig_lstat = os.lstat
+        orig_isjunction = getattr(os.path, "isjunction", None)
+        counts = {"path_is_symlink": 0, "isjunction": 0, "resolve": 0, "lstat": 0}
+
+        def count_is_symlink(self_path: Path) -> bool:
+            counts["path_is_symlink"] += 1
+            return orig_is_symlink(self_path)
+
+        def count_resolve(self_path: Path, strict: bool = False) -> Path:
+            counts["resolve"] += 1
+            return orig_resolve(self_path, strict=strict)
+
+        def count_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            counts["lstat"] += 1
+            return orig_lstat(path, *args, **kwargs)
+
+        def count_isjunction(path: Any) -> bool:
+            counts["isjunction"] += 1
+            return orig_isjunction(path) if orig_isjunction is not None else False
+
+        with (
+            patch.object(Path, "is_symlink", count_is_symlink),
+            patch.object(Path, "resolve", count_resolve),
+            patch.object(os, "lstat", count_lstat),
+            patch.object(os.path, "isjunction", count_isjunction, create=True),
+        ):
+            walked = bridge_server.walk_safe_files(self.work_dir)
+        self.assertEqual(walked, expected_normal)
+        self.assertEqual(counts["path_is_symlink"], 0)
+        self.assertEqual(counts["isjunction"], 0)
+        self.assertLessEqual(counts["resolve"], 2)
+        if os.name == "nt":
+            self.assertLessEqual(counts["lstat"], len(expected_normal))
+        else:
+            self.assertEqual(counts["lstat"], 0)
+
+        listed = json.loads(self.service.handle_tool("list_files", {"job_id": self.job_id}))
+        self.assertEqual(listed["files"], expected_normal)
+
+        # 2. Hard-linked regular file MUST be blocked via os.lstat (Windows) or st_nlink (POSIX).
+        outside_secret = self.outside_dir / "walk_hl_secret.txt"
+        outside_secret.write_text("SECRET\n", encoding="utf-8")
+        hardlink_path = self.work_dir / "hl_escape.txt"
+        hardlink_created = False
+        try:
+            os.link(outside_secret, hardlink_path)
+            hardlink_created = True
+        except OSError:
+            pass
+        if hardlink_created:
+            self.assertNotIn("hl_escape.txt", bridge_server.walk_safe_files(self.work_dir))
+            listed_hl = json.loads(self.service.handle_tool("list_files", {"job_id": self.job_id}))
+            self.assertNotIn("hl_escape.txt", listed_hl["files"])
+
+        # 3. Symlinks: external file/dir symlinks and sensitive-target symlinks MUST be blocked;
+        # in-root safe symlink preserves existing behavior.
+        sym_out_file = self.work_dir / "sym_out.txt"
+        sym_sens_file = self.work_dir / "sym_env.txt"
+        sym_safe_file = self.work_dir / "sym_safe.txt"
+        sym_out_dir = self.work_dir / "sym_out_dir"
+        created_syms = False
+        try:
+            os.symlink(outside_secret, sym_out_file)
+            os.symlink(self.work_dir / ".env", sym_sens_file)
+            os.symlink(self.work_dir / "top.txt", sym_safe_file)
+            os.symlink(self.outside_dir, sym_out_dir, target_is_directory=True)
+            created_syms = True
+        except OSError:
+            pass
+        if created_syms:
+            walked_sym = bridge_server.walk_safe_files(self.work_dir)
+            self.assertNotIn("sym_out.txt", walked_sym)
+            self.assertNotIn("sym_env.txt", walked_sym)
+            self.assertFalse(any(p.startswith("sym_out_dir/") for p in walked_sym))
+            self.assertNotIn("sym_out_dir", walked_sym)
+            self.assertIn("sym_safe.txt", walked_sym)
+
+        # 4. Windows junctions (external and internal) MUST be skipped even without os.path.isjunction.
+        if os.name == "nt":
+            junc_out = self.work_dir / "junc_out"
+            junc_in = self.work_dir / "junc_in"
+            try:
+                subprocess.check_call(
+                    ["cmd", "/c", "mklink", "/J", str(junc_out), str(self.outside_dir)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                subprocess.check_call(
+                    ["cmd", "/c", "mklink", "/J", str(junc_in), str(self.work_dir / "pkg_0")],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                with patch.object(bridge_server, "_is_link_or_junction", return_value=False):
+                    walked_j = bridge_server.walk_safe_files(self.work_dir)
+                self.assertFalse(any(p.startswith("junc_out/") for p in walked_j))
+                self.assertFalse(any(p.startswith("junc_in/") for p in walked_j))
+            finally:
+                for jp in (junc_out, junc_in):
+                    try:
+                        os.rmdir(jp)
+                    except OSError:
+                        pass
+
+        # 5. Simulated DirEntry edge cases: custom reparse point, missing NT attrs fallback, and
+        # POSIX-populated st_nlink > 1 avoiding os.lstat.
+        class _FakeStat:
+            def __init__(
+                self,
+                mode: int,
+                nlink: int = 0,
+                attrs: int | None = 0x20,
+                reparse_tag: int | None = 0,
+            ) -> None:
+                self.st_mode = mode
+                self.st_nlink = nlink
+                self.st_file_attributes = attrs
+                self.st_reparse_tag = reparse_tag
+
+        class _FakeDirEntry:
+            def __init__(
+                self, name: str, path: str, is_dir: bool, st_obj: _FakeStat, is_sym: bool = False
+            ) -> None:
+                self.name = name
+                self.path = path
+                self._is_dir = is_dir
+                self._st = st_obj
+                self._is_sym = is_sym
+
+            def is_symlink(self) -> bool:
+                return self._is_sym
+
+            def is_dir(self, follow_symlinks: bool = False) -> bool:
+                return self._is_dir
+
+            def stat(self, follow_symlinks: bool = False) -> Any:
+                return self._st
+
+        reparse_dir_entry = _FakeDirEntry(
+            "cloud_dir",
+            str(self.work_dir / "cloud_dir"),
+            True,
+            _FakeStat(stat.S_IFDIR, attrs=0x0410, reparse_tag=0x9000001A),
+        )
+        reparse_attr_only_entry = _FakeDirEntry(
+            "attr_only_dir",
+            str(self.work_dir / "attr_only_dir"),
+            True,
+            _FakeStat(stat.S_IFDIR, attrs=0x0410, reparse_tag=0),
+        )
+        reparse_file_entry = _FakeDirEntry(
+            "cloud_escape.py",
+            str(self.work_dir / "cloud_escape.py"),
+            False,
+            _FakeStat(stat.S_IFREG, nlink=0, attrs=0x0420, reparse_tag=0x9000001A),
+        )
+        missing_nt_attrs_entry = _FakeDirEntry(
+            "unknown_dir",
+            str(self.work_dir / "unknown_dir"),
+            True,
+            _FakeStat(stat.S_IFDIR, attrs=None, reparse_tag=None),
+        )
+        posix_hl_entry = _FakeDirEntry(
+            "hl.py",
+            str(self.work_dir / "hl.py"),
+            False,
+            _FakeStat(stat.S_IFREG, nlink=2, attrs=0x20, reparse_tag=0),
+        )
+        posix_ok_entry = _FakeDirEntry(
+            "ok.py",
+            str(self.work_dir / "ok.py"),
+            False,
+            _FakeStat(stat.S_IFREG, nlink=1, attrs=0x20, reparse_tag=0),
+        )
+
+        class _ScanCtx:
+            def __init__(self, entries: list[Any]) -> None:
+                self._entries = entries
+
+            def __enter__(self) -> list[Any]:
+                return self._entries
+
+            def __exit__(self, *args: Any) -> bool:
+                return False
+
+        if os.name == "nt":
+            self.assertEqual(
+                bridge_server._inspect_entry_link_or_reparse(
+                    reparse_dir_entry, self.work_dir / "cloud_dir"  # type: ignore[arg-type]
+                )[0],
+                True,
+            )
+            self.assertEqual(
+                bridge_server._inspect_entry_link_or_reparse(
+                    reparse_attr_only_entry, self.work_dir / "attr_only_dir"  # type: ignore[arg-type]
+                )[0],
+                True,
+            )
+            self.assertEqual(
+                bridge_server._inspect_entry_link_or_reparse(
+                    reparse_file_entry, self.work_dir / "cloud_escape.py"  # type: ignore[arg-type]
+                )[0],
+                True,
+            )
+            with patch.object(bridge_server, "_is_link_or_junction", return_value=True) as mock_fb:
+                res_fb = bridge_server._inspect_entry_link_or_reparse(
+                    missing_nt_attrs_entry, self.work_dir / "unknown_dir"  # type: ignore[arg-type]
+                )
+            self.assertEqual(res_fb, (True, missing_nt_attrs_entry._st, False))
+            mock_fb.assert_called_once()
+
+            # Missing NT attrs on a dir (not a link) MUST fall back to dpath.resolve().
+            orig_res = Path.resolve
+            resolved_calls: list[str] = []
+
+            def track_res(self_p: Path, strict: bool = False) -> Path:
+                resolved_calls.append(self_p.name)
+                return orig_res(self_p, strict=strict)
+
+            with (
+                patch.object(os, "scandir", side_effect=[_ScanCtx([missing_nt_attrs_entry]), _ScanCtx([])]),
+                patch.object(bridge_server, "_is_link_or_junction", return_value=False) as mock_fb2,
+                patch.object(Path, "resolve", track_res),
+            ):
+                self.assertEqual(bridge_server.walk_safe_files(self.work_dir), [])
+            mock_fb2.assert_called_once()
+            self.assertIn("unknown_dir", resolved_calls)
+
+            # Non-symlink reparse file whose resolved target escapes root_dir MUST be blocked.
+            orig_res2 = Path.resolve
+
+            def escape_res(self_p: Path, strict: bool = False) -> Path:
+                if self_p.name == "cloud_escape.py":
+                    return self.outside_dir / "walk_hl_secret.txt"
+                return orig_res2(self_p, strict=strict)
+
+            with (
+                patch.object(os, "scandir", return_value=_ScanCtx([reparse_file_entry, posix_ok_entry])),
+                patch.object(Path, "resolve", escape_res),
+            ):
+                self.assertEqual(bridge_server.walk_safe_files(self.work_dir), ["ok.py"])
+
+        fake_entries = [posix_hl_entry, posix_ok_entry]
+        if os.name == "nt":
+            fake_entries.append(reparse_dir_entry)
+        with (
+            patch.object(os, "scandir", return_value=_ScanCtx(fake_entries)),
+            patch.object(os, "lstat", side_effect=AssertionError("os.lstat must not run when st_nlink > 0")),
+        ):
+            self.assertEqual(bridge_server.walk_safe_files(self.work_dir), ["ok.py"])
+
     def test_grep_files_rg_and_python_fallback_glob_and_output_mode(self) -> None:
         (self.work_dir / "a.py").write_text("def foo():\n    return 'MATCH_ME'\n", encoding="utf-8")
         (self.work_dir / "b.ts").write_text("const x = 'MATCH_ME';\n", encoding="utf-8")
@@ -4551,7 +4866,7 @@ class R1BlindReviewRegressionTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 web_worker.validate_attachment_file(ok_pdf, job_id="unreadable_att")
 
-        # 3. Upload busy exhausting 20 polls MUST abort before fill/send!
+        # 3. Upload busy exhausting default ready polls MUST abort before fill/send!
         j_busy = web_worker.prepare_job_record(
             {"job_id": "b4_upload_busy", "mode": "content", "model": "neon", "task": "check", "account": 1, "attachments": [str(ok_pdf)]},
             self.cfg,
@@ -4590,9 +4905,12 @@ class R1BlindReviewRegressionTests(unittest.TestCase):
                 busy_st["sends"] += 1
             return {"ok": True, "result": {}}
 
-        with self.assertRaisesRegex(RuntimeError, r"attachment upload did not become ready after 20 polls"):
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"attachment upload did not become ready after 180 polls \(~90\.5s\) \(busy=True",
+        ):
             web_worker.fire_account_batch(1, [j_busy], self.cfg, runner=busy_upload_orca, sleep_fn=lambda _s: None)
-        self.assertEqual(busy_st["polls"], 20)
+        self.assertEqual(busy_st["polls"], web_worker.DEFAULT_UPLOAD_READY_MAX_POLLS)
         self.assertEqual(busy_st["fills"], 0)
         self.assertEqual(busy_st["sends"], 0)
         self.assertEqual(busy_st["closed"], 1)
@@ -4714,6 +5032,90 @@ class R1BlindReviewRegressionTests(unittest.TestCase):
         self.assertEqual(iso_st["upload_pages"], ["p_clean_1"])
         self.assertEqual(iso_st["send_pages"], ["p_clean_2"])  # NEVER reused dirty p_clean_1!
         self.assertEqual(iso_st["tabs_closed"], ["p_clean_1", "p_clean_2"])
+
+    def test_upload_ready_default_window_tolerates_cold_start_beyond_old_limit(self) -> None:
+        png_p = self.base / "cold.png"
+        png_p.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+        def run_ready_after(ready_after_sec: float, mount_after_sec: float) -> tuple[int, float, list[float]]:
+            clock = {"t": 0.0, "polls": 0}
+            sleeps: list[float] = []
+
+            def fake_sleep(sec: float) -> None:
+                sleeps.append(sec)
+                clock["t"] += sec
+
+            def fake_orca(args: list[str], **_kw: Any) -> dict[str, Any]:
+                cmd = args[0]
+                if cmd == "upload":
+                    return {"ok": True, "result": {}}
+                if cmd == "eval":
+                    expr = args[args.index("--expression") + 1]
+                    if "progressbar" in expr:
+                        clock["polls"] += 1
+                        mounted = 1 if clock["t"] >= mount_after_sec else 0
+                        names = ["cold.png"] if mounted else []
+                        return {
+                            "ok": True,
+                            "result": {
+                                "result": json.dumps(
+                                    {
+                                        "busy": clock["t"] < ready_after_sec,
+                                        "mounted_count": mounted,
+                                        "preview_count": mounted,
+                                        "input_files_count": mounted,
+                                        "selector_counts": {web_worker.MEDIA_UPLOAD_SELECTOR: mounted},
+                                        "input_names": names,
+                                        "preview_names": names,
+                                    }
+                                )
+                            },
+                        }
+                raise AssertionError(f"Unexpected orca args: {args}")
+
+            web_worker._upload_attachments(fake_orca, "p_cold", "job_cold", [str(png_p)], fake_sleep)
+            return clock["polls"], clock["t"], sleeps
+
+        # Mount stays 0 beyond the old ~10.5s limit, then preview + idle appears.
+        polls, elapsed, sleeps = run_ready_after(12.0, 12.0)
+        self.assertGreater(polls, 20)
+        self.assertGreater(elapsed, 10.5)
+        self.assertEqual(sleeps[0], 1.0)
+        self.assertTrue(sleeps[1:])
+        self.assertTrue(all(s == web_worker.UPLOAD_READY_POLL_INTERVAL_SEC for s in sleeps[1:]))
+
+        # Observed Gemini profile: preview around 6.5s, busy drops around 18s.
+        polls, elapsed, _ = run_ready_after(18.0, 6.5)
+        self.assertGreater(polls, 20)
+        self.assertGreaterEqual(elapsed, 18.0)
+
+        # Still-busy at the new ceiling must still fail closed with truthful diagnostics.
+        clock = {"t": 0.0, "polls": 0}
+        sleeps_exhaust: list[float] = []
+
+        def exhaust_sleep(sec: float) -> None:
+            sleeps_exhaust.append(sec)
+            clock["t"] += sec
+
+        def stuck_orca(args: list[str], **_kw: Any) -> dict[str, Any]:
+            cmd = args[0]
+            if cmd == "upload":
+                return {"ok": True, "result": {}}
+            if cmd == "eval":
+                expr = args[args.index("--expression") + 1]
+                if "progressbar" in expr:
+                    clock["polls"] += 1
+                    return {
+                        "ok": True,
+                        "result": {"result": json.dumps({"busy": True, "mounted_count": 0, "ready": False})},
+                    }
+            raise AssertionError(f"Unexpected orca args: {args}")
+
+        with self.assertRaisesRegex(RuntimeError, r"after 180 polls \(~90\.5s\) \(busy=True"):
+            web_worker._upload_attachments(stuck_orca, "p_stuck", "job_stuck", [str(png_p)], exhaust_sleep)
+        self.assertEqual(clock["polls"], web_worker.DEFAULT_UPLOAD_READY_MAX_POLLS)
+        self.assertAlmostEqual(clock["t"], 90.5)
+        self.assertAlmostEqual(sum(sleeps_exhaust), 90.5)
 
     # --- B5: JSON-quoted secrets, KV assignments, whole-file PEM redaction before grep, claim_job redaction ---
     def test_r1_b5_full_secret_redaction_json_kv_pem_grep_and_claim_job(self) -> None:
@@ -12356,17 +12758,21 @@ class PerAccountCDPDriverTests(unittest.TestCase):
                 return {}
 
         bad_cli = _DetachTimeoutClient("timeout")
+        detach_http = _FakeHttpOpener()
         r2 = cdp_driver.CDPRunner(
             "ws://127.0.0.1:19281/devtools/browser/a2",
             client=bad_cli,  # type: ignore[arg-type]
             sleep_fn=lambda _s: None,
+            http_opener=detach_http,
         )
         r2._sessions["p_to"] = cdp_driver._PageSession("p_to", "sid-d")
-        with self.assertRaises(TimeoutError):
-            r2(["tab", "close", "--page", "p_to", "--json"])
+        close_res = r2(["tab", "close", "--page", "p_to", "--json"])
+        self.assertTrue(close_res["ok"])
         self.assertTrue(bad_cli.closed)
         self.assertIsNone(r2._client)
         self.assertEqual(r2._sessions, {})
+        self.assertEqual(len(detach_http.calls), 1)
+        self.assertTrue(detach_http.calls[0].endswith("/json/close/p_to"))
 
         # Contrast: benign CDPError on detach still closes target & keeps healthy client alive
         ok_cli = _DetachTimeoutClient("cdp_err")
@@ -25828,6 +26234,2975 @@ class NotificationR3TargetBindingTests(unittest.TestCase):
         self.assertTrue(summary["notify"]["delivery_unknown"])
         self.assertEqual(summary["notify"]["last_error"], "orca_notify_timeout")
         self.assertEqual(summary["notify"]["batch_id"], "batch_r3_status")
+
+
+class CDPClickViewportAndTaskModeTests(unittest.TestCase):
+    def test_click_prepare_js_runtime_viewport_raf_and_occlusion_in_node(self) -> None:
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, msg="node must be available to execute _CLICK_PREPARE_JS")
+        harness = r"""
+const fs = require('fs');
+const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
+const fn = eval('(' + payload.js + ')');
+
+async function runCase(c) {
+  let rafCalls = 0;
+  let scrollArgs = null;
+  const state = { rect: Object.assign({}, c.initialRect) };
+  global.window = {
+    innerWidth: c.vw,
+    innerHeight: c.vh,
+    getComputedStyle: () => Object.assign({ display: 'flex', visibility: 'visible', opacity: '1' }, c.style || {}),
+  };
+  global.requestAnimationFrame = c.disableRaf ? undefined : (cb) => {
+    rafCalls += 1;
+    if (c.rectOnRaf && rafCalls === 1) {
+      state.rect = Object.assign({}, c.rectOnRaf);
+    }
+    setTimeout(() => cb(Date.now()), 1);
+  };
+  const target = {
+    isConnected: c.connected !== false,
+    disabled: Boolean(c.disabled),
+    getAttribute: () => null,
+    matches: () => true,
+    contains(other) { return other === this || other === childNode; },
+    getRootNode() { return c.shadowHost ? { host: c.shadowHost } : global.document; },
+    scrollIntoView(opts) {
+      scrollArgs = opts;
+      if (c.rectOnScroll) state.rect = Object.assign({}, c.rectOnScroll);
+    },
+    getBoundingClientRect() { return state.rect; },
+  };
+  const childNode = {
+    contains: () => false,
+  };
+  const overlayNode = {
+    contains: () => false,
+  };
+  const shadowHost = c.shadowHost ? {
+    contains: () => false,
+    shadowRoot: {
+      elementFromPoint: () => target,
+    },
+  } : null;
+  if (shadowHost) {
+    target.getRootNode = () => ({ host: shadowHost });
+  }
+  global.document = {
+    documentElement: { clientWidth: c.vw, clientHeight: c.vh },
+    querySelectorAll: () => [target],
+    elementFromPoint: (x, y) => {
+      if (x < 0 || y < 0 || x >= c.vw || y >= c.vh) return null;
+      if (c.hit === 'overlay') return overlayNode;
+      if (c.hit === 'null') return null;
+      if (c.hit === 'child') return childNode;
+      if (c.hit === 'shadow') return shadowHost;
+      return target;
+    },
+  };
+  const res = await fn.call(target, c.expectedSelector || '');
+  return { res, rafCalls, scrollArgs };
+}
+
+(async () => {
+  const out = {};
+  for (const [name, c] of Object.entries(payload.cases)) {
+    out[name] = await runCase(c);
+  }
+  process.stdout.write(JSON.stringify(out));
+})().catch(err => {
+  process.stderr.write(String(err && err.stack || err));
+  process.exit(1);
+});
+"""
+        cases = {
+            "off_top_negative_y": {
+                "vw": 1280,
+                "vh": 900,
+                "initialRect": {"left": -36.0, "top": -32.0, "width": 72.0, "height": 32.0},
+            },
+            "zero_viewport": {
+                "vw": 0,
+                "vh": 0,
+                "initialRect": {"left": 10.0, "top": 10.0, "width": 72.0, "height": 32.0},
+            },
+            "off_right_edge": {
+                "vw": 1280,
+                "vh": 900,
+                "initialRect": {"left": 1260.0, "top": 100.0, "width": 80.0, "height": 32.0},
+            },
+            "raf_brings_into_viewport": {
+                "vw": 1280,
+                "vh": 900,
+                "initialRect": {"left": -36.0, "top": -32.0, "width": 72.0, "height": 32.0},
+                "rectOnRaf": {"left": 768.68, "top": 516.10, "width": 72.0, "height": 32.0},
+                "hit": "child",
+            },
+            "occluded_without_selector": {
+                "vw": 1280,
+                "vh": 900,
+                "initialRect": {"left": 768.68, "top": 516.10, "width": 72.0, "height": 32.0},
+                "hit": "overlay",
+            },
+            "shadow_dom_hit": {
+                "vw": 1280,
+                "vh": 900,
+                "initialRect": {"left": 768.68, "top": 516.10, "width": 72.0, "height": 32.0},
+                "shadowHost": True,
+                "hit": "shadow",
+            },
+            "normal_in_viewport": {
+                "vw": 1280,
+                "vh": 900,
+                "initialRect": {"left": 768.68, "top": 516.10, "width": 72.0, "height": 32.0},
+            },
+            "no_raf_fallback": {
+                "vw": 1280,
+                "vh": 900,
+                "disableRaf": True,
+                "initialRect": {"left": 768.68, "top": 516.10, "width": 72.0, "height": 32.0},
+            },
+        }
+        proc = subprocess.run(
+            [str(node_bin), "-e", harness],
+            input=json.dumps({"js": cdp_driver._CLICK_PREPARE_JS, "cases": cases}),
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=15,
+        )
+        results = json.loads(proc.stdout)
+
+        r_neg = results["off_top_negative_y"]["res"]
+        self.assertFalse(r_neg["ok"])
+        self.assertEqual(r_neg["reason"], "off_viewport")
+        self.assertEqual(r_neg["x"], 0.0)
+        self.assertEqual(r_neg["y"], -16.0)
+
+        r_zero_vp = results["zero_viewport"]["res"]
+        self.assertFalse(r_zero_vp["ok"])
+        self.assertEqual(r_zero_vp["reason"], "off_viewport")
+        self.assertEqual(r_zero_vp["viewportWidth"], 0)
+        self.assertEqual(r_zero_vp["viewportHeight"], 0)
+
+        r_right = results["off_right_edge"]["res"]
+        self.assertFalse(r_right["ok"])
+        self.assertEqual(r_right["reason"], "off_viewport")
+
+        r_raf = results["raf_brings_into_viewport"]
+        self.assertTrue(r_raf["res"]["ok"])
+        self.assertAlmostEqual(r_raf["res"]["x"], 804.68, places=2)
+        self.assertAlmostEqual(r_raf["res"]["y"], 532.10, places=2)
+        self.assertGreaterEqual(r_raf["rafCalls"], 2)
+        self.assertEqual(
+            r_raf["scrollArgs"],
+            {"block": "center", "inline": "nearest", "behavior": "instant"},
+        )
+
+        r_occ = results["occluded_without_selector"]["res"]
+        self.assertFalse(r_occ["ok"])
+        self.assertEqual(r_occ["reason"], "occluded_by_other_element")
+
+        self.assertTrue(results["shadow_dom_hit"]["res"]["ok"])
+        self.assertTrue(results["normal_in_viewport"]["res"]["ok"])
+        self.assertAlmostEqual(results["normal_in_viewport"]["res"]["x"], 804.68, places=2)
+        self.assertAlmostEqual(results["normal_in_viewport"]["res"]["y"], 532.10, places=2)
+        self.assertTrue(results["no_raf_fallback"]["res"]["ok"])
+
+    def test_cdp_runner_click_rejects_off_viewport_and_preserves_in_viewport(self) -> None:
+        call_values: list[dict[str, Any]] = [
+            {
+                "ok": False,
+                "reason": "off_viewport",
+                "x": 0.0,
+                "y": -16.0,
+                "width": 72.0,
+                "height": 32.0,
+                "viewportWidth": 1280,
+                "viewportHeight": 900,
+            },
+            # Defense-in-depth: raw negative y even without ok=False
+            {"x": 0.0, "y": -16.0, "width": 72.0, "height": 32.0},
+            # Defense-in-depth: x >= viewportWidth
+            {
+                "x": 1280.0,
+                "y": 532.1,
+                "width": 72.0,
+                "height": 32.0,
+                "viewportWidth": 1280,
+                "viewportHeight": 900,
+            },
+            # Defense-in-depth: NaN coordinate
+            {"x": float("nan"), "y": 532.1, "width": 72.0, "height": 32.0},
+            # Normal in-viewport button
+            {
+                "ok": True,
+                "x": 804.68,
+                "y": 532.10,
+                "width": 72.0,
+                "height": 32.0,
+                "viewportWidth": 1280,
+                "viewportHeight": 900,
+            },
+        ]
+        mouse_events: list[dict[str, Any]] = []
+        await_promises: list[bool] = []
+        idx = {"n": 0}
+
+        class _ViewportClient:
+            def is_open(self) -> bool:
+                return True
+
+            def close(self) -> None:
+                pass
+
+            def send(
+                self,
+                method: str,
+                params: dict[str, Any] | None = None,
+                *,
+                session_id: str | None = None,
+                timeout: float = 45.0,
+            ) -> dict[str, Any]:
+                del session_id, timeout
+                if method == "Target.attachToTarget":
+                    return {"sessionId": "sid-vp"}
+                if method == "Accessibility.getFullAXTree":
+                    return {
+                        "nodes": [
+                            {
+                                "nodeId": "1",
+                                "ignored": False,
+                                "role": {"value": "button"},
+                                "name": {"value": "Task"},
+                                "backendDOMNodeId": 505,
+                            }
+                        ]
+                    }
+                if method == "DOM.resolveNode":
+                    return {"object": {"objectId": "obj-505"}}
+                if method == "Runtime.callFunctionOn":
+                    await_promises.append(bool((params or {}).get("awaitPromise")))
+                    val = call_values[idx["n"]]
+                    idx["n"] += 1
+                    return {"result": {"value": val}}
+                if method == "Input.dispatchMouseEvent":
+                    mouse_events.append(dict(params or {}))
+                return {}
+
+        runner = cdp_driver.CDPRunner(
+            "ws://127.0.0.1:19281/devtools/browser/vp",
+            client=_ViewportClient(),  # type: ignore[arg-type]
+            sleep_fn=lambda _s: None,
+        )
+        runner(["snapshot", "--page", "tgt-vp", "--interactive"])
+
+        for _ in range(4):
+            with self.assertRaisesRegex(RuntimeError, r"off_viewport"):
+                runner(["click", "--page", "tgt-vp", "--element", "@e1", "--json"])
+        self.assertEqual(mouse_events, [], msg="off_viewport click must NEVER dispatch mouse events")
+        self.assertTrue(all(await_promises), msg="click verification must awaitPromise for rAF")
+
+        ok_res = runner(["click", "--page", "tgt-vp", "--element", "@e1", "--json"])
+        self.assertEqual(ok_res, {"ok": True, "result": {"clicked": True, "x": 804.68, "y": 532.10}})
+        self.assertEqual([e["type"] for e in mouse_events], ["mouseMoved", "mousePressed", "mouseReleased"])
+        self.assertTrue(all(e["x"] == 804.68 and e["y"] == 532.10 for e in mouse_events))
+
+    def test_cdp_runner_self_heals_collapsed_and_minimized_window_bounds(self) -> None:
+        set_bounds_calls: list[dict[str, Any]] = []
+        mouse_events: list[dict[str, Any]] = []
+        zorder_calls: list[int] = []
+        state = {
+            "bounds": {"left": -32000, "top": -32000, "width": 500, "height": 87, "windowState": "normal"},
+            "repaired": False,
+        }
+
+        class _CollapsedWinClient:
+            def is_open(self) -> bool:
+                return True
+
+            def close(self) -> None:
+                pass
+
+            def send(
+                self,
+                method: str,
+                params: dict[str, Any] | None = None,
+                *,
+                session_id: str | None = None,
+                timeout: float = 45.0,
+            ) -> dict[str, Any]:
+                del session_id, timeout
+                if method == "Target.createTarget":
+                    return {"targetId": "tgt-win"}
+                if method == "Target.attachToTarget":
+                    return {"sessionId": "sid-win"}
+                if method == "Browser.getWindowForTarget":
+                    return {"windowId": 42, "bounds": dict(state["bounds"])}
+                if method == "Browser.setWindowBounds":
+                    b = dict((params or {}).get("bounds") or {})
+                    set_bounds_calls.append(b)
+                    state["bounds"].update(b)
+                    if state["bounds"].get("width", 0) >= 1280 and state["bounds"].get("height", 0) >= 900:
+                        state["repaired"] = True
+                    return {}
+                if method == "Runtime.evaluate":
+                    return {"result": {"value": {"state": "complete", "href": "https://gemini.google.com/app"}}}
+                if method == "Accessibility.getFullAXTree":
+                    return {
+                        "nodes": [
+                            {
+                                "nodeId": "1",
+                                "ignored": False,
+                                "role": {"value": "button"},
+                                "name": {"value": "Task"},
+                                "backendDOMNodeId": 777,
+                            }
+                        ]
+                    }
+                if method == "DOM.resolveNode":
+                    return {"object": {"objectId": "obj-777"}}
+                if method == "Runtime.callFunctionOn":
+                    if not state["repaired"]:
+                        return {
+                            "result": {
+                                "value": {
+                                    "ok": False,
+                                    "reason": "off_viewport",
+                                    "x": 0.0,
+                                    "y": -16.0,
+                                    "width": 72.0,
+                                    "height": 32.0,
+                                    "viewportWidth": 0,
+                                    "viewportHeight": 0,
+                                }
+                            }
+                        }
+                    return {
+                        "result": {
+                            "value": {
+                                "ok": True,
+                                "x": 804.68,
+                                "y": 532.10,
+                                "width": 72.0,
+                                "height": 32.0,
+                                "viewportWidth": 1264,
+                                "viewportHeight": 805,
+                            }
+                        }
+                    }
+                if method == "Input.dispatchMouseEvent":
+                    mouse_events.append(dict(params or {}))
+                return {}
+
+        class _FakeMgr:
+            window_size = "1280,900"
+
+            def is_external(self, _acc: int) -> bool:
+                return False
+
+            def push_account_to_bottom(self, acc: int) -> int:
+                zorder_calls.append(acc)
+                return 1
+
+        runner = cdp_driver.CDPRunner(
+            "ws://127.0.0.1:19281/devtools/browser/win",
+            client=_CollapsedWinClient(),  # type: ignore[arg-type]
+            manager=_FakeMgr(),  # type: ignore[arg-type]
+            account=1,
+            sleep_fn=lambda _s: None,
+        )
+        # 1. Collapsed normal window (-32000,-32000, 500x87) self-heals during click retry
+        runner(["snapshot", "--page", "tgt-win", "--interactive"])
+        res = runner(["click", "--page", "tgt-win", "--element", "@e1", "--json"])
+        self.assertTrue(res["result"]["clicked"])
+        self.assertEqual(res["result"]["x"], 804.68)
+        self.assertEqual(len(set_bounds_calls), 1)
+        self.assertEqual(set_bounds_calls[0], {"width": 1280, "height": 900, "left": 40, "top": 40})
+        self.assertEqual([e["type"] for e in mouse_events], ["mouseMoved", "mousePressed", "mouseReleased"])
+        self.assertTrue(zorder_calls)
+
+        # 2. Healthy window does NOT call Browser.setWindowBounds on tab create
+        set_bounds_calls.clear()
+        runner(["tab", "create", "--url", "https://gemini.google.com/app", "--json"])
+        self.assertEqual(set_bounds_calls, [])
+
+        # 3. Minimized window un-minimizes first (windowState=normal) then sets size
+        state["bounds"] = {"left": -32000, "top": -32000, "width": 160, "height": 28, "windowState": "minimized"}
+        state["repaired"] = False
+        runner(["tab", "create", "--url", "https://gemini.google.com/app", "--json"])
+        self.assertEqual(
+            set_bounds_calls,
+            [
+                {"windowState": "normal"},
+                {"width": 1280, "height": 900, "left": 40, "top": 40},
+            ],
+        )
+
+    def test_activate_task_mode_waits_for_viewport_and_retries_off_viewport(self) -> None:
+        # Case A: DOM rect transitions off_viewport -> moving -> settled in-viewport before clicking once
+        rect_seq = [
+            {"found": True, "in_viewport": False, "x": 0.0, "y": -16.0, "width": 72.0, "height": 32.0, "vw": 1280, "vh": 900},
+            {"found": True, "in_viewport": False, "x": 0.0, "y": -16.0, "width": 72.0, "height": 32.0, "vw": 1280, "vh": 900},
+            {"found": True, "in_viewport": True, "x": 770.0, "y": 490.0, "width": 72.0, "height": 32.0, "vw": 1280, "vh": 900},
+            {"found": True, "in_viewport": True, "x": 804.68, "y": 532.10, "width": 72.0, "height": 32.0, "vw": 1280, "vh": 900},
+            {"found": True, "in_viewport": True, "x": 804.68, "y": 532.10, "width": 72.0, "height": 32.0, "vw": 1280, "vh": 900},
+        ]
+        state_a = {"rect_i": 0, "clicks": 0, "pressed": False}
+
+        def runner_a(args: list[str], stdin_text: str | None = None, timeout: int = 45) -> dict[str, Any]:
+            del stdin_text, timeout
+            if args[0] == "snapshot":
+                p = "true" if state_a["pressed"] else "false"
+                return {"ok": True, "text": f'button "Chat" [ref=e4] [pressed=true]\nbutton "Task" [ref=e5] [pressed={p}]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if "aria-pressed" in expr:
+                    return {"ok": True, "result": {"result": state_a["pressed"]}}
+                idx = min(state_a["rect_i"], len(rect_seq) - 1)
+                state_a["rect_i"] += 1
+                return {"ok": True, "result": {"result": rect_seq[idx]}}
+            if args[0] == "click":
+                self.assertGreaterEqual(state_a["rect_i"], 5, msg="Must wait until rect enters viewport and stabilizes")
+                state_a["clicks"] += 1
+                state_a["pressed"] = True
+                return {"ok": True, "result": {"clicked": True, "x": 804.68, "y": 532.10}}
+            return {"ok": True, "result": {}}
+
+        snap_a = web_worker._activate_task_mode(runner_a, "p_wait_vp", "job_vp_a", lambda _s: None)
+        self.assertEqual(state_a["clicks"], 1)
+        self.assertIn("[pressed=true]", snap_a)
+
+        # Case B: Real CDPRunner raises off_viewport on first 2 clicks (0 mouse dispatches), succeeds on 3rd
+        cdp_state = {"call_n": 0, "task_on": False, "mouse": []}
+
+        class _RetryOffViewportClient:
+            def is_open(self) -> bool:
+                return True
+
+            def close(self) -> None:
+                pass
+
+            def send(
+                self,
+                method: str,
+                params: dict[str, Any] | None = None,
+                *,
+                session_id: str | None = None,
+                timeout: float = 45.0,
+            ) -> dict[str, Any]:
+                del session_id, timeout
+                if method == "Target.attachToTarget":
+                    return {"sessionId": "sid-retry"}
+                if method == "Accessibility.getFullAXTree":
+                    return {
+                        "nodes": [
+                            {
+                                "nodeId": "4",
+                                "ignored": False,
+                                "role": {"value": "ToggleButton"},
+                                "name": {"value": "Chat"},
+                                "backendDOMNodeId": 401,
+                                "properties": [{"name": "pressed", "value": {"value": "false" if cdp_state["task_on"] else "true"}}],
+                            },
+                            {
+                                "nodeId": "5",
+                                "ignored": False,
+                                "role": {"value": "ToggleButton"},
+                                "name": {"value": "Task"},
+                                "backendDOMNodeId": 402,
+                                "properties": [{"name": "pressed", "value": {"value": "true" if cdp_state["task_on"] else "false"}}],
+                            },
+                        ]
+                    }
+                if method == "DOM.resolveNode":
+                    bid = int((params or {}).get("backendNodeId") or 0)
+                    return {"object": {"objectId": f"obj-{bid}"}}
+                if method == "Runtime.evaluate":
+                    expr = str((params or {}).get("expression") or "")
+                    if "aria-pressed" in expr:
+                        return {"result": {"value": cdp_state["task_on"]}}
+                    # Simulate DOM rect probe unsupported/None so click path directly encounters off_viewport
+                    return {"result": {"type": "undefined"}}
+                if method == "Runtime.callFunctionOn":
+                    cdp_state["call_n"] += 1
+                    if cdp_state["call_n"] <= 2:
+                        return {
+                            "result": {
+                                "value": {
+                                    "ok": False,
+                                    "reason": "off_viewport",
+                                    "x": 0.0,
+                                    "y": -16.0,
+                                    "width": 72.0,
+                                    "height": 32.0,
+                                    "viewportWidth": 1280,
+                                    "viewportHeight": 900,
+                                }
+                            }
+                        }
+                    return {
+                        "result": {
+                            "value": {
+                                "ok": True,
+                                "x": 804.68,
+                                "y": 532.10,
+                                "width": 72.0,
+                                "height": 32.0,
+                                "viewportWidth": 1280,
+                                "viewportHeight": 900,
+                            }
+                        }
+                    }
+                if method == "Input.dispatchMouseEvent":
+                    cdp_state["mouse"].append(dict(params or {}))
+                    if (params or {}).get("type") == "mouseReleased":
+                        cdp_state["task_on"] = True
+                return {}
+
+        cdp_runner = cdp_driver.CDPRunner(
+            "ws://127.0.0.1:19281/devtools/browser/retry",
+            client=_RetryOffViewportClient(),  # type: ignore[arg-type]
+            sleep_fn=lambda _s: None,
+        )
+        snap_b = web_worker._activate_task_mode(cdp_runner, "tgt-retry", "job_vp_b", lambda _s: None)
+        self.assertTrue(cdp_state["task_on"])
+        self.assertEqual(cdp_state["call_n"], 3)
+        self.assertEqual([e["type"] for e in cdp_state["mouse"]], ["mouseMoved", "mousePressed", "mouseReleased"])
+        self.assertIn('button "Task" [ref=e2] [pressed=true]', snap_b)
+
+        # Case C: Persistent off_viewport fails closed with clear off_viewport diagnostic
+        def always_off_vp_runner(args: list[str], stdin_text: str | None = None, timeout: int = 45) -> dict[str, Any]:
+            del stdin_text, timeout
+            if args[0] == "snapshot":
+                return {"ok": True, "text": 'button "Task" [ref=e5] [pressed=false]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if "aria-pressed" in expr:
+                    return {"ok": True, "result": {"result": False}}
+                return {"ok": True, "result": {"result": None}}
+            if args[0] == "click":
+                raise RuntimeError(
+                    "Target element click verification failed (off_viewport (x=0.0, y=-16.0, viewport=1280x900)) on page p_stuck: @e5"
+                )
+            return {"ok": True, "result": {}}
+
+        with patch.object(web_worker, "DEFAULT_TASK_CLICK_LAYOUT_WAIT_SEC", 1.0):
+            with self.assertRaisesRegex(RuntimeError, r"failed to confirm 任务 mode activation.*off_viewport"):
+                web_worker._activate_task_mode(always_off_vp_runner, "p_stuck", "job_vp_c", lambda _s: None)
+
+        # Case D: Non-layout click errors (e.g., active login lock) fail immediately without layout retries
+        non_layout_clicks = {"n": 0}
+
+        def login_locked_runner(args: list[str], stdin_text: str | None = None, timeout: int = 45) -> dict[str, Any]:
+            del stdin_text, timeout
+            if args[0] == "snapshot":
+                return {"ok": True, "text": 'button "Task" [ref=e5] [pressed=false]'}
+            if args[0] == "eval":
+                expr = args[args.index("--expression") + 1]
+                if "aria-pressed" in expr:
+                    return {"ok": True, "result": {"result": False}}
+                return {"ok": True, "result": {"result": None}}
+            if args[0] == "click":
+                non_layout_clicks["n"] += 1
+                raise RuntimeError("Account 1 has active interactive login; refusing CDP click")
+            return {"ok": True, "result": {}}
+
+        with self.assertRaisesRegex(RuntimeError, r"active interactive login"):
+            web_worker._activate_task_mode(login_locked_runner, "p_lock", "job_vp_d", lambda _s: None)
+        self.assertEqual(non_layout_clicks["n"], 1)
+
+
+class CDPSessionNotFoundRetryTests(unittest.TestCase):
+    """Regression tests for CDP -32001 ('Session with given id not found') re-attach and pre-send retries."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.root = Path(self._tmp.name)
+        self.state_dir = self.root / "state"
+        self.work_dir = self.root / "worktree"
+        self.out_root = self.root / "outputs"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.out_root.mkdir(parents=True, exist_ok=True)
+        (self.work_dir / "README.md").write_text("# demo\n", encoding="utf-8")
+        self.cfg: dict[str, Any] = {
+            "state_dir": str(self.state_dir),
+            "default_backend": "bridge",
+            "default_model": "neon",
+            "browser_driver": "cdp",
+            "accounts": [1],
+            "secret_path": VALID_TEST_SECRET,
+        }
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _ax_nodes(*, task_on: bool = False, include_send: bool = False) -> list[dict[str, Any]]:
+        nodes: list[dict[str, Any]] = [
+            {
+                "nodeId": "1",
+                "ignored": False,
+                "role": {"value": "ToggleButton"},
+                "name": {"value": "任务"},
+                "backendDOMNodeId": 101,
+                "properties": [{"name": "pressed", "value": {"value": "true" if task_on else "false"}}],
+            },
+            {
+                "nodeId": "2",
+                "ignored": False,
+                "role": {"value": "button"},
+                "name": {"value": "打开模式选择器，当前模式为“Neon”"},
+                "backendDOMNodeId": 102,
+            },
+            {
+                "nodeId": "3",
+                "ignored": False,
+                "role": {"value": "textbox"},
+                "name": {"value": "为 Gemini 输入提示"},
+                "backendDOMNodeId": 103,
+            },
+        ]
+        if include_send:
+            nodes.append(
+                {
+                    "nodeId": "4",
+                    "ignored": False,
+                    "role": {"value": "button"},
+                    "name": {"value": "发送"},
+                    "backendDOMNodeId": 104,
+                }
+            )
+        return nodes
+
+    def test_cdp_runner_get_full_ax_tree_32001_clears_stale_session_and_reattaches(self) -> None:
+        # Case A: Accessibility.getFullAXTree hits -32001 on stale sid-1 -> clears session, re-attaches sid-2, succeeds
+        attach_sids: list[str] = []
+        ax_sids: list[str | None] = []
+        click_sids: list[str | None] = []
+
+        class _ReattachAXClient:
+            def is_open(self) -> bool:
+                return True
+
+            def close(self) -> None:
+                pass
+
+            def send(
+                self,
+                method: str,
+                params: dict[str, Any] | None = None,
+                *,
+                session_id: str | None = None,
+                timeout: float = 45.0,
+            ) -> dict[str, Any]:
+                del timeout
+                if method == "Target.createTarget":
+                    return {"targetId": "tgt-1"}
+                if method == "Target.attachToTarget":
+                    sid = f"sid-{len(attach_sids) + 1}"
+                    attach_sids.append(sid)
+                    return {"sessionId": sid}
+                if method == "Runtime.evaluate":
+                    return {"result": {"value": {"state": "complete", "href": "https://gemini.google.com/app"}}}
+                if method == "Accessibility.getFullAXTree":
+                    ax_sids.append(session_id)
+                    if session_id == "sid-1":
+                        raise cdp_driver.CDPError(
+                            "Accessibility.getFullAXTree",
+                            {"code": -32001, "message": "Session with given id not found."},
+                        )
+                    return {"nodes": CDPSessionNotFoundRetryTests._ax_nodes(task_on=False)}
+                if method == "DOM.resolveNode":
+                    click_sids.append(session_id)
+                    return {"object": {"objectId": "obj-101"}}
+                if method == "Runtime.callFunctionOn":
+                    click_sids.append(session_id)
+                    return {
+                        "result": {
+                            "value": {
+                                "ok": True,
+                                "x": 100.0,
+                                "y": 200.0,
+                                "width": 72.0,
+                                "height": 32.0,
+                                "viewportWidth": 1280,
+                                "viewportHeight": 900,
+                            }
+                        }
+                    }
+                if method == "Input.dispatchMouseEvent":
+                    click_sids.append(session_id)
+                return {}
+
+        runner = cdp_driver.CDPRunner(
+            "ws://127.0.0.1:19281/devtools/browser/ax",
+            client=_ReattachAXClient(),  # type: ignore[arg-type]
+            sleep_fn=lambda _s: None,
+        )
+        tab = runner(["tab", "create", "--url", "https://gemini.google.com/app", "--json"])
+        self.assertEqual(tab["result"]["browserPageId"], "tgt-1")
+        snap = runner(["snapshot", "--page", "tgt-1", "--interactive"])
+        self.assertIn('button "任务"', snap["text"])
+        self.assertEqual(attach_sids, ["sid-1", "sid-2"])
+        self.assertEqual(ax_sids, ["sid-1", "sid-2"])
+        self.assertEqual(runner._sessions["tgt-1"].session_id, "sid-2")
+
+        # Subsequent click uses fresh ref_map stored on sid-2
+        runner(["click", "--page", "tgt-1", "--element", "@e1", "--json"])
+        self.assertTrue(click_sids)
+        self.assertTrue(all(sid == "sid-2" for sid in click_sids))
+
+        # Case B: _wait_ready_state hits -32001 -> immediately re-attaches without stalling 15s
+        wait_attaches: list[str] = []
+        wait_evals: list[str | None] = []
+        sleeps_b: list[float] = []
+
+        class _ReadyStateReattachClient:
+            def is_open(self) -> bool:
+                return True
+
+            def close(self) -> None:
+                pass
+
+            def send(
+                self,
+                method: str,
+                params: dict[str, Any] | None = None,
+                *,
+                session_id: str | None = None,
+                timeout: float = 45.0,
+            ) -> dict[str, Any]:
+                del params, timeout
+                if method == "Target.createTarget":
+                    return {"targetId": "tgt-ready"}
+                if method == "Target.attachToTarget":
+                    sid = f"rsid-{len(wait_attaches) + 1}"
+                    wait_attaches.append(sid)
+                    return {"sessionId": sid}
+                if method == "Runtime.evaluate":
+                    wait_evals.append(session_id)
+                    if session_id == "rsid-1":
+                        raise cdp_driver.CDPError(
+                            "Runtime.evaluate",
+                            {"code": -32001, "message": "Session with given id not found."},
+                        )
+                    return {"result": {"value": {"state": "complete", "href": "https://gemini.google.com/app"}}}
+                return {}
+
+        runner_b = cdp_driver.CDPRunner(
+            "ws://127.0.0.1:19281/devtools/browser/ready",
+            client=_ReadyStateReattachClient(),  # type: ignore[arg-type]
+            sleep_fn=lambda s: sleeps_b.append(s),
+        )
+        tab_b = runner_b(["tab", "create", "--url", "https://gemini.google.com/app", "--json"])
+        self.assertEqual(tab_b["result"]["browserPageId"], "tgt-ready")
+        self.assertEqual(wait_attaches, ["rsid-1", "rsid-2"])
+        self.assertEqual(wait_evals, ["rsid-1", "rsid-2"])
+        self.assertEqual(sleeps_b, [])
+        self.assertEqual(runner_b._sessions["tgt-ready"].session_id, "rsid-2")
+
+        # Case C: Target already disappeared when re-attaching after -32001 -> marked retryable & session evicted
+        class _TargetGoneClient:
+            def __init__(self) -> None:
+                self.attaches = 0
+
+            def is_open(self) -> bool:
+                return True
+
+            def close(self) -> None:
+                pass
+
+            def send(
+                self,
+                method: str,
+                params: dict[str, Any] | None = None,
+                *,
+                session_id: str | None = None,
+                timeout: float = 45.0,
+            ) -> dict[str, Any]:
+                del params, session_id, timeout
+                if method == "Target.attachToTarget":
+                    self.attaches += 1
+                    if self.attaches == 1:
+                        return {"sessionId": "sid-gone-1"}
+                    raise cdp_driver.CDPError(
+                        "Target.attachToTarget",
+                        {"code": -32602, "message": "No target with given id found"},
+                    )
+                if method == "Accessibility.getFullAXTree":
+                    raise cdp_driver.CDPError(
+                        "Accessibility.getFullAXTree",
+                        {"code": -32001, "message": "Session with given id not found."},
+                    )
+                return {}
+
+        runner_c = cdp_driver.CDPRunner(
+            "ws://127.0.0.1:19281/devtools/browser/gone",
+            client=_TargetGoneClient(),  # type: ignore[arg-type]
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaises(cdp_driver.CDPError) as gone_ctx:
+            runner_c(["snapshot", "--page", "tgt-gone", "--interactive"])
+        self.assertTrue(cdp_driver.is_retryable_cdp_session_error(gone_ctx.exception))
+        self.assertNotIn("tgt-gone", runner_c._sessions)
+
+        # Case D: Non--32001 fatal CDPError raises immediately with ZERO re-attach
+        fatal_attaches = {"n": 0}
+
+        class _FatalAXClient:
+            def is_open(self) -> bool:
+                return True
+
+            def close(self) -> None:
+                pass
+
+            def send(
+                self,
+                method: str,
+                params: dict[str, Any] | None = None,
+                *,
+                session_id: str | None = None,
+                timeout: float = 45.0,
+            ) -> dict[str, Any]:
+                del params, session_id, timeout
+                if method == "Target.attachToTarget":
+                    fatal_attaches["n"] += 1
+                    return {"sessionId": "sid-fatal"}
+                if method == "Accessibility.getFullAXTree":
+                    raise cdp_driver.CDPError(
+                        "Accessibility.getFullAXTree",
+                        {"code": -32603, "message": "Internal error"},
+                    )
+                return {}
+
+        runner_d = cdp_driver.CDPRunner(
+            "ws://127.0.0.1:19281/devtools/browser/fatal",
+            client=_FatalAXClient(),  # type: ignore[arg-type]
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaises(cdp_driver.CDPError) as fatal_ctx:
+            runner_d(["snapshot", "--page", "tgt-fatal", "--interactive"])
+        self.assertFalse(cdp_driver.is_retryable_cdp_session_error(fatal_ctx.exception))
+        self.assertEqual(fatal_attaches["n"], 1)
+
+    def _make_cdp_dispatch_client(
+        self,
+        *,
+        fail_ax_tabs: set[str] | None = None,
+        target_gone_on_reattach_tabs: set[str] | None = None,
+        fail_send_click_32001: bool = False,
+        fail_post_send_eval_32001_once: bool = False,
+        fail_post_send_eval_32001_always: bool = False,
+        fatal_ax_error: Exception | None = None,
+    ) -> tuple[Any, dict[str, Any]]:
+        fail_ax_tabs = set(fail_ax_tabs or ())
+        target_gone_tabs = set(target_gone_on_reattach_tabs or ())
+        stats: dict[str, Any] = {
+            "tabs_created": [],
+            "tabs_closed": [],
+            "attaches": [],
+            "fills": 0,
+            "send_clicks": 0,
+            "task_on": {},
+            "sent": {},
+            "session_to_target": {},
+            "attach_count_by_target": {},
+            "post_send_eval_32001_hits": 0,
+            "last_clicked_obj": None,
+        }
+
+        class _DispatchCDPClient:
+            def is_open(self) -> bool:
+                return True
+
+            def close(self) -> None:
+                pass
+
+            def send(
+                self,
+                method: str,
+                params: dict[str, Any] | None = None,
+                *,
+                session_id: str | None = None,
+                timeout: float = 45.0,
+            ) -> dict[str, Any]:
+                del timeout
+                p = params or {}
+                if method == "Target.createTarget":
+                    tid = f"tgt-{len(stats['tabs_created']) + 1}"
+                    stats["tabs_created"].append(tid)
+                    stats["task_on"][tid] = False
+                    stats["sent"][tid] = False
+                    return {"targetId": tid}
+                if method == "Target.closeTarget":
+                    stats["tabs_closed"].append(str(p.get("targetId") or ""))
+                    return {"success": True}
+                if method == "Target.attachToTarget":
+                    tid = str(p.get("targetId") or "")
+                    cnt = stats["attach_count_by_target"].get(tid, 0) + 1
+                    stats["attach_count_by_target"][tid] = cnt
+                    stats["attaches"].append((tid, cnt))
+                    if tid in target_gone_tabs and cnt >= 2:
+                        raise cdp_driver.CDPError(
+                            "Target.attachToTarget",
+                            {"code": -32602, "message": "No target with given id found"},
+                        )
+                    if fail_post_send_eval_32001_always and stats["sent"].get(tid) and cnt >= 2:
+                        raise cdp_driver.CDPError(
+                            "Target.attachToTarget",
+                            {"code": -32602, "message": "No target with given id found"},
+                        )
+                    sid = f"sid-{tid}-{cnt}"
+                    stats["session_to_target"][sid] = tid
+                    return {"sessionId": sid}
+                tid = stats["session_to_target"].get(session_id or "", "")
+                if method == "Accessibility.getFullAXTree":
+                    if fatal_ax_error is not None:
+                        raise fatal_ax_error
+                    if tid in fail_ax_tabs:
+                        raise cdp_driver.CDPError(
+                            "Accessibility.getFullAXTree",
+                            {"code": -32001, "message": "Session with given id not found."},
+                        )
+                    return {
+                        "nodes": CDPSessionNotFoundRetryTests._ax_nodes(
+                            task_on=stats["task_on"].get(tid, False),
+                            include_send=stats["fills"] > 0,
+                        )
+                    }
+                if method == "Runtime.evaluate":
+                    expr = str(p.get("expression") or "")
+                    if "readyState" in expr:
+                        return {"result": {"value": {"state": "complete", "href": "https://gemini.google.com/app"}}}
+                    if "aria-pressed" in expr:
+                        return {"result": {"value": stats["task_on"].get(tid, False)}}
+                    if "in_viewport" in expr:
+                        return {
+                            "result": {
+                                "value": {
+                                    "found": True,
+                                    "in_viewport": True,
+                                    "x": 100.0,
+                                    "y": 200.0,
+                                    "width": 72.0,
+                                    "height": 32.0,
+                                    "vw": 1280,
+                                    "vh": 900,
+                                }
+                            }
+                        }
+                    if expr == "location.href":
+                        if stats["sent"].get(tid):
+                            if fail_post_send_eval_32001_always:
+                                stats["post_send_eval_32001_hits"] += 1
+                                raise cdp_driver.CDPError(
+                                    "Runtime.evaluate",
+                                    {"code": -32001, "message": "Session with given id not found."},
+                                )
+                            if fail_post_send_eval_32001_once and stats["post_send_eval_32001_hits"] == 0:
+                                stats["post_send_eval_32001_hits"] += 1
+                                raise cdp_driver.CDPError(
+                                    "Runtime.evaluate",
+                                    {"code": -32001, "message": "Session with given id not found."},
+                                )
+                            return {"result": {"value": f"https://gemini.google.com/app/chat{tid.replace('-', '')}123456"}}
+                        return {"result": {"value": "https://gemini.google.com/app?pli=1"}}
+                    return {"result": {"value": None}}
+                if method == "DOM.resolveNode":
+                    bid = int(p.get("backendNodeId") or 0)
+                    obj_id = f"obj-{tid}-{bid}"
+                    return {"object": {"objectId": obj_id}}
+                if method == "Runtime.callFunctionOn":
+                    obj_id = str(p.get("objectId") or "")
+                    decl = str(p.get("functionDeclaration") or "")
+                    if "isContentEditable" in decl:
+                        return {"result": {"value": {"ok": True, "kind": "contenteditable", "x": 100, "y": 200, "width": 400, "height": 50}}}
+                    stats["last_clicked_obj"] = obj_id
+                    return {
+                        "result": {
+                            "value": {
+                                "ok": True,
+                                "x": 100.0,
+                                "y": 200.0,
+                                "width": 72.0,
+                                "height": 32.0,
+                                "viewportWidth": 1280,
+                                "viewportHeight": 900,
+                            }
+                        }
+                    }
+                if method == "Input.insertText":
+                    stats["fills"] += 1
+                    return {}
+                if method == "Input.dispatchMouseEvent":
+                    if p.get("type") == "mouseReleased":
+                        last_obj = str(stats.get("last_clicked_obj") or "")
+                        if last_obj.endswith("-101"):
+                            stats["task_on"][tid] = True
+                        elif last_obj.endswith("-104"):
+                            stats["send_clicks"] += 1
+                            if fail_send_click_32001:
+                                raise cdp_driver.CDPError(
+                                    "Input.dispatchMouseEvent",
+                                    {"code": -32001, "message": "Session with given id not found."},
+                                )
+                            stats["sent"][tid] = True
+                    return {}
+                return {}
+
+        return _DispatchCDPClient(), stats
+
+    def test_cdp_32001_presend_retries_with_new_tab_in_single_and_batch_respecting_retries_flag(self) -> None:
+        # Case A: Target disappears on Attempt 1 snapshot -32001 -> retries=2 opens tgt-2 and succeeds (attempts=2)
+        cli_a, stats_a = self._make_cdp_dispatch_client(
+            fail_ax_tabs={"tgt-1"},
+            target_gone_on_reattach_tabs={"tgt-1"},
+        )
+        job_a = web_worker.prepare_job_record(
+            {
+                "job_id": "cdp_32001_single_ok",
+                "mode": "review",
+                "model": "neon",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / "single_ok"),
+                "task": "review delta",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        sleeps_a: list[float] = []
+        notify_calls: list[str] = []
+        with patch.object(
+            web_worker, "_notify_orca_terminal_safe", side_effect=lambda _sd, jid, _c=None: notify_calls.append(jid)
+        ):
+            out_a = web_worker.dispatch_jobs(
+                [job_a],
+                self.cfg,
+                cdp_runner_factory=lambda _acc: cdp_driver.CDPRunner(
+                    "ws://127.0.0.1:19281/devtools/browser/a",
+                    client=cli_a,
+                    sleep_fn=lambda _s: None,
+                ),
+                sleep_fn=lambda s: sleeps_a.append(s),
+                retries=2,
+                isolate_errors=False,
+            )
+        self.assertEqual(len(out_a), 1)
+        self.assertEqual(out_a[0]["status"], "dispatched")
+        self.assertEqual(out_a[0]["attempts"], 2)
+        self.assertEqual(out_a[0]["active_attempt"], 2)
+        self.assertEqual(len(out_a[0]["history"]), 1)
+        self.assertEqual(out_a[0]["history"][0]["attempt"], 1)
+        self.assertIn("No target with given id", out_a[0]["history"][0]["error"])
+        self.assertNotIn("error", out_a[0])
+        self.assertEqual(stats_a["tabs_created"], ["tgt-1", "tgt-2"])
+        self.assertEqual(stats_a["tabs_closed"], ["tgt-1", "tgt-2"])
+        self.assertEqual(stats_a["send_clicks"], 1)
+        self.assertEqual(notify_calls, [], msg="Transient Attempt 1 retry must NOT fire terminal notification")
+
+        # Case B: Batch with --retries 2 where job 1 hits persistent -32001 on tgt-1, succeeds on tgt-2 (attempts=2)
+        cli_b, stats_b = self._make_cdp_dispatch_client(fail_ax_tabs={"tgt-1"})
+        items_b = [
+            {
+                "job_id": "gww_b10_63936_cdp",
+                "mode": "review",
+                "model": "neon",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / "b10_1"),
+                "task": "review 63936",
+                "account": 1,
+            },
+            {
+                "job_id": "gww_b10_63937_cdp",
+                "mode": "review",
+                "model": "neon",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / "b10_2"),
+                "task": "review 63937",
+                "account": 1,
+            },
+        ]
+        res_b = web_worker.execute_batch_items(
+            items_b,
+            self.cfg,
+            async_mode=True,
+            retries=2,
+            cdp_runner_factory=lambda _acc: cdp_driver.CDPRunner(
+                "ws://127.0.0.1:19281/devtools/browser/b",
+                client=cli_b,
+                sleep_fn=lambda _s: None,
+            ),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(res_b["ok"])
+        self.assertEqual(res_b["failed_count"], 0)
+        by_id_b = {j["job_id"]: j for j in res_b["jobs"]}
+        self.assertEqual(by_id_b["gww_b10_63936_cdp"]["status"], "dispatched")
+        self.assertEqual(by_id_b["gww_b10_63936_cdp"]["attempts"], 2)
+        self.assertEqual(by_id_b["gww_b10_63937_cdp"]["status"], "dispatched")
+        self.assertEqual(by_id_b["gww_b10_63937_cdp"]["attempts"], 1)
+        self.assertEqual(stats_b["tabs_created"], ["tgt-1", "tgt-2", "tgt-3"])
+        self.assertEqual(stats_b["send_clicks"], 2)
+
+        # Case C: Exhausting retries=2 makes strictly 3 attempts (attempts=3), notifies ONCE; retries=0 stops at 1
+        cli_c, stats_c = self._make_cdp_dispatch_client(fail_ax_tabs={"tgt-1", "tgt-2", "tgt-3"})
+        job_c = web_worker.prepare_job_record(
+            {
+                "job_id": "cdp_32001_exhausted",
+                "mode": "review",
+                "model": "neon",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / "exhausted"),
+                "task": "always 32001",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        notify_c: list[str] = []
+        with patch.object(
+            web_worker, "_notify_orca_terminal_safe", side_effect=lambda _sd, jid, _c=None: notify_c.append(jid)
+        ):
+            out_c = web_worker.dispatch_jobs(
+                [job_c],
+                self.cfg,
+                cdp_runner_factory=lambda _acc: cdp_driver.CDPRunner(
+                    "ws://127.0.0.1:19281/devtools/browser/c",
+                    client=cli_c,
+                    sleep_fn=lambda _s: None,
+                ),
+                sleep_fn=lambda _s: None,
+                retries=2,
+                isolate_errors=True,
+            )
+        self.assertEqual(out_c[0]["status"], "failed")
+        self.assertEqual(out_c[0]["attempts"], 3)
+        self.assertEqual(len(out_c[0]["history"]), 2)
+        self.assertEqual(stats_c["tabs_created"], ["tgt-1", "tgt-2", "tgt-3"])
+        self.assertEqual(stats_c["tabs_closed"], ["tgt-1", "tgt-2", "tgt-3"])
+        self.assertEqual(stats_c["send_clicks"], 0)
+        self.assertEqual(notify_c, ["cdp_32001_exhausted"])
+
+        cli_z, stats_z = self._make_cdp_dispatch_client(fail_ax_tabs={"tgt-1"})
+        job_z = web_worker.prepare_job_record(
+            {
+                "job_id": "cdp_32001_zero_retries",
+                "mode": "review",
+                "model": "neon",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / "zero_retries"),
+                "task": "zero retries",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        out_z = web_worker.dispatch_jobs(
+            [job_z],
+            self.cfg,
+            cdp_runner_factory=lambda _acc: cdp_driver.CDPRunner(
+                "ws://127.0.0.1:19281/devtools/browser/z",
+                client=cli_z,
+                sleep_fn=lambda _s: None,
+            ),
+            sleep_fn=lambda _s: None,
+            retries=0,
+            isolate_errors=True,
+        )
+        self.assertEqual(out_z[0]["status"], "failed")
+        self.assertEqual(out_z[0]["attempts"], 1)
+        self.assertEqual(stats_z["tabs_created"], ["tgt-1"])
+
+        # Case D: CLI _cmd_run forwards --retries 2 to dispatch_jobs
+        cli_d, stats_d = self._make_cdp_dispatch_client(fail_ax_tabs={"tgt-1"})
+        parser = web_worker.build_arg_parser()
+        args_d = parser.parse_args(
+            [
+                "--driver",
+                "cdp",
+                "run",
+                "--job-id",
+                "cli_run_retries2",
+                "--mode",
+                "review",
+                "--model",
+                "neon",
+                "--worktree",
+                str(self.work_dir),
+                "--output-dir",
+                str(self.out_root / "cli_run_r2"),
+                "--task",
+                "cli retry test",
+                "--account",
+                "1",
+                "--retries",
+                "2",
+                "--async",
+                "--json",
+            ]
+        )
+        buf_d = io.StringIO()
+        with (
+            patch.object(
+                cdp_driver.CDPRunner,
+                "for_account",
+                side_effect=lambda _cfg, _acc, **_kw: cdp_driver.CDPRunner(
+                    "ws://127.0.0.1:19281/devtools/browser/d",
+                    client=cli_d,
+                    sleep_fn=lambda _s: None,
+                ),
+            ),
+            patch.object(web_worker.time, "sleep", side_effect=lambda _s: None),
+            contextlib.redirect_stdout(buf_d),
+        ):
+            rc_d = web_worker._cmd_run(args_d, self.cfg)
+        self.assertEqual(rc_d, 0)
+        payload_d = json.loads(buf_d.getvalue())
+        self.assertTrue(payload_d["ok"])
+        self.assertEqual(payload_d["jobs"][0]["status"], "dispatched")
+        self.assertEqual(payload_d["jobs"][0]["attempts"], 2)
+        self.assertEqual(stats_d["tabs_created"], ["tgt-1", "tgt-2"])
+
+    def test_cdp_32001_post_send_never_resends_prompt_and_preserves_send_uncertain(self) -> None:
+        # Case A: -32001 during Send click (send_clicked=True) -> MUST mark send_uncertain, NEVER retry or re-click!
+        cli_a, stats_a = self._make_cdp_dispatch_client(fail_send_click_32001=True)
+        job_a = web_worker.prepare_job_record(
+            {
+                "job_id": "cdp_32001_send_click",
+                "mode": "review",
+                "model": "neon",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / "post_send_click"),
+                "task": "never duplicate send",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        out_a = web_worker.dispatch_jobs(
+            [job_a],
+            self.cfg,
+            cdp_runner_factory=lambda _acc: cdp_driver.CDPRunner(
+                "ws://127.0.0.1:19281/devtools/browser/ps_click",
+                client=cli_a,
+                sleep_fn=lambda _s: None,
+            ),
+            sleep_fn=lambda _s: None,
+            retries=2,
+            isolate_errors=True,
+        )
+        self.assertEqual(out_a[0]["status"], "uncertain")
+        self.assertTrue(out_a[0]["send_uncertain"])
+        self.assertEqual(out_a[0]["attempts"], 1)
+        self.assertEqual(stats_a["tabs_created"], ["tgt-1"])
+        self.assertEqual(stats_a["fills"], 1)
+        self.assertEqual(stats_a["send_clicks"], 1)
+        self.assertFalse(
+            web_worker.should_retry_zero_call(
+                out_a[0], now=time.time() + 100.0, watchdog_sec=35, max_retries=2, calls_count=0
+            )
+        )
+
+        # Case B: -32001 during post-send location.href polling when target vanished -> send_uncertain, ZERO re-send!
+        cli_b, stats_b = self._make_cdp_dispatch_client(fail_post_send_eval_32001_always=True)
+        job_b = web_worker.prepare_job_record(
+            {
+                "job_id": "cdp_32001_post_eval_fail",
+                "mode": "review",
+                "model": "neon",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / "post_eval_fail"),
+                "task": "never duplicate on eval fail",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        out_b = web_worker.dispatch_jobs(
+            [job_b],
+            self.cfg,
+            cdp_runner_factory=lambda _acc: cdp_driver.CDPRunner(
+                "ws://127.0.0.1:19281/devtools/browser/ps_eval_fail",
+                client=cli_b,
+                sleep_fn=lambda _s: None,
+            ),
+            sleep_fn=lambda _s: None,
+            retries=2,
+            isolate_errors=True,
+        )
+        self.assertEqual(out_b[0]["status"], "uncertain")
+        self.assertTrue(out_b[0]["send_uncertain"])
+        self.assertEqual(out_b[0]["attempts"], 1)
+        self.assertEqual(stats_b["tabs_created"], ["tgt-1"])
+        self.assertEqual(stats_b["fills"], 1)
+        self.assertEqual(stats_b["send_clicks"], 1)
+
+        # Case C: -32001 once during post-send location.href -> read-only eval re-attaches & recovers chat_url, 1 send!
+        cli_c, stats_c = self._make_cdp_dispatch_client(fail_post_send_eval_32001_once=True)
+        job_c = web_worker.prepare_job_record(
+            {
+                "job_id": "cdp_32001_post_eval_recover",
+                "mode": "review",
+                "model": "neon",
+                "worktree": str(self.work_dir),
+                "output_dir": str(self.out_root / "post_eval_ok"),
+                "task": "recover url without resend",
+                "account": 1,
+            },
+            self.cfg,
+        )
+        out_c = web_worker.dispatch_jobs(
+            [job_c],
+            self.cfg,
+            cdp_runner_factory=lambda _acc: cdp_driver.CDPRunner(
+                "ws://127.0.0.1:19281/devtools/browser/ps_eval_ok",
+                client=cli_c,
+                sleep_fn=lambda _s: None,
+            ),
+            sleep_fn=lambda _s: None,
+            retries=2,
+            isolate_errors=False,
+        )
+        self.assertEqual(out_c[0]["status"], "dispatched")
+        self.assertFalse(out_c[0]["send_uncertain"])
+        self.assertEqual(out_c[0]["attempts"], 1)
+        self.assertIn("/app/chattgt1123456", str(out_c[0]["chat_url"]))
+        self.assertEqual(stats_c["tabs_created"], ["tgt-1"])
+        self.assertEqual(stats_c["fills"], 1)
+        self.assertEqual(stats_c["send_clicks"], 1)
+        self.assertEqual(stats_c["post_send_eval_32001_hits"], 1)
+
+        # Case D: Already dispatched job hitting -32001 during rescue inspection never resends or bumps attempts
+        job_d = web_worker.load_job_record(self.state_dir, "cdp_32001_post_eval_recover")
+        job_d["dispatched_at"] = 1000.0
+        web_worker.save_job_record(self.state_dir, job_d)
+        cli_d, stats_d = self._make_cdp_dispatch_client(fail_ax_tabs={"tgt-1"})
+        rescue_res = web_worker.rescue_jobs(
+            self.cfg,
+            job_ids=["cdp_32001_post_eval_recover"],
+            driver="cdp",
+            idle_sec=60.0,
+            cdp_runner_factory=lambda _acc: cdp_driver.CDPRunner(
+                "ws://127.0.0.1:19281/devtools/browser/rescue_32001",
+                client=cli_d,
+                sleep_fn=lambda _s: None,
+            ),
+            now_fn=lambda: 1300.0,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(rescue_res["actions"][0]["action"], "error")
+        self.assertEqual(stats_d["fills"], 0)
+        self.assertEqual(stats_d["send_clicks"], 0)
+        reloaded_d = web_worker.load_job_record(self.state_dir, "cdp_32001_post_eval_recover")
+        self.assertEqual(reloaded_d["status"], "dispatched")
+        self.assertEqual(reloaded_d["attempts"], 1)
+
+    def test_non_32001_fatal_errors_fail_immediately_without_retries(self) -> None:
+        fatal_cases: list[tuple[str, Exception]] = [
+            (
+                "fatal_internal",
+                cdp_driver.CDPError("Accessibility.getFullAXTree", {"code": -32603, "message": "Internal error"}),
+            ),
+            (
+                "fatal_net",
+                cdp_driver.CDPError("Page.navigate", {"code": -32000, "message": "net::ERR_NAME_NOT_RESOLVED"}),
+            ),
+            (
+                "fatal_unlock",
+                RuntimeError("model_unavailable: Carbon is blocked by the account's paid unlock dialog"),
+            ),
+            (
+                "fatal_login",
+                RuntimeError("Account 1 has active interactive login; refusing CDP snapshot"),
+            ),
+        ]
+        for suffix, err_obj in fatal_cases:
+            cli, stats = self._make_cdp_dispatch_client(fatal_ax_error=err_obj)
+            job = web_worker.prepare_job_record(
+                {
+                    "job_id": f"cdp_{suffix}",
+                    "mode": "review",
+                    "model": "neon",
+                    "worktree": str(self.work_dir),
+                    "output_dir": str(self.out_root / suffix),
+                    "task": f"fatal test {suffix}",
+                    "account": 1,
+                },
+                self.cfg,
+            )
+            sleeps: list[float] = []
+            out = web_worker.dispatch_jobs(
+                [job],
+                self.cfg,
+                cdp_runner_factory=lambda _acc, c=cli: cdp_driver.CDPRunner(
+                    f"ws://127.0.0.1:19281/devtools/browser/{suffix}",
+                    client=c,
+                    sleep_fn=lambda _s: None,
+                ),
+                sleep_fn=lambda s: sleeps.append(s),
+                retries=2,
+                isolate_errors=True,
+            )
+            self.assertEqual(out[0]["status"], "failed", msg=f"case={suffix}")
+            self.assertEqual(out[0]["attempts"], 1, msg=f"case={suffix} must NOT retry")
+            self.assertEqual(out[0]["history"], [], msg=f"case={suffix}")
+            self.assertEqual(stats["tabs_created"], ["tgt-1"], msg=f"case={suffix}")
+            self.assertEqual(stats["send_clicks"], 0, msg=f"case={suffix}")
+            self.assertEqual(sleeps, [], msg=f"case={suffix} must NOT backoff-sleep")
+
+
+def _make_simple_cdp_gemini_runner():
+    state = {"seq": 0, "pages": {}}
+
+    def _runner(args: list[str], stdin_text: str | None = None, timeout: int = 45) -> dict[str, Any]:
+        del stdin_text, timeout
+        cmd = args[0]
+        if cmd == "tab" and args[1] == "create":
+            state["seq"] += 1
+            pid = f"tpage_{state['seq']}"
+            state["pages"][pid] = {"sent": False, "task_active": False}
+            return {"ok": True, "result": {"browserPageId": pid}}
+        if cmd == "tab" and args[1] == "close":
+            return {"ok": True, "result": {"closed": True}}
+        if cmd == "snapshot":
+            pid = args[args.index("--page") + 1]
+            active = state["pages"][pid]["task_active"]
+            lines = [
+                'button "取消选择 任务" [ref=e2] [pressed=true]'
+                if active
+                else 'button "任务" [ref=e2] [pressed=false]',
+                'button "打开模式选择器，当前模式为“Neon”" [ref=e3]',
+                'textbox "为 Gemini 输入提示" [ref=e4]',
+                'button "发送" [ref=e5]',
+            ]
+            return {"ok": True, "text": "\n".join(lines)}
+        if cmd == "eval":
+            pid = args[args.index("--page") + 1]
+            expr = args[args.index("--expression") + 1]
+            if expr == "location.href":
+                if state["pages"][pid]["sent"]:
+                    return {
+                        "ok": True,
+                        "result": {"result": f"https://gemini.google.com/app/chat{pid}123456"},
+                    }
+                return {"ok": True, "result": {"result": "https://gemini.google.com/app?pli=1"}}
+            if "aria-pressed" in expr:
+                return {"ok": True, "result": {"result": state["pages"][pid]["task_active"]}}
+            if "getBoundingClientRect" in expr:
+                return {
+                    "ok": True,
+                    "result": {
+                        "result": {
+                            "found": True,
+                            "in_viewport": True,
+                            "x": 10,
+                            "y": 10,
+                            "width": 40,
+                            "height": 20,
+                            "vw": 1280,
+                            "vh": 900,
+                        }
+                    },
+                }
+            return {"ok": True, "result": {"result": None}}
+        if cmd == "click":
+            pid = args[args.index("--page") + 1]
+            el = args[args.index("--element") + 1] if "--element" in args else ""
+            if el == "@e2":
+                state["pages"][pid]["task_active"] = True
+            elif el == "@e5":
+                state["pages"][pid]["sent"] = True
+            return {"ok": True, "result": {}}
+        if cmd == "fill":
+            return {
+                "ok": True,
+                "result": {"effects": {"page": {"lines": ['button "发送" [ref=e5]']}}},
+            }
+        if cmd == "goto":
+            return {"ok": True, "result": {}}
+        raise AssertionError(f"Unexpected runner args: {args}")
+
+    return _runner
+
+
+class WebBridgeWsRetryAndOrphanTabTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.base = Path(self._tmp.name)
+        self.state_dir = self.base / "state"
+        self.work_dir = self.base / "work"
+        self.work_dir.mkdir(parents=True)
+        self.cfg: dict[str, Any] = {
+            "local_host": "127.0.0.1",
+            "local_port": 18831,
+            "remote_port": 18831,
+            "remote_ssh_host": "",
+            "secret_path": VALID_TEST_SECRET,
+            "state_dir": str(self.state_dir),
+            "accounts": [{"index": 1, "label": "u/1"}, {"index": 2, "label": "u/2", "enabled": False}],
+            "browser_driver": "cdp",
+            "cdp_port_base": 19320,
+            "cdp_endpoints": {"1": "http://127.0.0.1:19321"},
+            "default_backend": "bridge",
+            "default_model": "neon",
+            "config_path": str(self.base / "config.json"),
+            "config_exists": True,
+        }
+        cdp_driver.enrich_config(self.cfg)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _job(self, job_id: str) -> dict[str, Any]:
+        return web_worker.prepare_job_record(
+            {"job_id": job_id, "mode": "content", "task": "hello", "account": 1},
+            self.cfg,
+        )
+
+    def test_ws_handshake_timeout_retried_pre_send_and_resets_runner(self) -> None:
+        job = self._job("ws_handshake_retry")
+        base = _make_simple_cdp_gemini_runner()
+        state = {"failed": 0, "created": [], "closed": []}
+        sleeps: list[float] = []
+
+        class _Runner:
+            def __init__(self) -> None:
+                self.close_calls = 0
+
+            def __call__(
+                self, args: list[str], stdin_text: str | None = None, timeout: int = 45
+            ) -> dict[str, Any]:
+                if args[0] == "tab" and args[1] == "create":
+                    if state["failed"] == 0:
+                        state["failed"] += 1
+                        raise TimeoutError(
+                            "WebSocket handshake timed out for ws://127.0.0.1:19321/devtools/browser/abc"
+                        )
+                    result = base(args, stdin_text=stdin_text, timeout=timeout)
+                    state["created"].append(result["result"]["browserPageId"])
+                    return result
+                if args[0] == "tab" and args[1] == "close":
+                    state["closed"].append(args[args.index("--page") + 1])
+                return base(args, stdin_text=stdin_text, timeout=timeout)
+
+            def close(self) -> None:
+                self.close_calls += 1
+
+        runner = _Runner()
+        out = web_worker.fire_account_batch(
+            1,
+            [job],
+            self.cfg,
+            driver="cdp",
+            runner=runner,
+            sleep_fn=sleeps.append,
+            retries=2,
+            isolate_errors=True,
+        )
+        self.assertEqual(out[0]["status"], "dispatched")
+        self.assertEqual(out[0]["attempts"], 2)
+        self.assertEqual(out[0]["active_attempt"], 2)
+        self.assertEqual(len(out[0]["history"]), 1)
+        self.assertIn("WebSocket handshake timed out", out[0]["history"][0]["error"])
+        self.assertEqual(state["created"], ["tpage_1"])
+        self.assertEqual(state["closed"], ["tpage_1"])
+        self.assertEqual(runner.close_calls, 1)
+        self.assertIn(1.0, sleeps)
+
+    def test_ws_read_frame_timeout_retried_pre_send_and_old_tab_closed(self) -> None:
+        job = self._job("ws_read_frame_retry")
+        base = _make_simple_cdp_gemini_runner()
+        state = {"failed": 0, "created": [], "closed": []}
+        sleeps: list[float] = []
+
+        def runner(args: list[str], stdin_text: str | None = None, timeout: int = 45) -> dict[str, Any]:
+            if args[0] == "snapshot" and state["failed"] == 0:
+                state["failed"] += 1
+                raise TimeoutError("Timed out reading WebSocket frame")
+            if args[0] == "tab" and args[1] == "create":
+                result = base(args, stdin_text=stdin_text, timeout=timeout)
+                state["created"].append(result["result"]["browserPageId"])
+                return result
+            if args[0] == "tab" and args[1] == "close":
+                state["closed"].append(args[args.index("--page") + 1])
+            return base(args, stdin_text=stdin_text, timeout=timeout)
+
+        out = web_worker.fire_account_batch(
+            1,
+            [job],
+            self.cfg,
+            driver="cdp",
+            runner=runner,
+            sleep_fn=sleeps.append,
+            retries=2,
+            isolate_errors=True,
+        )
+        self.assertEqual(out[0]["status"], "dispatched")
+        self.assertEqual(out[0]["attempts"], 2)
+        self.assertIn("Timed out reading WebSocket frame", out[0]["history"][0]["error"])
+        self.assertEqual(state["created"], ["tpage_1", "tpage_2"])
+        self.assertEqual(state["closed"], ["tpage_1", "tpage_2"])
+        self.assertIn(1.0, sleeps)
+
+    def test_ws_timeout_after_send_clicked_never_retries_and_stays_uncertain(self) -> None:
+        job = self._job("ws_after_send_no_retry")
+        base = _make_simple_cdp_gemini_runner()
+        state = {"send_clicks": 0, "created": [], "closed": []}
+        sleeps: list[float] = []
+
+        def runner(args: list[str], stdin_text: str | None = None, timeout: int = 45) -> dict[str, Any]:
+            if args[0] == "tab" and args[1] == "create":
+                result = base(args, stdin_text=stdin_text, timeout=timeout)
+                state["created"].append(result["result"]["browserPageId"])
+                return result
+            if args[0] == "tab" and args[1] == "close":
+                state["closed"].append(args[args.index("--page") + 1])
+            if (
+                args[0] == "click"
+                and "--element" in args
+                and args[args.index("--element") + 1] == "@e5"
+            ):
+                state["send_clicks"] += 1
+                raise TimeoutError("Timed out reading WebSocket frame")
+            return base(args, stdin_text=stdin_text, timeout=timeout)
+
+        out = web_worker.fire_account_batch(
+            1,
+            [job],
+            self.cfg,
+            driver="cdp",
+            runner=runner,
+            sleep_fn=sleeps.append,
+            retries=2,
+            isolate_errors=True,
+        )
+        self.assertEqual(out[0]["status"], "uncertain")
+        self.assertTrue(out[0]["send_uncertain"])
+        self.assertEqual(out[0]["attempts"], 1)
+        self.assertEqual(state["send_clicks"], 1)
+        self.assertEqual(state["created"], ["tpage_1"])
+        self.assertEqual(state["closed"], ["tpage_1"])
+        self.assertNotIn(1.0, sleeps)
+
+    def test_ws_timeout_retries_exhausted_after_configured_attempts(self) -> None:
+        job = self._job("ws_retry_exhausted")
+        state = {"failed": 0}
+        sleeps: list[float] = []
+
+        def runner(args: list[str], stdin_text: str | None = None, timeout: int = 45) -> dict[str, Any]:
+            del stdin_text, timeout
+            if args[0] == "tab" and args[1] == "create":
+                state["failed"] += 1
+                raise TimeoutError(
+                    "WebSocket handshake timed out for ws://127.0.0.1:19321/devtools/browser/abc"
+                )
+            raise AssertionError(f"Unexpected args after failed create: {args}")
+
+        out = web_worker.fire_account_batch(
+            1,
+            [job],
+            self.cfg,
+            driver="cdp",
+            runner=runner,
+            sleep_fn=sleeps.append,
+            retries=2,
+            isolate_errors=True,
+        )
+        self.assertEqual(state["failed"], 3)
+        self.assertEqual(out[0]["status"], "failed")
+        self.assertEqual(out[0]["attempts"], 3)
+        self.assertEqual(len(out[0]["history"]), 2)
+        self.assertTrue(
+            all("WebSocket handshake timed out" in item["error"] for item in out[0]["history"])
+        )
+        self.assertEqual(sleeps.count(1.0), 2)
+
+    def test_presend_generic_exception_closes_created_tab_without_retry(self) -> None:
+        job = self._job("presend_close_tab")
+        base = _make_simple_cdp_gemini_runner()
+        state = {"failed": 0, "created": [], "closed": []}
+        sleeps: list[float] = []
+
+        def runner(args: list[str], stdin_text: str | None = None, timeout: int = 45) -> dict[str, Any]:
+            if args[0] == "snapshot" and state["failed"] == 0:
+                state["failed"] += 1
+                raise RuntimeError("presend boom")
+            if args[0] == "tab" and args[1] == "create":
+                result = base(args, stdin_text=stdin_text, timeout=timeout)
+                state["created"].append(result["result"]["browserPageId"])
+                return result
+            if args[0] == "tab" and args[1] == "close":
+                state["closed"].append(args[args.index("--page") + 1])
+            return base(args, stdin_text=stdin_text, timeout=timeout)
+
+        out = web_worker.fire_account_batch(
+            1,
+            [job],
+            self.cfg,
+            driver="cdp",
+            runner=runner,
+            sleep_fn=sleeps.append,
+            retries=2,
+            isolate_errors=True,
+        )
+        self.assertEqual(out[0]["status"], "failed")
+        self.assertEqual(out[0]["attempts"], 1)
+        self.assertIn("presend boom", out[0]["error"])
+        self.assertEqual(state["created"], ["tpage_1"])
+        self.assertEqual(state["closed"], ["tpage_1"])
+        self.assertNotIn(1.0, sleeps)
+
+    def test_ensure_client_uses_higher_handshake_timeout_and_discards_broken_client(self) -> None:
+        attempts: list[float] = []
+
+        class _FakeClient:
+            def __init__(self, ws_url: str, *, connect_timeout: float = 10.0) -> None:
+                del ws_url
+                attempts.append(float(connect_timeout))
+                if len(attempts) == 1:
+                    raise TimeoutError(
+                        "WebSocket handshake timed out for ws://127.0.0.1:19321/devtools/browser/a"
+                    )
+                self.closed = False
+
+            def is_open(self) -> bool:
+                return not self.closed
+
+            def close(self) -> None:
+                self.closed = True
+
+        with patch.object(cdp_driver, "CDPClient", _FakeClient):
+            runner = cdp_driver.CDPRunner(
+                "ws://127.0.0.1:19321/devtools/browser/a",
+                sleep_fn=lambda _s: None,
+            )
+            runner._sessions["stale"] = cdp_driver._PageSession("stale", "sid-stale")
+            with self.assertRaises(TimeoutError):
+                runner._ensure_client()
+            self.assertIsNone(runner._client)
+            self.assertEqual(runner._sessions, {})
+            client = runner._ensure_client()
+            self.assertIsNotNone(client)
+            self.assertEqual(attempts, [cdp_driver.DEFAULT_CDP_WS_CONNECT_TIMEOUT_SEC] * 2)
+            self.assertGreaterEqual(cdp_driver.DEFAULT_CDP_WS_CONNECT_TIMEOUT_SEC, 20.0)
+
+    def test_tab_close_detach_and_close_target_failures_fall_back_to_http_and_log(self) -> None:
+        class _CloseTimeoutClient:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def is_open(self) -> bool:
+                return not self.closed
+
+            def close(self) -> None:
+                self.closed = True
+
+            def send(
+                self, method: str, params: Any = None, *, session_id: Any = None, timeout: float = 45.0
+            ) -> dict[str, Any]:
+                del params, session_id, timeout
+                if method == "Target.detachFromTarget":
+                    return {}
+                if method == "Target.closeTarget":
+                    raise TimeoutError("Timed out reading WebSocket frame")
+                return {}
+
+        close_cli = _CloseTimeoutClient()
+        close_http = _FakeHttpOpener()
+        r_close = cdp_driver.CDPRunner(
+            "ws://127.0.0.1:19321/devtools/browser/a",
+            client=close_cli,  # type: ignore[arg-type]
+            sleep_fn=lambda _s: None,
+            http_opener=close_http,
+        )
+        r_close._sessions["p_ct"] = cdp_driver._PageSession("p_ct", "sid-ct")
+        res_ct = r_close(["tab", "close", "--page", "p_ct", "--json"])
+        self.assertTrue(res_ct["ok"])
+        self.assertTrue(close_cli.closed)
+        self.assertIsNone(r_close._client)
+        self.assertEqual(close_http.calls, ["http://127.0.0.1:19321/json/close/p_ct"])
+
+        class _TargetGoneClient:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def is_open(self) -> bool:
+                return not self.closed
+
+            def close(self) -> None:
+                self.closed = True
+
+            def send(
+                self, method: str, params: Any = None, *, session_id: Any = None, timeout: float = 45.0
+            ) -> dict[str, Any]:
+                del params, session_id, timeout
+                if method == "Target.detachFromTarget":
+                    return {}
+                if method == "Target.closeTarget":
+                    raise cdp_driver.CDPError(
+                        "Target.closeTarget", {"code": -32602, "message": "No target with given id"}
+                    )
+                return {}
+
+        gone_http = _FakeHttpOpener()
+        gone_cli = _TargetGoneClient()
+        r_gone = cdp_driver.CDPRunner(
+            "ws://127.0.0.1:19321/devtools/browser/a",
+            client=gone_cli,  # type: ignore[arg-type]
+            http_opener=gone_http,
+        )
+        r_gone._sessions["p_gone"] = cdp_driver._PageSession("p_gone", "sid-gone")
+        res_gone = r_gone(["tab", "close", "--page", "p_gone", "--json"])
+        self.assertTrue(res_gone["ok"])
+        self.assertEqual(gone_http.calls, [])
+
+        class _BothFailClient(_CloseTimeoutClient):
+            def send(
+                self, method: str, params: Any = None, *, session_id: Any = None, timeout: float = 45.0
+            ) -> dict[str, Any]:
+                del params, session_id, timeout
+                if method == "Target.detachFromTarget":
+                    raise TimeoutError("detach timed out")
+                return {}
+
+        both_cli = _BothFailClient()
+        both_http = _FakeHttpOpener(error=urllib.error.URLError("http down"))
+        r_both = cdp_driver.CDPRunner(
+            "ws://127.0.0.1:19321/devtools/browser/a",
+            client=both_cli,  # type: ignore[arg-type]
+            http_opener=both_http,
+        )
+        r_both._sessions["p_both"] = cdp_driver._PageSession("p_both", "sid-both")
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            with self.assertRaises(TimeoutError):
+                r_both(["tab", "close", "--page", "p_both", "--json"])
+        log_text = err_buf.getvalue()
+        self.assertIn("tab detach failed", log_text)
+        self.assertIn("HTTP /json/close fallback failed", log_text)
+        self.assertTrue(both_cli.closed)
+
+        def _raise_connect(ws_url: str, *, connect_timeout: float = 10.0) -> Any:
+            del ws_url, connect_timeout
+            raise TimeoutError("WebSocket handshake timed out for ws://127.0.0.1:19321/devtools/browser/a")
+
+        noconn_http = _FakeHttpOpener()
+        err_noconn = io.StringIO()
+        with patch.object(cdp_driver, "CDPClient", _raise_connect):
+            r_noconn = cdp_driver.CDPRunner(
+                "ws://127.0.0.1:19321/devtools/browser/a",
+                http_opener=noconn_http,
+            )
+            with contextlib.redirect_stderr(err_noconn):
+                res_noconn = r_noconn(["tab", "close", "--page", "p_noconn", "--json"])
+        self.assertTrue(res_noconn["ok"])
+        self.assertEqual(noconn_http.calls, ["http://127.0.0.1:19321/json/close/p_noconn"])
+        self.assertIn("tab close WS connect failed", err_noconn.getvalue())
+
+        class _CreateAttachFailClient:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def is_open(self) -> bool:
+                return not self.closed
+
+            def close(self) -> None:
+                self.closed = True
+
+            def send(
+                self, method: str, params: Any = None, *, session_id: Any = None, timeout: float = 45.0
+            ) -> dict[str, Any]:
+                del params, session_id, timeout
+                if method == "Target.createTarget":
+                    return {"targetId": "tgt-new-2"}
+                if method == "Target.attachToTarget":
+                    raise RuntimeError("attach exploded")
+                if method == "Target.closeTarget":
+                    raise TimeoutError("Timed out reading WebSocket frame")
+                return {}
+
+        create_cli = _CreateAttachFailClient()
+        create_http = _FakeHttpOpener()
+        r_create = cdp_driver.CDPRunner(
+            "ws://127.0.0.1:19321/devtools/browser/a",
+            client=create_cli,  # type: ignore[arg-type]
+            http_opener=create_http,
+        )
+        with self.assertRaisesRegex(RuntimeError, r"attach exploded"):
+            r_create(["tab", "create", "--url", "https://gemini.google.com/app?pli=1", "--json"])
+        self.assertEqual(create_http.calls, ["http://127.0.0.1:19321/json/close/tgt-new-2"])
+        self.assertTrue(create_cli.closed)
+
+    def test_orphan_sweep_closes_only_ownerless_gemini_tabs_and_protects_boundaries(self) -> None:
+        class _Manager:
+            def endpoint_url(self, acc: int) -> str:
+                self.last_acc = acc
+                return "http://127.0.0.1:19321"
+
+        mgr = _Manager()
+        targets = [
+            {"id": "tab-done", "type": "page", "url": "https://gemini.google.com/app/abcdef123456"},
+            {"id": "tab-blank", "type": "page", "url": "https://gemini.google.com/app?pli=1"},
+            {"id": "keep-blank", "type": "page", "url": "about:blank"},
+            {"id": "signin", "type": "page", "url": "https://accounts.google.com/signin"},
+            {"id": "other", "type": "page", "url": "https://example.com/"},
+            {"id": "worker", "type": "service_worker", "url": "https://gemini.google.com/app/sw.js"},
+        ]
+        list_calls: list[str] = []
+        closed_ids: list[str] = []
+
+        def list_fn(base: str, *, timeout: float = 4.0, opener: Any = None) -> list[dict[str, Any]]:
+            del timeout, opener
+            list_calls.append(base)
+            return list(targets)
+
+        def close_fn(base: str, tid: str, *, timeout: float = 4.0, opener: Any = None) -> bool:
+            del timeout, opener
+            self.assertEqual(base, "http://127.0.0.1:19321")
+            closed_ids.append(tid)
+            return True
+
+        res = web_worker.sweep_orphan_gemini_tabs(
+            self.cfg,
+            manager=mgr,  # type: ignore[arg-type]
+            list_targets_fn=list_fn,
+            close_target_fn=close_fn,
+        )
+        self.assertEqual(list_calls, ["http://127.0.0.1:19321"])
+        self.assertEqual(closed_ids, ["tab-done", "tab-blank"])
+        self.assertEqual(res["closed"], 2)
+        self.assertEqual(res["kept_safeguard"], 0)
+
+        closed_ids.clear()
+        list_calls.clear()
+        with web_worker.AccountLock(self.state_dir, 1, timeout_sec=1.0):
+            res_busy = web_worker.sweep_orphan_gemini_tabs(
+                self.cfg,
+                manager=mgr,  # type: ignore[arg-type]
+                list_targets_fn=list_fn,
+                close_target_fn=close_fn,
+                lock_timeout_sec=0.05,
+            )
+        self.assertEqual(res_busy["skipped_lock_busy"], 1)
+        self.assertEqual(list_calls, [])
+        self.assertEqual(closed_ids, [])
+
+        cdp_driver.write_login_marker(self.state_dir, 1)
+        try:
+            res_login = web_worker.sweep_orphan_gemini_tabs(
+                self.cfg,
+                manager=mgr,  # type: ignore[arg-type]
+                list_targets_fn=list_fn,
+                close_target_fn=close_fn,
+            )
+        finally:
+            cdp_driver.clear_login_marker(self.state_dir, 1)
+        self.assertEqual(res_login["skipped_login_active"], 1)
+        self.assertEqual(list_calls, [])
+        self.assertEqual(closed_ids, [])
+
+        targets[:] = [
+            {"id": "only-a", "type": "page", "url": "https://gemini.google.com/app/aaaa1111"},
+            {"id": "only-b", "type": "page", "url": "https://gemini.google.com/app/bbbb2222"},
+            {"id": "only-c", "type": "page", "url": "https://gemini.google.com/u/0/app?pli=1"},
+        ]
+        res_keep = web_worker.sweep_orphan_gemini_tabs(
+            self.cfg,
+            manager=mgr,  # type: ignore[arg-type]
+            list_targets_fn=list_fn,
+            close_target_fn=close_fn,
+        )
+        self.assertEqual(closed_ids, ["only-b", "only-c"])
+        self.assertEqual(res_keep["kept_safeguard"], 1)
+        self.assertEqual(res_keep["closed"], 2)
+
+        closed_ids.clear()
+        targets[:] = [{"id": "solo", "type": "page", "url": "https://gemini.google.com/app?pli=1"}]
+        res_solo = web_worker.sweep_orphan_gemini_tabs(
+            self.cfg,
+            manager=mgr,  # type: ignore[arg-type]
+            list_targets_fn=list_fn,
+            close_target_fn=close_fn,
+        )
+        self.assertEqual(closed_ids, [])
+        self.assertEqual(res_solo["kept_safeguard"], 1)
+
+        orca_cfg = {**self.cfg, "browser_driver": "orca"}
+        res_orca = web_worker.sweep_orphan_gemini_tabs(
+            orca_cfg,
+            manager=mgr,  # type: ignore[arg-type]
+            list_targets_fn=list_fn,
+            close_target_fn=close_fn,
+        )
+        self.assertEqual(res_orca["skipped"], "driver_not_cdp")
+
+        def failing_list(base: str, *, timeout: float = 4.0, opener: Any = None) -> list[dict[str, Any]]:
+            del base, timeout, opener
+            raise ConnectionError("list timed out")
+
+        res_err = web_worker.sweep_orphan_gemini_tabs(
+            self.cfg,
+            manager=mgr,  # type: ignore[arg-type]
+            list_targets_fn=failing_list,
+            close_target_fn=close_fn,
+        )
+        self.assertEqual(res_err["closed"], 0)
+        self.assertTrue(res_err["errors"])
+
+    def test_cdp_http_target_helpers_list_and_close_with_404_as_gone(self) -> None:
+        list_opener = _FakeHttpOpener(
+            body=json.dumps(
+                [{"id": "tab-1", "type": "page", "url": "https://gemini.google.com/app?pli=1"}]
+            )
+        )
+        targets = cdp_driver.cdp_http_list_targets(
+            "ws://127.0.0.1:19321/devtools/browser/x",
+            timeout=1.0,
+            opener=list_opener,
+        )
+        self.assertEqual(
+            targets,
+            [{"id": "tab-1", "type": "page", "url": "https://gemini.google.com/app?pli=1"}],
+        )
+        self.assertEqual(list_opener.calls, ["http://127.0.0.1:19321/json/list"])
+
+        close_opener = _FakeHttpOpener()
+        self.assertTrue(
+            cdp_driver.cdp_http_close_target(
+                "http://127.0.0.1:19321", "tab/1", timeout=1.0, opener=close_opener
+            )
+        )
+        self.assertEqual(close_opener.calls, ["http://127.0.0.1:19321/json/close/tab%2F1"])
+        self.assertTrue(
+            cdp_driver.cdp_http_close_target(
+                "http://127.0.0.1:19321", "tab-gone", timeout=1.0, opener=_FakeHttpOpener(status=404)
+            )
+        )
+        self.assertFalse(
+            cdp_driver.cdp_http_close_target(
+                "http://127.0.0.1:19321", "tab-err", timeout=1.0, opener=_FakeHttpOpener(status=500)
+            )
+        )
+
+    def test_keeper_runs_periodic_orphan_tab_sweep_and_records_status(self) -> None:
+        sweep_calls: list[dict[str, Any]] = []
+
+        def fake_sweep(cfg: dict[str, Any]) -> dict[str, Any]:
+            sweep_calls.append(dict(cfg))
+            return {
+                "ok": True,
+                "closed": 2,
+                "failed": 0,
+                "kept_safeguard": 1,
+                "skipped_lock_busy": 1,
+                "skipped_login_active": 0,
+                "errors": [],
+            }
+
+        class _DummyProc:
+            pid = 81111
+
+            def poll(self) -> int | None:
+                return None
+
+            def terminate(self) -> None:
+                pass
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        with patch.object(
+            bridge_server, "terminate_process_tree", return_value=(True, None)
+        ):
+            rc = service_keeper.run_keeper(
+                self.cfg,
+                no_tunnel=True,
+                enable_rescue=False,
+                status_interval_sec=0.05,
+                poll_interval_sec=0.03,
+                max_loops=5,
+                orphan_tab_sweep_interval_sec=0.01,
+                orphan_tab_sweep_fn=fake_sweep,
+                popen_fn=lambda _cmd: _DummyProc(),
+                healthz_fn=lambda _h, _p: True,
+                probe_cdp_fn=lambda _acc: {
+                    "ok": True,
+                    "browser_version": "Chrome/1",
+                    "open_tabs": 2,
+                    "ws_url": "ws://127.0.0.1:19321/devtools/browser/x",
+                },
+                sleep_fn=lambda s: time.sleep(min(s, 0.03)),
+            )
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(len(sweep_calls), 1)
+        status = json.loads((self.state_dir / "keeper-status.json").read_text(encoding="utf-8"))
+        self.assertTrue(status["orphan_tabs"]["enabled"])
+        self.assertGreaterEqual(status["orphan_tabs"]["scans"], 1)
+        self.assertEqual(status["orphan_tabs"]["closed"], 2 * len(sweep_calls))
+        self.assertEqual(status["orphan_tabs"]["kept_safeguard"], len(sweep_calls))
+
+
+class KeeperNotificationTelemetryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.base = Path(self._tmp.name)
+        self.state_dir = self.base / "state"
+        self.cfg = {
+            "local_host": "127.0.0.1",
+            "local_port": 18791,
+            "remote_ssh_host": "",
+            "remote_port": 18791,
+            "secret_path": VALID_TEST_SECRET,
+            "public_url": f"https://example.invalid{VALID_TEST_SECRET}",
+            "state_dir": str(self.state_dir),
+            "accounts": [{"index": 1, "label": "u/1"}],
+        }
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_keeper_notification_stock_counts_are_latest_scan_not_cumulative(self) -> None:
+        flush_results = [
+            {
+                "sent": 2,
+                "failed": 1,
+                "skipped": 315,
+                "corrupt": 2,
+                "delivery_unknown": 27,
+                "superseded": 1,
+                "recovered_enqueues": 1,
+            },
+            {
+                "sent": 0,
+                "failed": 1,
+                "skipped": 315,
+                "corrupt": 2,
+                "delivery_unknown": 27,
+                "superseded": 1,
+                "recovered_enqueues": 0,
+            },
+            {
+                "sent": 3,
+                "failed": 0,
+                "skipped": 314,
+                "corrupt": 2,
+                "delivery_unknown": 27,
+                "superseded": 1,
+                "recovered_enqueues": 2,
+            },
+        ]
+        calls: list[dict[str, Any]] = []
+
+        def fake_flush(state_dir: Any, **_kw: Any) -> dict[str, Any]:
+            del state_dir
+            idx = min(len(calls), len(flush_results) - 1)
+            calls.append(dict(flush_results[idx]))
+            return dict(flush_results[idx])
+
+        class _DummyProc:
+            pid = 92001
+
+            def poll(self) -> int | None:
+                return None
+
+            def terminate(self) -> None:
+                pass
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        with patch.object(bridge_server, "terminate_process_tree", return_value=(True, None)):
+            rc = service_keeper.run_keeper(
+                self.cfg,
+                no_tunnel=True,
+                enable_rescue=False,
+                max_loops=3,
+                poll_interval_sec=0.06,
+                notification_interval_sec=0.05,
+                status_interval_sec=0.05,
+                notification_flush_fn=fake_flush,
+                popen_fn=lambda _cmd: _DummyProc(),
+                healthz_fn=lambda _h, _p: True,
+                sleep_fn=lambda s: time.sleep(s),
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 3)
+        status = json.loads((self.state_dir / "keeper-status.json").read_text(encoding="utf-8"))
+        notes = status["notifications"]
+        for key in (
+            "enabled",
+            "interval_sec",
+            "scans",
+            "sent",
+            "failed",
+            "skipped",
+            "recovered_enqueues",
+            "corrupt",
+            "delivery_unknown",
+            "superseded",
+            "last_scan_at",
+            "last_error",
+        ):
+            self.assertIn(key, notes)
+        self.assertEqual(notes["scans"], 3)
+        self.assertEqual(notes["sent"], 5)
+        self.assertEqual(notes["failed"], 2)
+        self.assertEqual(notes["recovered_enqueues"], 3)
+        self.assertEqual(notes["skipped"], 314)
+        self.assertEqual(notes["corrupt"], 2)
+        self.assertEqual(notes["delivery_unknown"], 27)
+        self.assertEqual(notes["superseded"], 1)
+
+
+class ModelQuotaCooldownTests(unittest.TestCase):
+    EVIDENCE_MENU_LINES = (
+        '- menuitemradio "Everyday help Limit resets Dec 27, 12:19 AM" (aria-disabled="true")',
+        '- menuitemradio "Deeper analysis Limit resets Dec 27, 12:19 AM" (aria-disabled="true")',
+        '- menuitemradio "Code & complex work Carbon" [ref=e32] (enabled)',
+    )
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.base = Path(self._tmp.name)
+        self.state_dir = self.base / "state"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _read_cooldowns(self) -> dict[str, Any]:
+        return json.loads(
+            (self.state_dir / "model-cooldowns.json").read_text(encoding="utf-8")
+        )["cooldowns"]
+
+    def test_quota_exhausted_menu_records_cooldown_and_reports_reset_hint(self) -> None:
+        now = datetime(2026, 12, 26, 23, 10, 0).timestamp()
+        reset = datetime(2026, 12, 27, 0, 19, 0).timestamp()
+        clicks: list[list[str]] = []
+
+        def fake_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            clicks.append(list(args))
+            if args[0] == "click":
+                element = args[args.index("--element") + 1]
+                self.assertEqual(element, "@e30")
+                return {
+                    "ok": True,
+                    "result": {"effects": {"page": {"lines": list(self.EVIDENCE_MENU_LINES)}}},
+                }
+            raise AssertionError(f"unexpected runner call: {args}")
+
+        snap = (
+            'button "取消选择 任务" [ref=e20]\n'
+            'button "Open mode selector, current mode is Carbon" [ref=e30]\n'
+            'textbox "Enter a prompt for Gemini" [ref=e40]'
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            web_worker._ensure_model_selected(
+                fake_runner,
+                "p4",
+                "job_q4",
+                snap,
+                "neon",
+                lambda _s: None,
+                account=4,
+                state_dir=self.state_dir,
+                now=now,
+            )
+        message = str(ctx.exception)
+        self.assertIn("quota_exhausted", message)
+        self.assertIn("reset hint", message)
+        self.assertIn("Deeper analysis", message)
+        self.assertIn("2026-12-27 00:19:00", message)
+        self.assertIn("aborting before send", message)
+        self.assertEqual(len(clicks), 1)
+        self.assertEqual(clicks[0][0], "click")
+        self.assertEqual(clicks[0][clicks[0].index("--element") + 1], "@e30")
+
+        cooldowns = self._read_cooldowns()
+        self.assertEqual(set(cooldowns), {"4:neon"})
+        entry = cooldowns["4:neon"]
+        self.assertEqual(entry["reason"], "quota_exhausted")
+        self.assertEqual(entry["reset_at"], round(reset, 3))
+        self.assertEqual(
+            entry["until"],
+            round(reset + web_worker.MODEL_COOLDOWN_RESET_MARGIN_SEC, 3),
+        )
+        self.assertEqual(entry["label"], "Deeper analysis Limit resets Dec 27, 12:19 AM")
+        leftovers = [p.name for p in self.state_dir.iterdir() if ".tmp." in p.name]
+        self.assertEqual(leftovers, [])
+
+    def test_quota_block_detection_is_model_scoped_and_ignores_enabled_options(self) -> None:
+        menu = "\n".join(self.EVIDENCE_MENU_LINES)
+        block = web_worker._find_model_quota_block(menu, "Neon")
+        self.assertIsNotNone(block)
+        self.assertEqual(block["label"], "Deeper analysis Limit resets Dec 27, 12:19 AM")
+        self.assertIsNone(web_worker._find_model_quota_block(menu, "Carbon"))
+
+        other_model_disabled = (
+            '- menuitemradio "Everyday help Limit resets Dec 27, 12:19 AM" (aria-disabled="true")\n'
+            '- menuitemradio "Deeper analysis Neon" [ref=e31]\n'
+            '- menuitemradio "Code & complex work Carbon" [ref=e32]'
+        )
+        self.assertIsNone(web_worker._find_model_quota_block(other_model_disabled, "Neon"))
+        self.assertEqual(web_worker._find_model_option(other_model_disabled, "Neon"), "@e31")
+
+        zh_menu = '- menuitemradio "更深入的分析 额度将于 12月27日 00:19 重置" (aria-disabled="true")'
+        zh_block = web_worker._find_model_quota_block(zh_menu, "Neon")
+        self.assertIsNotNone(zh_block)
+        self.assertEqual(zh_block["label"], "更深入的分析 额度将于 12月27日 00:19 重置")
+
+        now = datetime(2026, 12, 26, 23, 10, 0).timestamp()
+        zh_until, zh_reset = web_worker._model_quota_cooldown_until(zh_block["label"], now)
+        expected_reset = datetime(2026, 12, 27, 0, 19, 0).timestamp()
+        self.assertEqual(zh_reset, expected_reset)
+        self.assertEqual(
+            zh_until, expected_reset + web_worker.MODEL_COOLDOWN_RESET_MARGIN_SEC
+        )
+
+        carbon_clicks: list[str] = []
+        initial_snap = (
+            'button "取消选择 任务" [ref=e20]\n'
+            'button "Open mode selector, current mode is Neon" [ref=e30]\n'
+            'textbox "Enter a prompt for Gemini" [ref=e40]'
+        )
+        carbon_snap = (
+            'button "取消选择 任务" [ref=e20]\n'
+            'button "Open mode selector, current mode is Carbon" [ref=e30]\n'
+            'textbox "Enter a prompt for Gemini" [ref=e40]'
+        )
+
+        def carbon_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "click":
+                element = args[args.index("--element") + 1]
+                carbon_clicks.append(element)
+                if element == "@e30":
+                    return {
+                        "ok": True,
+                        "result": {"effects": {"page": {"lines": list(self.EVIDENCE_MENU_LINES)}}},
+                    }
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {"ok": True, "text": carbon_snap}
+            raise AssertionError(f"unexpected runner call: {args}")
+
+        out_snap = web_worker._ensure_model_selected(
+            carbon_runner,
+            "p_carbon",
+            "job_carbon",
+            initial_snap,
+            "carbon",
+            lambda _s: None,
+            account=4,
+            state_dir=self.state_dir,
+            now=now,
+        )
+        self.assertIn("current mode is Carbon", out_snap)
+        self.assertEqual(carbon_clicks, ["@e30", "@e32"])
+        self.assertFalse((self.state_dir / "model-cooldowns.json").exists())
+
+    def test_quota_block_detected_from_snapshot_fallback_when_effects_empty(self) -> None:
+        now = datetime(2026, 12, 26, 23, 10, 0).timestamp()
+        clicks: list[str] = []
+        menu_snap = "\n".join(self.EVIDENCE_MENU_LINES)
+        initial_snap = (
+            'button "取消选择 任务" [ref=e20]\n'
+            'button "Open mode selector, current mode is Carbon" [ref=e30]\n'
+            'textbox "Enter a prompt for Gemini" [ref=e40]'
+        )
+
+        def fallback_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "click":
+                clicks.append(args[args.index("--element") + 1])
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                return {"ok": True, "text": menu_snap}
+            raise AssertionError(f"unexpected runner call: {args}")
+
+        with self.assertRaisesRegex(RuntimeError, r"quota_exhausted.*aborting before send"):
+            web_worker._ensure_model_selected(
+                fallback_runner,
+                "p_fb",
+                "job_fb",
+                initial_snap,
+                "neon",
+                lambda _s: None,
+                account=3,
+                state_dir=self.state_dir,
+                now=now,
+            )
+        self.assertEqual(clicks, ["@e30"])
+        self.assertIn("3:neon", self._read_cooldowns())
+
+    def test_unparseable_reset_uses_default_ttl_and_past_reset_is_not_immediate(self) -> None:
+        now = datetime(2026, 12, 26, 23, 10, 0).timestamp()
+        menu_snap = '- menuitemradio "Deeper analysis Limit resets soon" (aria-disabled="true")'
+        initial_snap = (
+            'button "取消选择 任务" [ref=e20]\n'
+            'button "Open mode selector, current mode is Carbon" [ref=e30]\n'
+            'textbox "Enter a prompt for Gemini" [ref=e40]'
+        )
+
+        def runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "click":
+                return {
+                    "ok": True,
+                    "result": {"effects": {"page": {"lines": [menu_snap]}}},
+                }
+            raise AssertionError(f"unexpected runner call: {args}")
+
+        with self.assertRaises(RuntimeError) as ctx:
+            web_worker._ensure_model_selected(
+                runner,
+                "p_default",
+                "job_default",
+                initial_snap,
+                "neon",
+                lambda _s: None,
+                account=4,
+                state_dir=self.state_dir,
+                now=now,
+            )
+        self.assertIn("quota_exhausted", str(ctx.exception))
+        self.assertIn("30m cooldown", str(ctx.exception))
+        entry = self._read_cooldowns()["4:neon"]
+        self.assertIsNone(entry["reset_at"])
+        self.assertEqual(entry["until"], round(now + web_worker.DEFAULT_MODEL_COOLDOWN_SEC, 3))
+
+        stale_now = datetime(2026, 12, 27, 1, 0, 0).timestamp()
+        until, reset_epoch = web_worker._model_quota_cooldown_until(
+            "Deeper analysis Limit resets Dec 27, 12:19 AM", stale_now
+        )
+        self.assertEqual(reset_epoch, datetime(2026, 12, 27, 0, 19, 0).timestamp())
+        self.assertEqual(until, stale_now + web_worker.DEFAULT_MODEL_COOLDOWN_SEC)
+
+    def test_parse_quota_reset_hint_formats(self) -> None:
+        now = datetime(2026, 12, 26, 23, 10, 0).timestamp()
+        self.assertEqual(
+            web_worker._parse_quota_reset_epoch("Deeper analysis Limit resets Dec 27, 12:19 AM", now),
+            datetime(2026, 12, 27, 0, 19, 0).timestamp(),
+        )
+        self.assertEqual(
+            web_worker._parse_quota_reset_epoch(
+                "Deeper analysis Limit resets Jan 1, 12:05 AM",
+                datetime(2026, 12, 31, 23, 0, 0).timestamp(),
+            ),
+            datetime(2027, 1, 1, 0, 5, 0).timestamp(),
+        )
+        self.assertEqual(
+            web_worker._parse_quota_reset_epoch("更深入的分析 额度将于 12月27日 00:19 重置", now),
+            datetime(2026, 12, 27, 0, 19, 0).timestamp(),
+        )
+        self.assertEqual(
+            web_worker._parse_quota_reset_epoch("Deeper analysis Limit resets in 3 hours", now),
+            now + 3 * 3600,
+        )
+        self.assertIsNone(web_worker._parse_quota_reset_epoch("Deeper analysis Limit resets soon", now))
+
+    def test_select_account_skips_cooled_account_until_expiry_and_keeps_model_scope(self) -> None:
+        now = datetime(2026, 12, 26, 23, 10, 0).timestamp()
+        reset = datetime(2026, 12, 27, 0, 19, 0).timestamp()
+        until = reset + web_worker.MODEL_COOLDOWN_RESET_MARGIN_SEC
+        web_worker._record_model_quota_cooldown(
+            self.state_dir,
+            4,
+            "neon",
+            label="Deeper analysis Limit resets Dec 27, 12:19 AM",
+            now=now,
+        )
+        jobs_dir = self.state_dir / "jobs"
+        jobs_dir.mkdir(parents=True, exist_ok=True)
+        (jobs_dir / "busy2.json").write_text(
+            json.dumps(
+                {
+                    "job_id": "busy2",
+                    "status": "running",
+                    "account": 2,
+                    "output_dir": str(self.base / "out_busy2"),
+                    "created_at": now,
+                    "dispatched_at": now,
+                }
+            ),
+            encoding="utf-8",
+        )
+        real_count_active = web_worker.count_active_jobs_by_account
+
+        def fixed_count_active(state_dir: Path | str, **kwargs: Any) -> dict[int, int]:
+            kwargs.setdefault("now_fn", lambda: now)
+            return real_count_active(state_dir, **kwargs)
+
+        with patch.object(
+            web_worker, "count_active_jobs_by_account", side_effect=fixed_count_active
+        ):
+            self.assertEqual(web_worker.count_active_jobs_by_account(self.state_dir).get(2), 1)
+
+            self.assertEqual(web_worker.select_account(self.state_dir, [4, 2], now=now), 4)
+            self.assertEqual(
+                web_worker.select_account(self.state_dir, [4, 2], model="neon", now=now), 2
+            )
+            self.assertEqual(
+                web_worker.select_account(self.state_dir, [4, 2], model="carbon", now=now), 4
+            )
+            self.assertEqual(
+                web_worker.select_account(self.state_dir, [4, 2], model="neon", now=until - 1), 2
+            )
+            self.assertEqual(
+                web_worker.select_account(self.state_dir, [4, 2], model="neon", now=until + 1), 4
+            )
+        self.assertNotIn("4:neon", self._read_cooldowns())
+
+    def test_select_account_all_cooled_raises_with_earliest_recovery(self) -> None:
+        now = datetime(2026, 12, 26, 23, 10, 0).timestamp()
+        first_until = now + 300.0
+        second_until = now + 900.0
+        bridge_server.atomic_write_json(
+            self.state_dir / "model-cooldowns.json",
+            {
+                "version": 1,
+                "updated_at": now,
+                "cooldowns": {
+                    "1:neon": {"until": first_until, "reason": "quota_exhausted"},
+                    "2:neon": {"until": second_until, "reason": "quota_exhausted"},
+                },
+            },
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            web_worker.select_account(self.state_dir, [1, 2], model="neon", now=now)
+        message = str(ctx.exception)
+        self.assertIn("quota cooldown", message)
+        self.assertIn("earliest recovery", message)
+        self.assertIn(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(first_until)), message)
+        self.assertNotIn(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(second_until)), message)
+        self.assertEqual(
+            web_worker.select_account(self.state_dir, [1, 2], model="carbon", now=now), 1
+        )
+
+    def test_prepare_job_record_auto_skips_cooled_and_explicit_pin_keeps_account(self) -> None:
+        cfg = {
+            "state_dir": str(self.state_dir),
+            "accounts": [1, 2],
+            "secret_path": VALID_TEST_SECRET,
+            "default_model": "neon",
+            "default_backend": "bridge",
+            "browser_driver": "orca",
+            "local_host": "127.0.0.1",
+            "local_port": 18791,
+        }
+        now = time.time()
+        label = "Deeper analysis Limit resets in 2 hours"
+        web_worker._record_model_quota_cooldown(
+            self.state_dir, 1, "neon", label=label, now=now
+        )
+        auto_rec = web_worker.prepare_job_record(
+            {"job_id": "cool_auto", "mode": "content", "task": "t", "account": "auto"}, cfg
+        )
+        self.assertEqual(auto_rec["account"], 2)
+        pinned_rec = web_worker.prepare_job_record(
+            {"job_id": "cool_pin", "mode": "content", "task": "t", "account": 1}, cfg
+        )
+        self.assertEqual(pinned_rec["account"], 1)
+        carbon_rec = web_worker.prepare_job_record(
+            {
+                "job_id": "cool_carbon",
+                "mode": "content",
+                "model": "carbon",
+                "task": "t",
+                "account": "auto",
+            },
+            cfg,
+        )
+        self.assertEqual(carbon_rec["account"], 1)
+
+        web_worker._record_model_quota_cooldown(
+            self.state_dir, 2, "neon", label=label, now=now
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            web_worker.prepare_job_record(
+                {"job_id": "cool_all", "mode": "content", "task": "t", "account": "auto"}, cfg
+            )
+        self.assertIn("earliest recovery", str(ctx.exception))
+        pinned_all = web_worker.prepare_job_record(
+            {"job_id": "cool_pin_all", "mode": "content", "task": "t", "account": 1}, cfg
+        )
+        self.assertEqual(pinned_all["account"], 1)
+
+    def test_ensure_model_selected_success_clears_only_matching_cooldown(self) -> None:
+        now = datetime(2026, 12, 26, 23, 10, 0).timestamp()
+        web_worker._record_model_quota_cooldown(
+            self.state_dir, 1, "neon", label="Deeper analysis Limit resets in 2 hours", now=now
+        )
+        web_worker._record_model_quota_cooldown(
+            self.state_dir, 1, "carbon", label="Code & complex work Limit resets in 2 hours", now=now
+        )
+        live_snap = (
+            'button "取消选择 任务" [ref=e20]\n'
+            'button "打开模式选择器，当前模式为“Gemini Neon”" [ref=e30]\n'
+            'textbox "为 Gemini 输入提示" [ref=e40]'
+        )
+
+        def no_click_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            raise AssertionError(f"Should not call runner when Neon already selected: {args}")
+
+        out_snap = web_worker._ensure_model_selected(
+            no_click_runner,
+            "p_live",
+            "job_live",
+            live_snap,
+            "neon",
+            lambda _s: None,
+            account=1,
+            state_dir=self.state_dir,
+            now=now,
+        )
+        self.assertEqual(out_snap, live_snap)
+        self.assertEqual(set(self._read_cooldowns()), {"1:carbon"})
+
+        web_worker._record_model_quota_cooldown(
+            self.state_dir, 2, "neon", label="Deeper analysis Limit resets in 2 hours", now=now
+        )
+        click_state = {"snapshots": 0}
+        initial_snap = (
+            'button "取消选择 任务" [ref=e20]\n'
+            'button "Open mode selector, current mode is Carbon" [ref=e30]\n'
+            'textbox "Enter a prompt for Gemini" [ref=e40]'
+        )
+        neon_snap = (
+            'button "取消选择 任务" [ref=e20]\n'
+            'button "Open mode selector, current mode is Neon" [ref=e30]\n'
+            'textbox "Enter a prompt for Gemini" [ref=e40]'
+        )
+
+        def click_runner(args: list[str], **_kw: Any) -> dict[str, Any]:
+            if args[0] == "click":
+                element = args[args.index("--element") + 1]
+                if element == "@e30":
+                    return {
+                        "ok": True,
+                        "result": {
+                            "effects": {
+                                "page": {"lines": ['menuitemradio "Gemini 4 Neon" [ref=e31]']}
+                            }
+                        },
+                    }
+                self.assertEqual(element, "@e31")
+                return {"ok": True, "result": {}}
+            if args[0] == "snapshot":
+                click_state["snapshots"] += 1
+                return {"ok": True, "text": neon_snap}
+            raise AssertionError(f"unexpected runner call: {args}")
+
+        out_after_click = web_worker._ensure_model_selected(
+            click_runner,
+            "p_click",
+            "job_click",
+            initial_snap,
+            "neon",
+            lambda _s: None,
+            account=2,
+            state_dir=self.state_dir,
+            now=now,
+        )
+        self.assertEqual(out_after_click, neon_snap)
+        self.assertNotIn("2:neon", self._read_cooldowns())
+        self.assertIn("1:carbon", self._read_cooldowns())
+
+
+class NotificationTerminalCacheTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.base = Path(self._tmp.name)
+        self.state_dir = self.base / "state"
+        self.outbox = orca_notifications.notifications_dir_path(self.state_dir)
+        self.outbox.mkdir(parents=True, exist_ok=True)
+        self.cfg = {
+            "local_host": "127.0.0.1",
+            "local_port": 18791,
+            "remote_ssh_host": "",
+            "remote_port": 18791,
+            "secret_path": VALID_TEST_SECRET,
+            "public_url": f"https://example.invalid{VALID_TEST_SECRET}",
+            "state_dir": str(self.state_dir),
+            "accounts": [{"index": 1, "label": "u/1"}],
+        }
+
+    def tearDown(self) -> None:
+        outbox_key = orca_notifications._cache_path_key(self.outbox)
+        with orca_notifications._TERMINAL_CACHE_LOCK:
+            orca_notifications._TERMINAL_EVENT_CACHE.pop(outbox_key, None)
+        self._tmp.cleanup()
+
+    def _write_event(self, event_key: str, **overrides: Any) -> Path:
+        data = orca_notifications.create_event_data(
+            event_key,
+            kind="single",
+            target={"session_id": "sess_cache", "orca_cli": "/mock/orca"},
+            sender_tag=event_key,
+            subject="s",
+            body="b",
+            payload={"kind": "single"},
+            status="done",
+            attempt=1,
+            job_id=event_key.replace(":", "_"),
+            created_at=100.0,
+        )
+        data.update(overrides)
+        path = orca_notifications.event_file_path(self.state_dir, event_key)
+        orca_notifications._atomic_write_json(path, data)
+        return path
+
+    def test_terminal_events_cached_without_rereading_and_non_terminal_always_checked(self) -> None:
+        sent_path = self._write_event("single:cache_sent:1:done", sent_at=101.0, state="sent")
+        undeliv_path = self._write_event(
+            "single:cache_undeliv:1:done",
+            undeliverable=True,
+            state="undeliverable",
+            last_error="closed",
+        )
+        sup_path = self._write_event(
+            "single:cache_sup:1:timeout",
+            superseded=True,
+            superseded_by="single:cache_sup:1:done",
+            state="superseded",
+        )
+        unk_path = self._write_event(
+            "single:cache_unk:1:done",
+            delivery_unknown=True,
+            request_id="17b370b2-b821-4de1-9fe2-4d22d0639841",
+            state="delivery_unknown",
+        )
+        corrupt_path = self._write_event(
+            "single:cache_corrupt:1:done",
+            attempts="not-a-number",
+        )
+        retry_path = self._write_event(
+            "single:cache_retry:1:done",
+            retry_count=1,
+            next_attempt_at=500.0,
+        )
+        lease_path = self._write_event(
+            "single:cache_lease:1:done",
+            lease_owner="other:1:abcd1234",
+            lease_expires_at=600.0,
+        )
+        pending_path = self._write_event(
+            "single:cache_pending:1:done",
+            next_attempt_at=0.0,
+        )
+
+        orig_read_text = Path.read_text
+        orig_json_loads = json.loads
+        orig_deliver = orca_notifications._deliver_with_lock
+        outbox_key = orca_notifications._cache_path_key(self.outbox)
+        read_keys: list[str] = []
+        json_loads_calls = 0
+        delivered_keys: list[str] = []
+        sent_cmds: list[list[str]] = []
+
+        def tracked_read_text(path_obj: Path, *args: Any, **kwargs: Any) -> str:
+            key = orca_notifications._cache_path_key(path_obj)
+            if key.startswith(outbox_key + os.sep):
+                read_keys.append(key)
+            return orig_read_text(path_obj, *args, **kwargs)
+
+        def tracked_json_loads(s: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal json_loads_calls
+            json_loads_calls += 1
+            return orig_json_loads(s, *args, **kwargs)
+
+        def tracked_deliver(state_dir: Any, event_key: str, *args: Any, **kwargs: Any) -> Any:
+            delivered_keys.append(event_key)
+            return orig_deliver(state_dir, event_key, *args, **kwargs)
+
+        def fake_runner(cmd: list[str], **_kw: Any) -> dict[str, Any]:
+            sent_cmds.append(list(cmd))
+            return {"ok": True, "message_id": "msg_cache_1"}
+
+        with (
+            patch.object(Path, "read_text", tracked_read_text),
+            patch.object(orca_notifications.json, "loads", side_effect=tracked_json_loads),
+            patch.object(orca_notifications, "_deliver_with_lock", side_effect=tracked_deliver),
+        ):
+            first = service_keeper.flush_pending_orca_notifications(
+                self.state_dir, cfg=self.cfg, runner=fake_runner, now_fn=lambda: 200.0
+            )
+            self.assertEqual(first["scanned"], 8)
+            self.assertEqual(first["sent"], 1)
+            self.assertEqual(first["failed"], 0)
+            self.assertEqual(first["skipped"], 4)
+            self.assertEqual(first["corrupt"], 1)
+            self.assertEqual(first["delivery_unknown"], 1)
+            self.assertEqual(first["superseded"], 1)
+            self.assertEqual(len(sent_cmds), 1)
+            first_by_reason = {r["reason"]: r for r in first["results"]}
+            self.assertEqual(first_by_reason["superseded"]["superseded_by"], "single:cache_sup:1:done")
+            self.assertEqual(
+                first_by_reason["delivery_unknown"]["request_id"],
+                "17b370b2-b821-4de1-9fe2-4d22d0639841",
+            )
+
+            # Mutating returned results must not corrupt cached entries.
+            first_by_reason["superseded"]["superseded_by"] = "mutated"
+            first_by_reason["delivery_unknown"]["request_id"] = "mutated"
+
+            # Second scan caches the newly-sent pending event once and skips all 4 prior terminals.
+            read_keys.clear()
+            delivered_keys.clear()
+            json_loads_calls = 0
+            second = service_keeper.flush_pending_orca_notifications(
+                self.state_dir, cfg=self.cfg, runner=fake_runner, now_fn=lambda: 200.0
+            )
+            self.assertEqual(second["scanned"], 8)
+            self.assertEqual(second["sent"], 0)
+            self.assertEqual(second["failed"], 0)
+            self.assertEqual(second["skipped"], 5)
+            self.assertEqual(second["corrupt"], 1)
+            self.assertEqual(second["delivery_unknown"], 1)
+            self.assertEqual(second["superseded"], 1)
+            second_by_reason = {r["reason"]: r for r in second["results"]}
+            self.assertEqual(
+                second_by_reason["superseded"]["superseded_by"], "single:cache_sup:1:done"
+            )
+            self.assertEqual(
+                second_by_reason["delivery_unknown"]["request_id"],
+                "17b370b2-b821-4de1-9fe2-4d22d0639841",
+            )
+            for term_path in (sent_path, undeliv_path, sup_path, unk_path):
+                self.assertNotIn(orca_notifications._cache_path_key(term_path), read_keys)
+            for term_key in ("single:cache_sup:1:timeout", "single:cache_unk:1:done"):
+                self.assertNotIn(term_key, delivered_keys)
+            self.assertIn(orca_notifications._cache_path_key(pending_path), read_keys)
+            for live_path in (corrupt_path, retry_path, lease_path):
+                self.assertIn(orca_notifications._cache_path_key(live_path), read_keys)
+
+            # Third scan skips all 5 terminal files (including newly sent pending_path).
+            read_keys.clear()
+            delivered_keys.clear()
+            json_loads_calls = 0
+            third = service_keeper.flush_pending_orca_notifications(
+                self.state_dir, cfg=self.cfg, runner=fake_runner, now_fn=lambda: 200.0
+            )
+            self.assertEqual(third["scanned"], 8)
+            self.assertEqual(third["skipped"], 5)
+            self.assertEqual(third["corrupt"], 1)
+            self.assertEqual(third["delivery_unknown"], 1)
+            self.assertEqual(third["superseded"], 1)
+            for term_path in (sent_path, undeliv_path, sup_path, unk_path, pending_path):
+                self.assertNotIn(orca_notifications._cache_path_key(term_path), read_keys)
+            # Only the 3 non-terminal files (corrupt, retry_scheduled, lease_active) are read & parsed.
+            self.assertEqual(len(set(read_keys)), 3)
+            self.assertEqual(
+                set(delivered_keys),
+                {
+                    "single:cache_corrupt:1:done",
+                    "single:cache_retry:1:done",
+                    "single:cache_lease:1:done",
+                },
+            )
+            # Pre-check + _load_event for each of the 3 non-terminal files = 6 json.loads calls.
+            self.assertEqual(json_loads_calls, 6)
+
+            # Advancing now past retry_scheduled backoff delivers retry_path (never cached).
+            fourth = service_keeper.flush_pending_orca_notifications(
+                self.state_dir, cfg=self.cfg, runner=fake_runner, now_fn=lambda: 501.0
+            )
+            self.assertEqual(fourth["sent"], 1)
+            self.assertEqual(len(sent_cmds), 2)
+
+    def test_terminal_cache_invalidates_on_modify_replace_and_delete(self) -> None:
+        sent_path = self._write_event("single:inv_sent:1:done", sent_at=101.0, state="sent")
+        sup_path = self._write_event(
+            "single:inv_sup:1:timeout",
+            superseded=True,
+            superseded_by="single:inv_sup:1:old",
+            state="superseded",
+        )
+        unk_path = self._write_event(
+            "single:inv_unk:1:done",
+            delivery_unknown=True,
+            request_id="11111111-2222-3333-4444-555555555555",
+            state="delivery_unknown",
+        )
+        outbox_key = orca_notifications._cache_path_key(self.outbox)
+        cmds: list[list[str]] = []
+
+        def fake_runner(cmd: list[str], **_kw: Any) -> dict[str, Any]:
+            cmds.append(list(cmd))
+            return {"ok": True, "message_id": "msg_inv"}
+
+        res1 = orca_notifications.flush_pending_orca_notifications(
+            self.state_dir, runner=fake_runner, now_fn=lambda: 200.0
+        )
+        self.assertEqual(res1["scanned"], 3)
+        self.assertEqual(res1["skipped"], 1)
+        self.assertEqual(res1["superseded"], 1)
+        self.assertEqual(res1["delivery_unknown"], 1)
+        with orca_notifications._TERMINAL_CACHE_LOCK:
+            self.assertEqual(len(orca_notifications._TERMINAL_EVENT_CACHE[outbox_key]), 3)
+
+        # Same-size mtime bump forces re-read even when byte length is unchanged.
+        orig_read_text = Path.read_text
+        read_keys: list[str] = []
+
+        def tracked_read_text(path_obj: Path, *args: Any, **kwargs: Any) -> str:
+            key = orca_notifications._cache_path_key(path_obj)
+            if key.startswith(outbox_key + os.sep):
+                read_keys.append(key)
+            return orig_read_text(path_obj, *args, **kwargs)
+
+        st = sent_path.stat()
+        os.utime(sent_path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+        with patch.object(Path, "read_text", tracked_read_text):
+            orca_notifications.flush_pending_orca_notifications(
+                self.state_dir, runner=fake_runner, now_fn=lambda: 200.0
+            )
+        self.assertIn(orca_notifications._cache_path_key(sent_path), read_keys)
+        self.assertNotIn(orca_notifications._cache_path_key(sup_path), read_keys)
+        self.assertNotIn(orca_notifications._cache_path_key(unk_path), read_keys)
+
+        # Replacing superseded & delivery_unknown updates cached payloads immediately.
+        self._write_event(
+            "single:inv_sup:1:timeout",
+            superseded=True,
+            superseded_by="single:inv_sup:1:new_replacement",
+            state="superseded",
+        )
+        self._write_event(
+            "single:inv_unk:1:done",
+            delivery_unknown=False,
+            state="pending",
+            next_attempt_at=0.0,
+        )
+        res2 = orca_notifications.flush_pending_orca_notifications(
+            self.state_dir, runner=fake_runner, now_fn=lambda: 200.0
+        )
+        self.assertEqual(res2["sent"], 1)
+        self.assertEqual(res2["delivery_unknown"], 0)
+        self.assertEqual(res2["superseded"], 1)
+        sup_res = next(r for r in res2["results"] if r.get("reason") == "superseded")
+        self.assertEqual(sup_res["superseded_by"], "single:inv_sup:1:new_replacement")
+        self.assertEqual(len(cmds), 1)
+
+        # Deleting individual files drops counts and evicts cache entries.
+        sent_path.unlink()
+        sup_path.unlink()
+        res3 = orca_notifications.flush_pending_orca_notifications(
+            self.state_dir, runner=fake_runner, now_fn=lambda: 200.0
+        )
+        self.assertEqual(res3["scanned"], 1)
+        self.assertEqual(res3["skipped"], 1)
+        self.assertEqual(res3["superseded"], 0)
+        self.assertEqual(res3["delivery_unknown"], 0)
+        with orca_notifications._TERMINAL_CACHE_LOCK:
+            cached = orca_notifications._TERMINAL_EVENT_CACHE.get(outbox_key, {})
+            self.assertNotIn(orca_notifications._cache_path_key(sent_path), cached)
+            self.assertNotIn(orca_notifications._cache_path_key(sup_path), cached)
+
+        # Removing the outbox directory evicts the directory cache entirely.
+        shutil.rmtree(self.outbox)
+        res4 = orca_notifications.flush_pending_orca_notifications(
+            self.state_dir, runner=fake_runner, now_fn=lambda: 200.0
+        )
+        self.assertEqual(res4["scanned"], 0)
+        with orca_notifications._TERMINAL_CACHE_LOCK:
+            self.assertNotIn(outbox_key, orca_notifications._TERMINAL_EVENT_CACHE)
 
 
 if __name__ == "__main__":

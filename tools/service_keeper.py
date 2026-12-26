@@ -47,6 +47,7 @@ DEFAULT_RESCUE_MAX_JOBS = 2
 DEFAULT_RESCUE_LOCK_TIMEOUT_SEC = 2.0
 DEFAULT_RESCUE_RENDER_TIMEOUT_SEC = 8.0
 DEFAULT_NOTIFICATION_FLUSH_INTERVAL_SEC = 5.0
+DEFAULT_ORPHAN_TAB_SWEEP_INTERVAL_SEC = 60.0
 DEFAULT_STALE_REAP_SEC = 3600.0
 DEFAULT_DEADLINE_REAP_GRACE_SEC = web_worker.DEFAULT_DEADLINE_REAP_GRACE_SEC
 DEFAULT_BROWSER_PROBE_TIMEOUT_SEC = cdp_driver.DEFAULT_CDP_PROBE_TIMEOUT_SEC
@@ -1004,6 +1005,7 @@ def build_keeper_status(
     browser_driver: str | None = None,
     browsers_status: dict[str, Any] | None = None,
     notification_status: dict[str, Any] | None = None,
+    orphan_tabs_status: dict[str, Any] | None = None,
     now_fn: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
     now = now_fn()
@@ -1031,6 +1033,8 @@ def build_keeper_status(
         payload["rescue"] = dict(rescue_status)
     if notification_status is not None:
         payload["notifications"] = dict(notification_status)
+    if orphan_tabs_status is not None:
+        payload["orphan_tabs"] = dict(orphan_tabs_status)
     return payload
 
 
@@ -1109,6 +1113,8 @@ def run_keeper(
     healthz_fn: Callable[[str, int], bool] = probe_local_healthz,
     probe_cdp_fn: Callable[[int], dict[str, Any]] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    orphan_tab_sweep_interval_sec: float = DEFAULT_ORPHAN_TAB_SWEEP_INTERVAL_SEC,
+    orphan_tab_sweep_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> int:
     # Validate secret_path up front so misconfigured instances fail closed immediately.
     secret_path = bridge_server.validate_secret_path(cfg.get("secret_path", ""))
@@ -1174,6 +1180,18 @@ def run_keeper(
         "last_error": None,
     }
     last_notification_flush = 0.0
+    orphan_tabs_state: dict[str, Any] = {
+        "enabled": bool(browser_driver == "cdp" and float(orphan_tab_sweep_interval_sec) > 0),
+        "interval_sec": float(orphan_tab_sweep_interval_sec),
+        "scans": 0,
+        "closed": 0,
+        "failed": 0,
+        "kept_safeguard": 0,
+        "skipped_lock_busy": 0,
+        "skipped_login_active": 0,
+        "last_scan_at": None,
+        "last_error": None,
+    }
 
     def _rescue_patrol_loop() -> None:
         eff_rescue = rescue_fn or web_worker.rescue_jobs
@@ -1271,6 +1289,7 @@ def run_keeper(
         signal.signal(signal.SIGBREAK, _handle_stop)
 
     started_at = time.time()
+    last_orphan_tab_sweep = started_at
     last_status_write = 0.0
     loops = 0
     exit_code = 0
@@ -1300,14 +1319,16 @@ def run_keeper(
                     if isinstance(flush_res, dict):
                         notification_state["sent"] += int(flush_res.get("sent", 0) or 0)
                         notification_state["failed"] += int(flush_res.get("failed", 0) or 0)
-                        notification_state["skipped"] += int(flush_res.get("skipped", 0) or 0)
+                        notification_state["recovered_enqueues"] += int(
+                            flush_res.get("recovered_enqueues", 0) or 0
+                        )
                         for _key in (
-                            "recovered_enqueues",
+                            "skipped",
                             "corrupt",
                             "delivery_unknown",
                             "superseded",
                         ):
-                            notification_state[_key] += int(
+                            notification_state[_key] = int(
                                 flush_res.get(_key, 0) or 0
                             )
                 except Exception as exc:
@@ -1315,11 +1336,44 @@ def run_keeper(
                         str(exc), secret_path=secret_path
                     )[:300]
                 last_notification_flush = now
+            sweep_interval = float(orphan_tab_sweep_interval_sec)
+            if (
+                browser_driver == "cdp"
+                and sweep_interval > 0
+                and (now - last_orphan_tab_sweep) >= sweep_interval
+            ):
+                try:
+                    eff_sweep = orphan_tab_sweep_fn or web_worker.sweep_orphan_gemini_tabs
+                    sweep_res = web_worker._call_with_supported_kwargs(eff_sweep, cfg)
+                    orphan_tabs_state["scans"] += 1
+                    orphan_tabs_state["last_scan_at"] = round(time.time(), 3)
+                    orphan_tabs_state["last_error"] = None
+                    if isinstance(sweep_res, dict):
+                        orphan_tabs_state["closed"] += int(sweep_res.get("closed", 0) or 0)
+                        orphan_tabs_state["failed"] += int(sweep_res.get("failed", 0) or 0)
+                        orphan_tabs_state["kept_safeguard"] += int(
+                            sweep_res.get("kept_safeguard", 0) or 0
+                        )
+                        orphan_tabs_state["skipped_lock_busy"] += int(
+                            sweep_res.get("skipped_lock_busy", 0) or 0
+                        )
+                        orphan_tabs_state["skipped_login_active"] += int(
+                            sweep_res.get("skipped_login_active", 0) or 0
+                        )
+                        sweep_errors = sweep_res.get("errors")
+                        if sweep_errors:
+                            orphan_tabs_state["last_error"] = cdp_driver.redact_urls_in_text(
+                                "; ".join(str(item) for item in sweep_errors)
+                            )[:300]
+                except Exception as exc:
+                    orphan_tabs_state["last_error"] = cdp_driver.redact_urls_in_text(str(exc))[:300]
+                last_orphan_tab_sweep = now
             if (now - last_status_write) >= max(0.5, float(status_interval_sec)):
                 healthy = healthz_fn(cfg["local_host"], int(cfg["local_port"]))
                 with rescue_lock:
                     rescue_snap = dict(rescue_state)
                 notification_snap = dict(notification_state)
+                orphan_tabs_snap = dict(orphan_tabs_state)
                 browsers_snap = (
                     {
                         str(bp.account): bp.status_dict(refresh_probe=True)
@@ -1338,6 +1392,7 @@ def run_keeper(
                     state="running",
                     rescue_status=rescue_snap,
                     notification_status=notification_snap,
+                    orphan_tabs_status=orphan_tabs_snap,
                     browser_driver=browser_driver if browser_driver == "cdp" else None,
                     browsers_status=browsers_snap,
                 )
@@ -1370,6 +1425,7 @@ def run_keeper(
         with rescue_lock:
             rescue_snap = dict(rescue_state)
         notification_snap = dict(notification_state)
+        orphan_tabs_snap = dict(orphan_tabs_state)
         final_browsers_snap = (
             {
                 str(bp.account): bp.status_dict(refresh_probe=False)
@@ -1388,6 +1444,7 @@ def run_keeper(
             state="stopped" if all_stopped else "stop_failed",
             rescue_status=rescue_snap,
             notification_status=notification_snap,
+            orphan_tabs_status=orphan_tabs_snap,
             browser_driver=browser_driver if browser_driver == "cdp" else None,
             browsers_status=final_browsers_snap,
         )
@@ -1460,6 +1517,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_POLL_INTERVAL_SEC,
         help="Seconds between child health checks.",
     )
+    parser.add_argument(
+        "--orphan-tab-sweep-interval",
+        type=float,
+        default=DEFAULT_ORPHAN_TAB_SWEEP_INTERVAL_SEC,
+        help="Seconds between ownerless Gemini tab sweeps in cdp mode (0 disables; default: 60).",
+    )
     return parser
 
 
@@ -1477,6 +1540,7 @@ def main(argv: list[str] | None = None) -> int:
         rescue_lock_timeout_sec=args.rescue_lock_timeout,
         status_interval_sec=args.status_interval,
         poll_interval_sec=args.poll_interval,
+        orphan_tab_sweep_interval_sec=args.orphan_tab_sweep_interval,
     )
 
 
