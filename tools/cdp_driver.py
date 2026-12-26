@@ -34,6 +34,7 @@ import ctypes
 from ctypes import wintypes
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -49,7 +50,8 @@ import sys
 import threading
 import time
 from typing import Any, Callable, Iterable, Iterator
-from urllib.parse import parse_qsl, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, urlparse, urlunparse
+import urllib.error
 import urllib.request
 
 _HERE = Path(__file__).resolve().parent
@@ -63,10 +65,15 @@ DEFAULT_BROWSER_DRIVER = "orca"
 DEFAULT_CDP_HOST = "127.0.0.1"
 DEFAULT_CDP_PORT_BASE = 19220
 DEFAULT_CDP_WINDOW_SIZE = "1280,900"
+MIN_USABLE_CDP_WINDOW_WIDTH = 400
+MIN_USABLE_CDP_WINDOW_HEIGHT = 300
+OFFSCREEN_WINDOW_COORD_THRESHOLD = -16000
 DEFAULT_CDP_RPC_TIMEOUT_SEC = 45.0
 DEFAULT_CDP_STARTUP_TIMEOUT_SEC = 20.0
 DEFAULT_CDP_PROBE_TIMEOUT_SEC = 6.0
 DEFAULT_CDP_WS_VERIFY_TIMEOUT_SEC = 6.0
+DEFAULT_CDP_WS_CONNECT_TIMEOUT_SEC = 20.0
+DEFAULT_CDP_WS_CLOSE_TIMEOUT_SEC = 5.0
 MAX_WS_HEADER_BYTES = 64 * 1024
 MAX_WS_FRAME_BYTES = 64 * 1024 * 1024
 
@@ -313,14 +320,102 @@ def _sanitize_error_obj(error: Any, *, extra_urls: Iterable[str] = ()) -> Any:
     return error
 
 
+_CDP_SESSION_NOT_FOUND_RE = re.compile(
+    r"session\s+with\s+given\s+id\s+not\s+found",
+    re.IGNORECASE,
+)
+_CDP_TARGET_NOT_FOUND_RE = re.compile(
+    r"(?:no\s+target\s+with\s+given\s+id|target\s+with\s+given\s+id\s+not\s+found"
+    r"|target\s+(?:has\s+been\s+)?closed|inspected\s+target\s+navigated\s+or\s+closed)",
+    re.IGNORECASE,
+)
+
+
 class CDPError(RuntimeError):
     """Raised when Chrome DevTools Protocol returns an RPC error response."""
 
-    def __init__(self, method: str, error: Any, *, extra_urls: Iterable[str] = ()) -> None:
+    def __init__(
+        self,
+        method: str,
+        error: Any,
+        *,
+        extra_urls: Iterable[str] = (),
+        retryable_session_error: bool = False,
+    ) -> None:
         self.method = method
         self.error = _sanitize_error_obj(error, extra_urls=extra_urls)
+        self.retryable_session_error = bool(retryable_session_error)
         msg = redact_urls_in_text(f"CDP {method} failed: {self.error}", extra_urls=extra_urls)
         super().__init__(msg)
+
+
+def is_cdp_session_not_found_error(exc: BaseException) -> bool:
+    """Return True iff `exc` represents CDP -32001 ('Session with given id not found')."""
+    if isinstance(exc, CDPError):
+        err = exc.error
+        if isinstance(err, dict):
+            if err.get("code") == -32001:
+                return True
+            if _CDP_SESSION_NOT_FOUND_RE.search(str(err.get("message") or "")):
+                return True
+    return bool(_CDP_SESSION_NOT_FOUND_RE.search(str(exc)))
+
+
+def is_cdp_target_not_found_error(exc: BaseException) -> bool:
+    """Return True iff `exc` indicates a CDP target/tab disappeared or closed."""
+    if isinstance(exc, CDPError):
+        err = exc.error
+        msg = str(err.get("message") or "") if isinstance(err, dict) else str(err or "")
+        if _CDP_TARGET_NOT_FOUND_RE.search(msg):
+            return True
+    return bool(_CDP_TARGET_NOT_FOUND_RE.search(str(exc)))
+
+
+def is_retryable_cdp_session_error(exc: BaseException) -> bool:
+    """Return True iff `exc` is a transient CDP -32001 / target-gone session error safe to retry pre-send."""
+    if bool(getattr(exc, "retryable_session_error", False)):
+        return True
+    if is_cdp_session_not_found_error(exc):
+        return True
+    if (
+        isinstance(exc, CDPError)
+        and exc.method == "Target.attachToTarget"
+        and is_cdp_target_not_found_error(exc)
+    ):
+        return True
+    return False
+
+
+_CDP_WS_TRANSIENT_TIMEOUT_RE = re.compile(
+    r"websocket handshake timed out|websocket connect timed out"
+    r"|timed out reading websocket frame|timed out sending websocket frame",
+    re.IGNORECASE,
+)
+_CDP_WS_TRANSIENT_CONN_RE = re.compile(
+    r"websocket connect failed|eof during websocket handshake|unexpected eof on websocket"
+    r"|websocket is closed|websocket closed by remote peer",
+    re.IGNORECASE,
+)
+
+
+def is_retryable_cdp_transport_error(exc: BaseException) -> bool:
+    """Return True iff `exc` is a transient CDP WebSocket transport failure safe to retry pre-send."""
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+        return True
+    msg = str(exc or "")
+    if isinstance(exc, TimeoutError) and _CDP_WS_TRANSIENT_TIMEOUT_RE.search(msg):
+        return True
+    if isinstance(exc, ConnectionError) and _CDP_WS_TRANSIENT_CONN_RE.search(msg):
+        return True
+    return False
+
+
+def _cdp_log_warning(message: str) -> None:
+    try:
+        sys.stderr.write(f"[cdp] WARNING: {redact_urls_in_text(message)}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -1736,6 +1831,69 @@ def cdp_http_json(
     # Raise outside except-block so __context__ and __cause__ never retain raw credentials/tokens.
     assert err_type is not None and err_msg is not None
     raise err_type(err_msg)
+
+
+def cdp_endpoint_http_base(endpoint_url: str) -> str | None:
+    """Return the loopback HTTP base URL for a CDP HTTP or WS endpoint."""
+    parsed = urlparse(str(endpoint_url or "").strip())
+    scheme = parsed.scheme.lower()
+    if not parsed.netloc:
+        return None
+    if scheme in ("http", "https"):
+        return f"{scheme}://{parsed.netloc}"
+    if scheme == "ws":
+        return f"http://{parsed.netloc}"
+    if scheme == "wss":
+        return f"https://{parsed.netloc}"
+    return None
+
+
+def cdp_http_list_targets(
+    base_url: str,
+    *,
+    timeout: float = 5.0,
+    opener: urllib.request.OpenerDirector | None = None,
+) -> list[dict[str, Any]]:
+    base = cdp_endpoint_http_base(base_url)
+    if not base:
+        raise ValueError(f"Unsupported CDP HTTP endpoint URL: {sanitize_cdp_url(base_url)!r}")
+    data = cdp_http_json(base, "/json/list", timeout=timeout, opener=opener)
+    if not isinstance(data, list):
+        raise ValueError("CDP /json/list returned a non-list payload")
+    return [item for item in data if isinstance(item, dict)]
+
+
+def cdp_http_close_target(
+    base_url: str,
+    target_id: str,
+    *,
+    timeout: float = 5.0,
+    opener: urllib.request.OpenerDirector | None = None,
+) -> bool:
+    """Close one CDP page target via Chrome's HTTP /json/close/<id> fallback."""
+    base = cdp_endpoint_http_base(base_url)
+    tid = str(target_id or "").strip()
+    if not base or not tid:
+        return False
+    url = base.rstrip("/") + "/json/close/" + quote(tid, safe="")
+    req = urllib.request.Request(url, method="GET")
+    eff_opener = opener or _NO_PROXY_OPENER
+    try:
+        with eff_opener.open(req, timeout=max(0.5, float(timeout))) as resp:
+            status = int(getattr(resp, "status", 200) or 200)
+            try:
+                resp.read()
+            except Exception:
+                pass
+        return 200 <= status < 300
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.read()
+        except Exception:
+            pass
+        return int(getattr(exc, "code", 0) or 0) == 404
+    except Exception:
+        return False
 
 
 def _xor_mask(data: bytes, mask: bytes) -> bytes:
@@ -3339,6 +3497,130 @@ def _flag_values(args: list[str], flag: str) -> list[str]:
     return out
 
 
+def _parse_window_size(window_size: str | None) -> tuple[int, int]:
+    """Parse `'width,height'` string into clamped usable pixel dimensions."""
+    default_w, default_h = 1280, 900
+    raw = str(window_size or DEFAULT_CDP_WINDOW_SIZE).strip()
+    parts = [p.strip() for p in re.split(r"[,xX]", raw) if p.strip()]
+    if len(parts) >= 2:
+        try:
+            w = int(parts[0])
+            h = int(parts[1])
+            if w > 0 and h > 0:
+                return (
+                    max(MIN_USABLE_CDP_WINDOW_WIDTH, w),
+                    max(MIN_USABLE_CDP_WINDOW_HEIGHT, h),
+                )
+        except ValueError:
+            pass
+    return default_w, default_h
+
+
+_CLICK_PREPARE_JS = (
+    "async function(expectedSelector) {"
+    "  if (!this || !this.isConnected) return {ok: false, reason: 'disconnected'};"
+    "  if (this.disabled === true || (this.getAttribute && this.getAttribute('aria-disabled') === 'true')) {"
+    "    return {ok: false, reason: 'disabled'};"
+    "  }"
+    "  if (expectedSelector) {"
+    "    if (!this.matches || !this.matches(expectedSelector)) {"
+    "      return {ok: false, reason: 'selector_mismatch'};"
+    "    }"
+    "    const all = document.querySelectorAll(expectedSelector);"
+    "    if (!all || all.length !== 1 || all[0] !== this) {"
+    "      return {ok: false, reason: 'selector_not_unique', matchCount: all ? all.length : 0};"
+    "    }"
+    "  }"
+    "  const waitFrame = () => new Promise(resolve => {"
+    "    let done = false;"
+    "    const fin = () => { if (!done) { done = true; resolve(); } };"
+    "    try {"
+    "      if (typeof requestAnimationFrame === 'function') {"
+    "        requestAnimationFrame(() => {"
+    "          try { requestAnimationFrame(fin); } catch (_) { fin(); }"
+    "        });"
+    "      }"
+    "    } catch (_) {}"
+    "    setTimeout(fin, 120);"
+    "  });"
+    "  if (typeof this.scrollIntoView === 'function') {"
+    "    this.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});"
+    "    await waitFrame();"
+    "  }"
+    "  if (!this.isConnected) return {ok: false, reason: 'disconnected'};"
+    "  const cs = window.getComputedStyle ? window.getComputedStyle(this) : null;"
+    "  if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0)) {"
+    "    return {ok: false, reason: 'hidden_style'};"
+    "  }"
+    "  const r = this.getBoundingClientRect ? this.getBoundingClientRect() : null;"
+    "  if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {"
+    "    return {ok: false, reason: 'zero_rect', width: r ? r.width : 0, height: r ? r.height : 0};"
+    "  }"
+    "  const cx = r.left + r.width / 2;"
+    "  const cy = r.top + r.height / 2;"
+    "  const vw = typeof window.innerWidth === 'number' && Number.isFinite(window.innerWidth) ? window.innerWidth : Number((document.documentElement && document.documentElement.clientWidth) || 0);"
+    "  const vh = typeof window.innerHeight === 'number' && Number.isFinite(window.innerHeight) ? window.innerHeight : Number((document.documentElement && document.documentElement.clientHeight) || 0);"
+    "  if ("
+    "    !Number.isFinite(vw) || !Number.isFinite(vh) || vw <= 0 || vh <= 0 ||"
+    "    !Number.isFinite(cx) || !Number.isFinite(cy) || cx < 0 || cx >= vw || cy < 0 || cy >= vh"
+    "  ) {"
+    "    return {"
+    "      ok: false, reason: 'off_viewport',"
+    "      x: cx, y: cy, width: r.width, height: r.height,"
+    "      viewportWidth: vw, viewportHeight: vh"
+    "    };"
+    "  }"
+    "  if (typeof document.elementFromPoint === 'function') {"
+    "    const isTargetHit = (hit) => {"
+    "      if (!hit) return false;"
+    "      if (hit === this) return true;"
+    "      try { if (this.contains(hit) || hit.contains(this)) return true; } catch (_) {}"
+    "      let cur = this;"
+    "      let depth = 0;"
+    "      while (cur && depth < 16) {"
+    "        depth += 1;"
+    "        const root = cur.getRootNode ? cur.getRootNode() : null;"
+    "        if (!root || !root.host) break;"
+    "        cur = root.host;"
+    "        if (cur === hit) return true;"
+    "      }"
+    "      return false;"
+    "    };"
+    "    let hit = document.elementFromPoint(cx, cy);"
+    "    let matched = false;"
+    "    let guard = 0;"
+    "    while (hit && guard < 16) {"
+    "      guard += 1;"
+    "      if (isTargetHit(hit)) { matched = true; break; }"
+    "      const sr = hit.shadowRoot;"
+    "      if (sr && typeof sr.elementFromPoint === 'function') {"
+    "        const next = sr.elementFromPoint(cx, cy);"
+    "        if (next && next !== hit) { hit = next; continue; }"
+    "      }"
+    "      break;"
+    "    }"
+    "    if (!matched) {"
+    "      return {"
+    "        ok: false, reason: 'occluded_by_other_element',"
+    "        x: cx, y: cy, width: r.width, height: r.height,"
+    "        viewportWidth: vw, viewportHeight: vh"
+    "      };"
+    "    }"
+    "  }"
+    "  return {ok: true, x: cx, y: cy, width: r.width, height: r.height, viewportWidth: vw, viewportHeight: vh};"
+    "}"
+)
+
+
+def _format_off_viewport_detail(rect: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if "x" in rect or "y" in rect:
+        parts.append(f"x={rect.get('x')}, y={rect.get('y')}")
+    if "viewportWidth" in rect or "viewportHeight" in rect:
+        parts.append(f"viewport={rect.get('viewportWidth')}x{rect.get('viewportHeight')}")
+    return f"off_viewport ({', '.join(parts)})" if parts else "off_viewport"
+
+
 class _PageSession:
     def __init__(self, target_id: str, session_id: str) -> None:
         self.target_id = target_id
@@ -3360,6 +3642,7 @@ class CDPRunner:
         sleep_fn: Callable[[float], None] = time.sleep,
         bring_to_front_on_create: bool = True,
         allow_during_login: bool = False,
+        http_opener: urllib.request.OpenerDirector | None = None,
     ) -> None:
         self._raw_endpoint_url = str(endpoint_url or "")
         self.endpoint_url = sanitize_cdp_url(self._raw_endpoint_url)
@@ -3370,6 +3653,7 @@ class CDPRunner:
         self._sleep = sleep_fn
         self._bring_to_front_on_create = bool(bring_to_front_on_create)
         self._allow_during_login = bool(allow_during_login)
+        self._http_opener = http_opener
         self._sessions: dict[str, _PageSession] = {}
         self._lock = threading.RLock()
 
@@ -3423,10 +3707,77 @@ class CDPRunner:
     def _ensure_client(self) -> CDPClient:
         if self._client is not None and self._client.is_open():
             return self._client
-        ws_url = self._resolve_ws_url()
-        self._client = CDPClient(ws_url, connect_timeout=10.0)
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception:
+                pass
+            self._client = None
         self._sessions.clear()
+        ws_url = self._resolve_ws_url()
+        self._client = CDPClient(ws_url, connect_timeout=DEFAULT_CDP_WS_CONNECT_TIMEOUT_SEC)
         return self._client
+
+    def reset_transport(self) -> None:
+        """Discard a broken/closed CDP transport (if any) and clear stale page sessions."""
+        with self._lock:
+            if self._client is not None and not self._client.is_open():
+                try:
+                    self._client.close()
+                except Exception:
+                    pass
+                self._client = None
+            self._sessions.clear()
+
+    def _http_base_url(self) -> str | None:
+        base = cdp_endpoint_http_base(self._raw_endpoint_url)
+        if base:
+            return base
+        if self._manager is not None and self._account is not None:
+            try:
+                return cdp_endpoint_http_base(self._manager.endpoint_url(self._account))
+            except Exception:
+                return None
+        return None
+
+    def _http_close_target(self, target_id: str, *, timeout: float) -> bool:
+        base = self._http_base_url()
+        if not base:
+            _cdp_log_warning(f"HTTP /json/close fallback unavailable for target {target_id}")
+            return False
+        ok = cdp_http_close_target(
+            base,
+            target_id,
+            timeout=min(DEFAULT_CDP_WS_CLOSE_TIMEOUT_SEC, max(0.5, float(timeout))),
+            opener=self._http_opener,
+        )
+        if ok:
+            sys.stderr.write(f"[cdp] INFO: HTTP /json/close fallback closed target {target_id}\n")
+            sys.stderr.flush()
+        else:
+            _cdp_log_warning(f"HTTP /json/close fallback failed for target {target_id}")
+        return ok
+
+    def _close_target_best_effort(self, client: CDPClient | None, target_id: str, *, timeout: float) -> bool:
+        if client is not None and client.is_open():
+            try:
+                res = client.send(
+                    "Target.closeTarget",
+                    {"targetId": target_id},
+                    timeout=min(DEFAULT_CDP_WS_CLOSE_TIMEOUT_SEC, timeout),
+                )
+                if bool(res.get("success", True)):
+                    return True
+            except CDPError as exc:
+                if is_cdp_target_not_found_error(exc):
+                    return True
+                _cdp_log_warning(f"Target.closeTarget failed for target {target_id}: {exc}")
+            except Exception as exc:
+                _cdp_log_warning(
+                    f"Target.closeTarget transport error for target {target_id}: {exc}; trying HTTP /json/close"
+                )
+                self.close()
+        return self._http_close_target(target_id, timeout=timeout)
 
     def _assert_not_blocked_by_login(self, op_name: str) -> None:
         if self._allow_during_login or self._manager is None or self._account is None:
@@ -3472,32 +3823,187 @@ class CDPRunner:
         with windows_no_focus_steal_guard(active=self._is_background_mode()):
             try:
                 client.send("Page.bringToFront", session_id=sess.session_id, timeout=min(10.0, timeout))
+            except CDPError as exc:
+                if is_cdp_session_not_found_error(exc):
+                    self._invalidate_session(sess.target_id, expected_session_id=sess.session_id)
             except Exception:
                 pass
         # Run synchronous Win32 SetWindowPos strictly OUTSIDE LSFW_LOCK!
         self._reassert_background_zorder()
+
+    def _ensure_usable_window_bounds(self, page_id: str, timeout: float) -> bool:
+        """Restore a minimized or collapsed Chrome window (e.g. Win32 -32000,-32000 / 500x87) to a usable size."""
+        client = self._ensure_client()
+        try:
+            win_info = client.send(
+                "Browser.getWindowForTarget",
+                {"targetId": page_id},
+                timeout=min(5.0, timeout),
+            )
+        except Exception:
+            return False
+        if not isinstance(win_info, dict):
+            return False
+        window_id = win_info.get("windowId")
+        bounds = win_info.get("bounds")
+        if (
+            not isinstance(window_id, int)
+            or isinstance(window_id, bool)
+            or not isinstance(bounds, dict)
+        ):
+            return False
+
+        state = str(bounds.get("windowState") or "").strip().lower()
+        raw_left = bounds.get("left")
+        raw_top = bounds.get("top")
+        raw_width = bounds.get("width")
+        raw_height = bounds.get("height")
+        left = int(raw_left) if isinstance(raw_left, (int, float)) and not isinstance(raw_left, bool) else None
+        top = int(raw_top) if isinstance(raw_top, (int, float)) and not isinstance(raw_top, bool) else None
+        width = int(raw_width) if isinstance(raw_width, (int, float)) and not isinstance(raw_width, bool) else None
+        height = int(raw_height) if isinstance(raw_height, (int, float)) and not isinstance(raw_height, bool) else None
+
+        is_minimized = state == "minimized"
+        is_too_small = (
+            (width is not None and width < MIN_USABLE_CDP_WINDOW_WIDTH)
+            or (height is not None and height < MIN_USABLE_CDP_WINDOW_HEIGHT)
+        )
+        is_offscreen = (
+            (left is not None and left <= OFFSCREEN_WINDOW_COORD_THRESHOLD)
+            or (top is not None and top <= OFFSCREEN_WINDOW_COORD_THRESHOLD)
+        )
+        if not (is_minimized or is_too_small or is_offscreen):
+            return False
+
+        target_w, target_h = _parse_window_size(
+            getattr(self._manager, "window_size", DEFAULT_CDP_WINDOW_SIZE)
+            if self._manager is not None
+            else DEFAULT_CDP_WINDOW_SIZE
+        )
+        new_bounds: dict[str, Any] = {
+            "width": max(target_w, width) if (width is not None and width > 0) else target_w,
+            "height": max(target_h, height) if (height is not None and height > 0) else target_h,
+        }
+        if is_offscreen or left is None or top is None:
+            new_bounds["left"] = 40
+            new_bounds["top"] = 40
+
+        repaired = False
+        with windows_no_focus_steal_guard(active=self._is_background_mode()):
+            try:
+                if state and state != "normal":
+                    client.send(
+                        "Browser.setWindowBounds",
+                        {"windowId": window_id, "bounds": {"windowState": "normal"}},
+                        timeout=min(5.0, timeout),
+                    )
+                client.send(
+                    "Browser.setWindowBounds",
+                    {"windowId": window_id, "bounds": new_bounds},
+                    timeout=min(5.0, timeout),
+                )
+                repaired = True
+            except Exception:
+                repaired = False
+        # Run synchronous Win32 SetWindowPos strictly OUTSIDE LSFW_LOCK!
+        self._reassert_background_zorder()
+        return repaired
+
+    def _invalidate_session(
+        self, page_id: str, *, expected_session_id: str | None = None
+    ) -> None:
+        cur = self._sessions.get(page_id)
+        if cur is None:
+            return
+        if expected_session_id is not None and cur.session_id != expected_session_id:
+            return
+        self._sessions.pop(page_id, None)
 
     def _get_session(self, page_id: str, *, timeout: float) -> _PageSession:
         sess = self._sessions.get(page_id)
         if sess is not None:
             return sess
         client = self._ensure_client()
-        attached = client.send(
-            "Target.attachToTarget",
-            {"targetId": page_id, "flatten": True},
-            timeout=timeout,
-        )
-        sid = str(attached.get("sessionId") or "")
-        if not sid:
-            raise RuntimeError(f"Target.attachToTarget returned empty sessionId for {page_id}")
-        sess = _PageSession(page_id, sid)
-        self._sessions[page_id] = sess
-        for domain in ("Page.enable", "DOM.enable", "Runtime.enable", "Accessibility.enable"):
+        for attach_try in range(2):
             try:
-                client.send(domain, session_id=sid, timeout=min(10.0, timeout))
-            except Exception:
-                pass
-        return sess
+                attached = client.send(
+                    "Target.attachToTarget",
+                    {"targetId": page_id, "flatten": True},
+                    timeout=timeout,
+                )
+            except CDPError as exc:
+                if is_cdp_session_not_found_error(exc) or is_cdp_target_not_found_error(exc):
+                    exc.retryable_session_error = True
+                raise
+            sid = str(attached.get("sessionId") or "")
+            if not sid:
+                raise RuntimeError(f"Target.attachToTarget returned empty sessionId for {page_id}")
+            sess = _PageSession(page_id, sid)
+            self._sessions[page_id] = sess
+            detached_during_enable = False
+            for domain in ("Page.enable", "DOM.enable", "Runtime.enable", "Accessibility.enable"):
+                try:
+                    client.send(domain, session_id=sid, timeout=min(10.0, timeout))
+                except CDPError as exc:
+                    if is_cdp_session_not_found_error(exc):
+                        self._invalidate_session(page_id, expected_session_id=sid)
+                        if attach_try == 0:
+                            detached_during_enable = True
+                            break
+                        raise
+                except Exception:
+                    pass
+            if not detached_during_enable:
+                return sess
+        raise RuntimeError(f"Failed to attach stable CDP session for {page_id}")
+
+    def _send_session_idempotent(
+        self,
+        page_id: str,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float,
+        clear_ref_map: bool = False,
+    ) -> tuple[_PageSession, dict[str, Any]]:
+        """Send an idempotent session-scoped CDP command; on -32001 evict stale session, re-attach once, and retry."""
+        sess = self._get_session(page_id, timeout=timeout)
+        if clear_ref_map:
+            sess.ref_map.clear()
+        client = self._ensure_client()
+        try:
+            res = client.send(
+                method,
+                params,
+                session_id=sess.session_id,
+                timeout=timeout,
+            )
+            return sess, res
+        except CDPError as exc:
+            if not is_cdp_session_not_found_error(exc):
+                raise
+            self._invalidate_session(page_id, expected_session_id=sess.session_id)
+            try:
+                sess = self._get_session(page_id, timeout=timeout)
+            except CDPError as attach_exc:
+                if is_cdp_session_not_found_error(attach_exc) or is_cdp_target_not_found_error(attach_exc):
+                    attach_exc.retryable_session_error = True
+                raise attach_exc from exc
+            if clear_ref_map:
+                sess.ref_map.clear()
+            client = self._ensure_client()
+            try:
+                res = client.send(
+                    method,
+                    params,
+                    session_id=sess.session_id,
+                    timeout=timeout,
+                )
+                return sess, res
+            except CDPError as retry_exc:
+                if is_cdp_session_not_found_error(retry_exc):
+                    self._invalidate_session(page_id, expected_session_id=sess.session_id)
+                raise
 
     def _wait_ready_state(
         self,
@@ -3506,9 +4012,15 @@ class CDPRunner:
         expected_url: str,
         timeout: float,
     ) -> None:
+        page_id = sess.target_id
         client = self._ensure_client()
         deadline = time.monotonic() + min(15.0, max(1.0, float(timeout)))
         expect_non_blank = bool(expected_url and expected_url != "about:blank")
+        reattach_attempts = 0
+        if self._sessions.get(page_id) is None:
+            reattach_attempts += 1
+            sess = self._get_session(page_id, timeout=min(5.0, max(0.5, deadline - time.monotonic())))
+            client = self._ensure_client()
         while time.monotonic() < deadline:
             try:
                 res = client.send(
@@ -3527,6 +4039,21 @@ class CDPRunner:
                     if state in ("interactive", "complete"):
                         if not expect_non_blank or (href and href != "about:blank"):
                             return
+            except CDPError as exc:
+                if is_cdp_session_not_found_error(exc):
+                    self._invalidate_session(page_id, expected_session_id=sess.session_id)
+                    if reattach_attempts < 2:
+                        reattach_attempts += 1
+                        rem = max(0.5, deadline - time.monotonic())
+                        try:
+                            sess = self._get_session(page_id, timeout=min(5.0, rem))
+                            client = self._ensure_client()
+                            continue
+                        except CDPError as attach_exc:
+                            if is_cdp_session_not_found_error(attach_exc) or is_cdp_target_not_found_error(attach_exc):
+                                attach_exc.retryable_session_error = True
+                            raise attach_exc from exc
+                    raise
             except Exception:
                 pass
             self._sleep(0.15)
@@ -3623,6 +4150,7 @@ class CDPRunner:
             raise RuntimeError(f"Target.createTarget returned empty targetId for {url}")
         try:
             sess = self._get_session(target_id, timeout=timeout)
+            self._ensure_usable_window_bounds(target_id, timeout)
             if self._bring_to_front_on_create:
                 self._bring_tab_to_front_safe(sess, timeout)
             else:
@@ -3632,11 +4160,7 @@ class CDPRunner:
         except Exception:
             # Best-effort cleanup of ONLY the newly created target so attach/setup errors never leak tabs.
             self._sessions.pop(target_id, None)
-            if client.is_open():
-                try:
-                    client.send("Target.closeTarget", {"targetId": target_id}, timeout=min(5.0, timeout))
-                except Exception:
-                    pass
+            self._close_target_best_effort(client, target_id, timeout=timeout)
             raise
         return {"ok": True, "result": {"browserPageId": target_id}}
 
@@ -3644,9 +4168,18 @@ class CDPRunner:
         page_id = _flag_value(args, "--page")
         if not page_id:
             raise ValueError("tab close requires --page")
-        client = self._ensure_client()
-        sess = self._sessions.pop(page_id, None)
-        if sess is not None:
+        connect_error: Exception | None = None
+        try:
+            client = self._ensure_client()
+        except Exception as exc:
+            client = None
+            connect_error = exc
+            _cdp_log_warning(
+                f"tab close WS connect failed for target {page_id}: {exc}; trying HTTP /json/close"
+            )
+        sess = self._sessions.pop(page_id, None) if client is not None else None
+        detach_error: Exception | None = None
+        if client is not None and sess is not None:
             try:
                 client.send(
                     "Target.detachFromTarget",
@@ -3656,18 +4189,42 @@ class CDPRunner:
             except CDPError:
                 # Benign protocol error (e.g., session already detached); client transport is still healthy.
                 pass
-            except Exception:
-                # Transport/timeout desync on detach: destroy broken client so next call reconnects cleanly.
+            except Exception as exc:
+                # Detach is housekeeping only: destroy the broken client but NEVER skip closing the target.
+                detach_error = exc
+                _cdp_log_warning(
+                    f"tab detach failed for target {page_id}: {exc}; continuing to close target"
+                )
                 self.close()
-                raise
-        try:
-            res = client.send("Target.closeTarget", {"targetId": page_id}, timeout=min(10.0, timeout))
-        except CDPError:
-            raise
-        except Exception:
-            self.close()
-            raise
-        return {"ok": True, "result": {"closed": bool(res.get("success", True))}}
+        close_error: Exception | None = None
+        closed = False
+        if client is not None and client.is_open():
+            try:
+                res = client.send("Target.closeTarget", {"targetId": page_id}, timeout=min(10.0, timeout))
+                closed = bool(res.get("success", True))
+            except CDPError as exc:
+                if is_cdp_target_not_found_error(exc):
+                    closed = True
+                else:
+                    close_error = exc
+                    _cdp_log_warning(f"Target.closeTarget failed for target {page_id}: {exc}")
+            except Exception as exc:
+                close_error = exc
+                _cdp_log_warning(
+                    f"Target.closeTarget transport error for target {page_id}: {exc}; trying HTTP /json/close"
+                )
+                self.close()
+        if not closed:
+            closed = self._http_close_target(page_id, timeout=timeout)
+        if not closed:
+            if connect_error is not None:
+                raise connect_error
+            if close_error is not None:
+                raise close_error
+            if detach_error is not None:
+                raise detach_error
+            raise RuntimeError(f"Failed to close CDP target {page_id}")
+        return {"ok": True, "result": {"closed": True}}
 
     def _cmd_tab_list(self, timeout: float) -> dict[str, Any]:
         client = self._ensure_client()
@@ -3690,10 +4247,13 @@ class CDPRunner:
         url = _flag_value(args, "--url")
         if not page_id or not url:
             raise ValueError("goto requires --page and --url")
-        sess = self._get_session(page_id, timeout=timeout)
-        sess.ref_map.clear()
-        client = self._ensure_client()
-        client.send("Page.navigate", {"url": url}, session_id=sess.session_id, timeout=timeout)
+        sess, _ = self._send_session_idempotent(
+            page_id,
+            "Page.navigate",
+            {"url": url},
+            timeout=timeout,
+            clear_ref_map=True,
+        )
         self._wait_ready_state(sess, expected_url=url, timeout=timeout)
         return {"ok": True, "result": {"url": url}}
 
@@ -3702,16 +4262,14 @@ class CDPRunner:
         expr = _flag_value(args, "--expression")
         if not page_id or expr is None:
             raise ValueError("eval requires --page and --expression")
-        sess = self._get_session(page_id, timeout=timeout)
-        client = self._ensure_client()
-        res = client.send(
+        _sess, res = self._send_session_idempotent(
+            page_id,
             "Runtime.evaluate",
             {
                 "expression": expr,
                 "awaitPromise": True,
                 "returnByValue": True,
             },
-            session_id=sess.session_id,
             timeout=timeout,
         )
         if "exceptionDetails" in res:
@@ -3731,12 +4289,10 @@ class CDPRunner:
         page_id = _flag_value(args, "--page")
         if not page_id:
             raise ValueError("snapshot requires --page")
-        sess = self._get_session(page_id, timeout=timeout)
-        client = self._ensure_client()
-        tree = client.send(
+        sess, tree = self._send_session_idempotent(
+            page_id,
             "Accessibility.getFullAXTree",
             {},
-            session_id=sess.session_id,
             timeout=timeout,
         )
         nodes = tree.get("nodes") if isinstance(tree, dict) else []
@@ -3755,57 +4311,45 @@ class CDPRunner:
         client = self._ensure_client()
         self._bring_tab_to_front_safe(sess, timeout)
 
-        obj_id = self._resolve_target_object_id(
-            sess, element_ref=element_ref, selector=selector, timeout=timeout
-        )
+        obj_id: str | None = None
         try:
+            obj_id = self._resolve_target_object_id(
+                sess, element_ref=element_ref, selector=selector, timeout=timeout
+            )
             call_params: dict[str, Any] = {
                 "objectId": obj_id,
-                "functionDeclaration": (
-                    "function(expectedSelector) {"
-                    "  if (!this || !this.isConnected) return {ok: false, reason: 'disconnected'};"
-                    "  if (this.disabled === true || (this.getAttribute && this.getAttribute('aria-disabled') === 'true')) {"
-                    "    return {ok: false, reason: 'disabled'};"
-                    "  }"
-                    "  if (expectedSelector) {"
-                    "    if (!this.matches || !this.matches(expectedSelector)) {"
-                    "      return {ok: false, reason: 'selector_mismatch'};"
-                    "    }"
-                    "    const all = document.querySelectorAll(expectedSelector);"
-                    "    if (!all || all.length !== 1 || all[0] !== this) {"
-                    "      return {ok: false, reason: 'selector_not_unique', matchCount: all ? all.length : 0};"
-                    "    }"
-                    "  }"
-                    "  if (typeof this.scrollIntoView === 'function') {"
-                    "    this.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});"
-                    "  }"
-                    "  const cs = window.getComputedStyle ? window.getComputedStyle(this) : null;"
-                    "  if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0)) {"
-                    "    return {ok: false, reason: 'hidden_style'};"
-                    "  }"
-                    "  const r = this.getBoundingClientRect ? this.getBoundingClientRect() : null;"
-                    "  if (!r || r.width <= 0 || r.height <= 0) return {ok: false, reason: 'zero_rect', width: r ? r.width : 0, height: r ? r.height : 0};"
-                    "  const cx = r.left + r.width / 2;"
-                    "  const cy = r.top + r.height / 2;"
-                    "  if (expectedSelector && typeof document.elementFromPoint === 'function') {"
-                    "    const hit = document.elementFromPoint(cx, cy);"
-                    "    if (!hit || !(hit === this || this.contains(hit) || hit.contains(this))) {"
-                    "      return {ok: false, reason: 'occluded_by_other_element', x: cx, y: cy, width: r.width, height: r.height};"
-                    "    }"
-                    "  }"
-                    "  return {ok: true, x: cx, y: cy, width: r.width, height: r.height};"
-                    "}"
-                ),
+                "functionDeclaration": _CLICK_PREPARE_JS,
                 "arguments": [{"value": selector or ""}],
+                "awaitPromise": True,
                 "returnByValue": True,
             }
-            rect_res = client.send(
-                "Runtime.callFunctionOn",
-                call_params,
-                session_id=sess.session_id,
-                timeout=timeout,
-            )
-            rect = (rect_res.get("result") or {}).get("value")
+
+            def _eval_click_rect() -> Any:
+                rect_res = client.send(
+                    "Runtime.callFunctionOn",
+                    call_params,
+                    session_id=sess.session_id,
+                    timeout=timeout,
+                )
+                if isinstance(rect_res, dict) and "exceptionDetails" in rect_res:
+                    exc_info = rect_res["exceptionDetails"]
+                    desc = (
+                        (exc_info.get("exception") or {}).get("description")
+                        or exc_info.get("text")
+                        or str(exc_info)
+                    )
+                    raise RuntimeError(
+                        f"Target element click verification exception on page {page_id}: {desc}"
+                    )
+                return (rect_res.get("result") or {}).get("value")
+
+            rect = _eval_click_rect()
+            if isinstance(rect, dict) and rect.get("ok") is False and rect.get("reason") == "off_viewport":
+                if self._ensure_usable_window_bounds(page_id, timeout):
+                    self._sleep(0.2)
+                    self._bring_tab_to_front_safe(sess, timeout)
+                    rect = _eval_click_rect()
+
             if isinstance(rect, dict) and rect.get("ok") is False:
                 reason = str(rect.get("reason") or "verification_failed")
                 if reason == "zero_rect":
@@ -3813,21 +4357,61 @@ class CDPRunner:
                         f"Target element is not visible (zero bounding rect) on page {page_id}: "
                         f"{element_ref or selector}"
                     )
+                if reason == "off_viewport":
+                    raise RuntimeError(
+                        f"Target element click verification failed ({_format_off_viewport_detail(rect)}) "
+                        f"on page {page_id}: {element_ref or selector}"
+                    )
                 raise RuntimeError(
                     f"Target element click verification failed ({reason}) on page {page_id}: "
                     f"{element_ref or selector}"
                 )
-            if (
-                not isinstance(rect, dict)
-                or float(rect.get("width") or 0) <= 0
-                or float(rect.get("height") or 0) <= 0
-            ):
+            if not isinstance(rect, dict):
                 raise RuntimeError(
                     f"Target element is not visible (zero bounding rect) on page {page_id}: "
                     f"{element_ref or selector}"
                 )
-            x = float(rect["x"])
-            y = float(rect["y"])
+            try:
+                rect_w = float(rect.get("width") or 0)
+                rect_h = float(rect.get("height") or 0)
+            except (TypeError, ValueError):
+                rect_w, rect_h = 0.0, 0.0
+            if not math.isfinite(rect_w) or not math.isfinite(rect_h) or rect_w <= 0 or rect_h <= 0:
+                raise RuntimeError(
+                    f"Target element is not visible (zero bounding rect) on page {page_id}: "
+                    f"{element_ref or selector}"
+                )
+            try:
+                x = float(rect["x"])
+                y = float(rect["y"])
+            except (KeyError, TypeError, ValueError):
+                raise RuntimeError(
+                    f"Target element click verification failed ({_format_off_viewport_detail(rect)}) "
+                    f"on page {page_id}: {element_ref or selector}"
+                ) from None
+            if not math.isfinite(x) or not math.isfinite(y) or x < 0.0 or y < 0.0:
+                raise RuntimeError(
+                    f"Target element click verification failed ({_format_off_viewport_detail(rect)}) "
+                    f"on page {page_id}: {element_ref or selector}"
+                )
+            if "viewportWidth" in rect or "viewportHeight" in rect:
+                try:
+                    vw = float(rect.get("viewportWidth") or 0)
+                    vh = float(rect.get("viewportHeight") or 0)
+                except (TypeError, ValueError):
+                    vw, vh = 0.0, 0.0
+                if (
+                    not math.isfinite(vw)
+                    or not math.isfinite(vh)
+                    or vw <= 0.0
+                    or vh <= 0.0
+                    or x >= vw
+                    or y >= vh
+                ):
+                    raise RuntimeError(
+                        f"Target element click verification failed ({_format_off_viewport_detail(rect)}) "
+                        f"on page {page_id}: {element_ref or selector}"
+                    )
             client.send(
                 "Input.dispatchMouseEvent",
                 {"type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0},
@@ -3846,8 +4430,13 @@ class CDPRunner:
                 session_id=sess.session_id,
                 timeout=timeout,
             )
+        except CDPError as exc:
+            if is_cdp_session_not_found_error(exc):
+                self._invalidate_session(page_id, expected_session_id=sess.session_id)
+            raise
         finally:
-            self._release_object(sess, obj_id)
+            if obj_id:
+                self._release_object(sess, obj_id)
             self._reassert_background_zorder()
 
         return {"ok": True, "result": {"clicked": True, "x": x, "y": y}}
@@ -3871,10 +4460,11 @@ class CDPRunner:
         client = self._ensure_client()
         self._bring_tab_to_front_safe(sess, timeout)
 
-        obj_id = self._resolve_target_object_id(
-            sess, element_ref=element_ref, selector=selector, timeout=timeout
-        )
+        obj_id: str | None = None
         try:
+            obj_id = self._resolve_target_object_id(
+                sess, element_ref=element_ref, selector=selector, timeout=timeout
+            )
             prep_res = client.send(
                 "Runtime.callFunctionOn",
                 {
@@ -3958,8 +4548,13 @@ class CDPRunner:
                     session_id=sess.session_id,
                     timeout=timeout,
                 )
+        except CDPError as exc:
+            if is_cdp_session_not_found_error(exc):
+                self._invalidate_session(page_id, expected_session_id=sess.session_id)
+            raise
         finally:
-            self._release_object(sess, obj_id)
+            if obj_id:
+                self._release_object(sess, obj_id)
             self._reassert_background_zorder()
 
         return {"ok": True, "result": {"filled": True, "length": len(normalized)}}
@@ -3990,49 +4585,54 @@ class CDPRunner:
 
         sess = self._get_session(page_id, timeout=timeout)
         client = self._ensure_client()
-        doc = client.send("DOM.getDocument", {"depth": 1}, session_id=sess.session_id, timeout=timeout)
-        root_id = int((doc.get("root") or {}).get("nodeId") or 0)
-        node_id = 0
-        if root_id > 0:
-            qres = client.send(
-                "DOM.querySelector",
-                {"nodeId": root_id, "selector": selector},
-                session_id=sess.session_id,
-                timeout=timeout,
-            )
-            node_id = int(qres.get("nodeId") or 0)
-        if node_id <= 0:
-            # Fallback via Runtime.evaluate + DOM.requestNode
-            eval_res = client.send(
-                "Runtime.evaluate",
-                {
-                    "expression": f"document.querySelector({json.dumps(selector)})",
-                    "returnByValue": False,
-                },
-                session_id=sess.session_id,
-                timeout=timeout,
-            )
-            obj_id = str((eval_res.get("result") or {}).get("objectId") or "")
-            if obj_id:
-                try:
-                    req_res = client.send(
-                        "DOM.requestNode",
-                        {"objectId": obj_id},
-                        session_id=sess.session_id,
-                        timeout=timeout,
-                    )
-                    node_id = int(req_res.get("nodeId") or 0)
-                finally:
-                    self._release_object(sess, obj_id)
-        if node_id <= 0:
-            raise RuntimeError(f"File input not found for selector {selector!r} on page {page_id}")
+        try:
+            doc = client.send("DOM.getDocument", {"depth": 1}, session_id=sess.session_id, timeout=timeout)
+            root_id = int((doc.get("root") or {}).get("nodeId") or 0)
+            node_id = 0
+            if root_id > 0:
+                qres = client.send(
+                    "DOM.querySelector",
+                    {"nodeId": root_id, "selector": selector},
+                    session_id=sess.session_id,
+                    timeout=timeout,
+                )
+                node_id = int(qres.get("nodeId") or 0)
+            if node_id <= 0:
+                # Fallback via Runtime.evaluate + DOM.requestNode
+                eval_res = client.send(
+                    "Runtime.evaluate",
+                    {
+                        "expression": f"document.querySelector({json.dumps(selector)})",
+                        "returnByValue": False,
+                    },
+                    session_id=sess.session_id,
+                    timeout=timeout,
+                )
+                obj_id = str((eval_res.get("result") or {}).get("objectId") or "")
+                if obj_id:
+                    try:
+                        req_res = client.send(
+                            "DOM.requestNode",
+                            {"objectId": obj_id},
+                            session_id=sess.session_id,
+                            timeout=timeout,
+                        )
+                        node_id = int(req_res.get("nodeId") or 0)
+                    finally:
+                        self._release_object(sess, obj_id)
+            if node_id <= 0:
+                raise RuntimeError(f"File input not found for selector {selector!r} on page {page_id}")
 
-        client.send(
-            "DOM.setFileInputFiles",
-            {"files": files, "nodeId": node_id},
-            session_id=sess.session_id,
-            timeout=timeout,
-        )
+            client.send(
+                "DOM.setFileInputFiles",
+                {"files": files, "nodeId": node_id},
+                session_id=sess.session_id,
+                timeout=timeout,
+            )
+        except CDPError as exc:
+            if is_cdp_session_not_found_error(exc):
+                self._invalidate_session(page_id, expected_session_id=sess.session_id)
+            raise
         return {"ok": True, "result": {"selector": selector, "files": files}}
 
     def __call__(

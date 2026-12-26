@@ -1665,6 +1665,27 @@ def submit_event(
     return res
 
 
+_TERMINAL_CACHE_LOCK = threading.Lock()
+# Maps normalized outbox dir -> {normalized file path: (st_mtime_ns, st_size, classification)}
+# where classification is ("sent" | "undeliverable", None) or
+# ("superseded" | "delivery_unknown", cached_result_dict).
+_TERMINAL_EVENT_CACHE: dict[
+    str, dict[str, tuple[int, int, tuple[str, dict[str, Any] | None]]]
+] = {}
+
+
+def _cache_path_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _stat_signature(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
 def flush_pending_orca_notifications(
     state_dir: Path | str,
     *,
@@ -1677,9 +1698,17 @@ def flush_pending_orca_notifications(
     current_event_key_fn: Callable[[Mapping[str, Any]], str | None] | None = None,
 ) -> dict[str, Any]:
     outbox_dir = notifications_dir_path(state_dir)
+    outbox_key = _cache_path_key(outbox_dir)
     if not outbox_dir.is_dir():
+        with _TERMINAL_CACHE_LOCK:
+            _TERMINAL_EVENT_CACHE.pop(outbox_key, None)
         return {"scanned": 0, "sent": 0, "failed": 0, "skipped": 0, "results": []}
     files = sorted(p for p in outbox_dir.glob("*.json") if p.is_file())
+    with _TERMINAL_CACHE_LOCK:
+        cached_snapshot = dict(_TERMINAL_EVENT_CACHE.get(outbox_key, ()))
+    seen_keys: set[str] = set()
+    cache_updates: dict[str, tuple[int, int, tuple[str, dict[str, Any] | None]]] = {}
+    cache_evictions: set[str] = set()
     sent = 0
     failed = 0
     skipped = 0
@@ -1688,6 +1717,33 @@ def flush_pending_orca_notifications(
     superseded = 0
     results: list[dict[str, Any]] = []
     for path in files:
+        file_key = _cache_path_key(path)
+        seen_keys.add(file_key)
+        sig_before = _stat_signature(path)
+        if sig_before is None:
+            cache_evictions.add(file_key)
+            skipped += 1
+            continue
+        cached_entry = cached_snapshot.get(file_key)
+        if (
+            cached_entry is not None
+            and cached_entry[0] == sig_before[0]
+            and cached_entry[1] == sig_before[1]
+        ):
+            kind, cached_res = cached_entry[2]
+            if kind in ("sent", "undeliverable"):
+                skipped += 1
+                continue
+            if kind == "superseded" and cached_res is not None:
+                superseded += 1
+                results.append(dict(cached_res))
+                continue
+            if kind == "delivery_unknown" and cached_res is not None:
+                unknown += 1
+                results.append(dict(cached_res))
+                continue
+        if cached_entry is not None:
+            cache_evictions.add(file_key)
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict) or not raw.get("event_key"):
@@ -1696,8 +1752,23 @@ def flush_pending_orca_notifications(
         except (OSError, ValueError, json.JSONDecodeError):
             skipped += 1
             continue
+        sig_after = _stat_signature(path)
+        stable_sig = sig_before if sig_after == sig_before else None
         event_key = str(raw["event_key"])
-        if raw.get("sent_at") or raw.get("undeliverable") or raw.get("state") == "undeliverable":
+        if raw.get("sent_at"):
+            if stable_sig is not None:
+                cache_updates[file_key] = (stable_sig[0], stable_sig[1], ("sent", None))
+                cache_evictions.discard(file_key)
+            skipped += 1
+            continue
+        if raw.get("undeliverable") or raw.get("state") == "undeliverable":
+            if stable_sig is not None:
+                cache_updates[file_key] = (
+                    stable_sig[0],
+                    stable_sig[1],
+                    ("undeliverable", None),
+                )
+                cache_evictions.discard(file_key)
             skipped += 1
             continue
         try:
@@ -1729,10 +1800,32 @@ def flush_pending_orca_notifications(
             results.append(res)
             continue
         if reason == "superseded":
+            if (
+                stable_sig is not None
+                and _cache_path_key(event_file_path(state_dir, event_key)) == file_key
+                and _stat_signature(path) == stable_sig
+            ):
+                cache_updates[file_key] = (
+                    stable_sig[0],
+                    stable_sig[1],
+                    ("superseded", dict(res)),
+                )
+                cache_evictions.discard(file_key)
             superseded += 1
             results.append(res)
             continue
         if reason == "delivery_unknown":
+            if (
+                stable_sig is not None
+                and _cache_path_key(event_file_path(state_dir, event_key)) == file_key
+                and _stat_signature(path) == stable_sig
+            ):
+                cache_updates[file_key] = (
+                    stable_sig[0],
+                    stable_sig[1],
+                    ("delivery_unknown", dict(res)),
+                )
+                cache_evictions.discard(file_key)
             unknown += 1
             results.append(res)
             continue
@@ -1755,6 +1848,22 @@ def flush_pending_orca_notifications(
                 on_result(event, res)
             except Exception:
                 pass
+    with _TERMINAL_CACHE_LOCK:
+        dir_cache = _TERMINAL_EVENT_CACHE.get(outbox_key)
+        if dir_cache is None and cache_updates:
+            dir_cache = {}
+            _TERMINAL_EVENT_CACHE[outbox_key] = dir_cache
+        if dir_cache is not None:
+            for evicted in cache_evictions:
+                dir_cache.pop(evicted, None)
+            for existing_key in list(dir_cache):
+                if existing_key not in seen_keys:
+                    dir_cache.pop(existing_key, None)
+            for updated_key, updated_entry in cache_updates.items():
+                if updated_key in seen_keys:
+                    dir_cache[updated_key] = updated_entry
+            if not dir_cache:
+                _TERMINAL_EVENT_CACHE.pop(outbox_key, None)
     return {
         "scanned": len(files),
         "sent": sent,

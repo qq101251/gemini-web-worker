@@ -3252,33 +3252,60 @@ def resolve_safe_path(root: Path, rel_path: str) -> Path:
     return candidate
 
 
+_WIN_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
 def _is_link_or_junction(path: Path) -> bool:
     if path.is_symlink():
         return True
     return hasattr(os.path, "isjunction") and os.path.isjunction(path)
 
 
-def _entry_is_link_or_reparse(entry: os.DirEntry[str], path: Path) -> bool:
+def _inspect_entry_link_or_reparse(
+    entry: os.DirEntry[str], path: Path | None = None
+) -> tuple[bool, os.stat_result | None, bool]:
+    """Check symlink/junction/reparse status from DirEntry data before falling back to path stats.
+
+    Returns (is_link_or_reparse, entry_stat, stat_authoritative).
+    On Windows, DirEntry.stat(follow_symlinks=False) reads WIN32_FIND_DATA with no extra syscall
+    and populates st_file_attributes and st_reparse_tag (while leaving st_nlink=0).
+    On POSIX, it calls lstat once (cached on DirEntry) including st_mode and st_nlink.
+    """
     try:
         if entry.is_symlink():
-            return True
+            return True, None, True
     except OSError:
-        return True
+        return True, None, True
+    try:
+        st = entry.stat(follow_symlinks=False)
+    except OSError:
+        return True, None, True
+    if stat.S_ISLNK(st.st_mode):
+        return True, st, True
     if os.name == "nt":
-        try:
-            st = entry.stat(follow_symlinks=False)
-            if getattr(st, "st_reparse_tag", 0) != 0:
-                return True
-        except OSError:
-            return True
-    return _is_link_or_junction(path)
+        reparse_tag = getattr(st, "st_reparse_tag", None)
+        file_attrs = getattr(st, "st_file_attributes", None)
+        if reparse_tag not in (None, 0):
+            return True, st, True
+        if file_attrs is not None and (file_attrs & _WIN_FILE_ATTRIBUTE_REPARSE_POINT):
+            return True, st, True
+        if reparse_tag is not None and file_attrs is not None:
+            return False, st, True
+        return _is_link_or_junction(path if path is not None else Path(entry.path)), st, False
+    return False, st, True
+
+
+def _entry_is_link_or_reparse(entry: os.DirEntry[str], path: Path) -> bool:
+    is_link, _, _ = _inspect_entry_link_or_reparse(entry, path)
+    return is_link
 
 
 def walk_safe_files(root: Path, base: Path | None = None) -> list[str]:
     """Fast safe relative POSIX file walk under base, relative to root (Python 3.11+ safe).
 
-    Avoids per-file `.resolve()` on ordinary files inside verified directories while keeping
-    full symlink, Windows junction, and sensitive-path containment checks intact.
+    Reuses DirEntry.stat(follow_symlinks=False) to avoid per-entry path.is_symlink(),
+    os.path.isjunction(), and per-directory .resolve() syscalls while keeping full symlink,
+    Windows junction/reparse point, hard-link, and sensitive-path containment checks intact.
     """
     root_res = root.resolve()
     target_res = (base or root_res).resolve()
@@ -3312,10 +3339,13 @@ def walk_safe_files(root: Path, base: Path | None = None) -> list[str]:
                         if name in SKIP_WALK_DIRS or _is_sensitive_part(name):
                             continue
                         dpath = cur_dir / name
-                        if _entry_is_link_or_reparse(entry, dpath):
+                        is_link, _, stat_authoritative = _inspect_entry_link_or_reparse(
+                            entry, dpath
+                        )
+                        if is_link:
                             continue
                         try:
-                            resolved_dir = dpath.resolve()
+                            resolved_dir = dpath if stat_authoritative else dpath.resolve()
                             rel_dir = resolved_dir.relative_to(root_res)
                         except (OSError, ValueError):
                             continue
@@ -3334,11 +3364,12 @@ def walk_safe_files(root: Path, base: Path | None = None) -> list[str]:
 
         file_entries.sort(key=lambda item: item[0])
         for name, entry in file_entries:
-            fpath = cur_dir / name
             logical_rel = f"{cur_prefix}/{name}" if cur_prefix else name
             if _has_sensitive_part_sequence(logical_rel.split("/")):
                 continue
-            if _entry_is_link_or_reparse(entry, fpath):
+            is_link, st, _ = _inspect_entry_link_or_reparse(entry)
+            if is_link:
+                fpath = cur_dir / name
                 try:
                     resolved = fpath.resolve()
                     rel = resolved.relative_to(root_res)
@@ -3347,12 +3378,17 @@ def walk_safe_files(root: Path, base: Path | None = None) -> list[str]:
                 if _has_sensitive_part_sequence(rel.parts):
                     continue
             # Filter out hard-linked regular files (st_nlink > 1) from directory listings too.
-            try:
-                st = os.lstat(fpath)
+            # Reuse DirEntry.stat when st_nlink is populated (POSIX); Windows leaves st_nlink=0.
+            if st is not None and st.st_nlink > 0:
                 if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
                     continue
-            except OSError:
-                continue
+            else:
+                try:
+                    lstat_res = os.lstat(entry.path)
+                    if stat.S_ISREG(lstat_res.st_mode) and lstat_res.st_nlink > 1:
+                        continue
+                except OSError:
+                    continue
             out.append(logical_rel)
 
         # Push subdirectories in reverse sorted order so DFS emits deterministic sorted order.
